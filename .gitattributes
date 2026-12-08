@@ -1,0 +1,17 @@
+# 服务器侧脚本与配置一律 LF：CentOS 上的 bash / systemd / nginx 都不认 CRLF。
+relay/*.sh text eol=lf
+relay/*.mjs text eol=lf
+relay/*.service text eol=lf
+relay/*.example text eol=lf
+relay/*.md text eol=lf
+# PowerShell 5.1 读无 BOM 的 UTF-8 会按 ANSI 解码；文件带 BOM、行尾 LF 都能正常运行。
+relay/*.ps1 text eol=lf
+# Linger 规则文件由桌面端按内置模板（LF）逐字节比对判「已安装」：autocrlf 一旦在
+# checkout 时改成 CRLF，标题栏「规则」就会误报过期。
+.cursor/rules/linger.mdc text eol=lf
+# Certification dependency fingerprints use exact lockfile bytes.
+tools/fixtures/dev-team-certification/acp-tooling/package-lock.json text eol=lf
+
+# Design deliverables must retain their original binary bytes.
+*.pdf binary
+*.png binary

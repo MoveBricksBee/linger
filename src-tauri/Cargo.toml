@@ -1,0 +1,87 @@
+[package]
+name = "linger"
+version = "0.4.0"
+description = "A local desktop inbox for MCP requests"
+edition = "2021"
+license = "MIT"
+# 1.77.2 而不是 1.77：tauri-plugin-dialog 2.7 起要求 1.77.2，声明得更低会让 cargo 悄悄
+# 回落到两年前的 2.0.0-rc 版本。
+rust-version = "1.77.2"
+
+[features]
+default = ["standalone"]
+standalone = []
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+dirs = "6"
+dunce = "1"
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+semver = "1"
+tempfile = "3"
+same-file = "1.0.6"
+parking_lot = "0.12"
+tauri-plugin-dialog = "2.7.2"
+tauri-plugin-opener = "2.5.4"
+# 「回复到了」走操作系统通知（Windows 是 WinRT toast），不再画应用内卡片——
+# 窗口不在前台时应用内的卡片等于没提示。
+tauri-plugin-notification = "2.3.3"
+rusqlite = { version = "0.40.1", features = ["bundled"] }
+# 退款链要发 HTTPS。default-features 关掉是为了不把 rustls 那一整套也拖进来：
+# native-tls 在 Windows 上就是 schannel，用系统证书库，不需要额外构建工具。
+# socks 必须留着：本机 HTTPS_PROXY 是 socks5h://。没有这个 feature 时，
+# reqwest 仍会拦截该环境变量，但把 SOCKS 地址当成 HTTP CONNECT，账单请求
+# 会变成 error sending request。TLS 下限在客户端代码里（min_tls_version TLS 1.2，
+# 仍允许 1.3）：schannel 默认协议含 SSL3/1.0/1.1，cursor.com 会 unexpected EOF。
+reqwest = { version = "0.12", default-features = false, features = [
+    "blocking",
+    "json",
+    "native-tls",
+    "socks",
+] }
+# 手机端 Web Push（RFC 8291 消息加密 + RFC 8292 VAPID）：P-256 ECDH/ECDSA、HKDF、AES-128-GCM。
+# 全部 RustCrypto 纯 Rust——Windows 上没有 OpenSSL，`web-push`/`ece` 那条路走不通。
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+hkdf = "0.12"
+hmac = "0.12"
+aes-gcm = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
+# KeyForge 响应是 Ed25519。只验签、不签名，所以不要 rand。
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["std"] }
+unicode-normalization = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+# macOS exposes WebviewWindowBuilder::transparent only with this feature.
+tauri = { version = "2", features = ["macos-private-api"] }
+
+[target.'cfg(windows)'.dependencies]
+# Same versions already used by Tauri/Wry; needed to clear stale CDP emulation.
+webview2-com = "0.38.2"
+windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
+
+# 性能基线：debug 构建下 serde_json 对整库的序列化/反序列化比 release 慢一个量级，
+# 直接表现为每次 IPC 的点击延迟。给本 crate 开 opt-level=1、给依赖开 3，
+# 让 `cargo run`/`tauri dev` 也不至于爬（编译期只在依赖首次构建时变长）。
+[profile.dev]
+# deps\*.pdb 单个就有 0.3 GB 且和 top-level 各存一份，完整 debug info 曾把 target\debug 堆到 57 GB；
+# line-tables-only 保留 panic 行号。incremental 每换一次 feature 组合就新存一份且不清旧的，所以关掉。
+debug = "line-tables-only"
+incremental = false
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

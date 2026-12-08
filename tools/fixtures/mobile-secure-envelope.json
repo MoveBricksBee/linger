@@ -1,0 +1,12 @@
+{
+  "secret": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "envelope": {
+    "version": 1,
+    "workspaceId": "workspace-fixture",
+    "challenge": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "requestId": "interop-request",
+    "issuedAt": 123,
+    "iv": "BAQEBAQEBAQEBAQE",
+    "ciphertext": "dy5zF4Gg7JsZlR2wl7vMVhX7IM0J6E+zdHWQfU5fkdT9IaFjHUqSppfyK1aeZjk7utnMakJwRpO7PLMIVHvLsNPGw8tT+W1LbcrCOS7NoAqPVDoXVQ9R02Yhk2bmdDejV+yOeYHR1A=="
+  }
+}

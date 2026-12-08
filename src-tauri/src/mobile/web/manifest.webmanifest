@@ -1,0 +1,9 @@
+{
+  "name": "Linger 手机版",
+  "short_name": "Linger",
+  {{START_URL_MEMBER}}
+  "display": "standalone",
+  "background_color": "#141414",
+  "theme_color": "#141414",
+  "icons": [{ "src": "/icon.png", "sizes": "512x512", "type": "image/png" }]
+}

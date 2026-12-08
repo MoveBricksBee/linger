@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Linger</title>
+  <link rel="stylesheet" href="./desktop.css">
+  <script src="./desktop.js" defer></script>
+</head>
+<body>
+  <header class="app-header">
+    <div class="wordmark">Linger</div>
+    <span class="connection" id="connection" role="status">正在连接</span>
+    <details class="mcp-config">
+      <summary>MCP 配置</summary>
+      <div class="config-popover">
+        <label for="config">本地 MCP 配置</label>
+        <textarea id="config" rows="9" readonly spellcheck="false"></textarea>
+        <button id="copy-config" type="button" disabled>复制配置</button>
+        <span class="notice" id="copy-notice" role="status"></span>
+      </div>
+    </details>
+  </header>
+  <div class="workspace">
+    <aside class="sidebar" aria-labelledby="session-heading">
+      <div class="sidebar-heading">
+        <h2 id="session-heading">会话</h2>
+        <span id="session-count"></span>
+      </div>
+      <p class="muted" id="empty-sessions" hidden>还没有会话</p>
+      <ul id="sessions" class="session-list"></ul>
+    </aside>
+    <main class="conversation" aria-labelledby="conversation-title">
+      <header class="conversation-heading">
+        <h1 id="conversation-title">会话</h1>
+        <span id="request-status" class="request-status" hidden></span>
+      </header>
+      <div id="transcript" class="transcript" tabindex="0" aria-label="会话记录">
+        <p id="empty-transcript" class="empty" role="status">正在载入会话</p>
+        <ol id="messages" class="messages"></ol>
+      </div>
+      <form id="reply-form" class="reply-form" hidden>
+        <label for="reply">回复当前请求</label>
+        <textarea id="reply" rows="3" placeholder="输入回复" required></textarea>
+        <div class="reply-actions">
+          <span id="reply-notice" class="notice" role="status"></span>
+          <button id="send" type="submit" disabled>发送回复</button>
+        </div>
+      </form>
+      <p id="view-notice" class="view-notice" role="status" hidden></p>
+    </main>
+  </div>
+</body>
+</html>

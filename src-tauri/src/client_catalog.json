@@ -1,0 +1,740 @@
+{
+  "sourceRevision": "66afa2de89c1a7bbec347981ee6f860e5b27c3d1",
+  "sourceUrl": "https://github.com/stablyai/orca/blob/66afa2de89c1a7bbec347981ee6f860e5b27c3d1/src/shared/agent-launch/catalog/tui-agent-config.ts",
+  "sourceLicense": "MIT License\n\nCopyright (c) 2026 Lovecast Inc.\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.",
+  "products": [
+    {
+      "id": "chatgpt",
+      "name": "ChatGPT / Codex",
+      "sessionPicker": { "name": "ChatGPT", "vendor": "OpenAI", "order": 3 },
+      "variants": [
+        {
+          "id": "chatgpt-desktop",
+          "kind": "desktop",
+          "name": "ChatGPT 桌面版",
+          "engine": "chatgpt"
+        },
+        {
+          "id": "codex-cli",
+          "kind": "cli",
+          "name": "Codex CLI",
+          "orcaId": "codex",
+          "commands": [
+            "codex"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "claude",
+      "name": "Claude Code",
+      "sessionPicker": { "name": "Claude", "vendor": "Anthropic", "order": 4 },
+      "variants": [
+        {
+          "id": "claude-cli",
+          "kind": "cli",
+          "name": "Claude Code",
+          "orcaId": "claude",
+          "commands": [
+            "claude"
+          ],
+          "presets": [
+            {
+              "commands": [
+                "orca",
+                "orca-dev",
+                "orca-ide"
+              ],
+              "requiredCommands": [
+                "claude"
+              ],
+              "unsupportedRuntimes": [
+                "win32",
+                "wsl"
+              ],
+              "id": "claude-agent-teams",
+              "name": "Claude Agent Teams"
+            }
+          ],
+          "engine": "claude"
+        }
+      ]
+    },
+    {
+      "id": "cursor",
+      "name": "Cursor",
+      "sessionPicker": { "name": "Cursor", "vendor": "Cursor", "order": 0 },
+      "variants": [
+        {
+          "id": "cursor-desktop",
+          "kind": "desktop",
+          "name": "Cursor",
+          "engine": "cursor"
+        },
+        {
+          "id": "cursor-cli",
+          "kind": "cli",
+          "name": "Cursor CLI",
+          "orcaId": "cursor",
+          "commands": [
+            "cursor-agent"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "antigravity",
+      "name": "Antigravity",
+      "sessionPicker": { "name": "Antigravity", "vendor": "Google", "order": 5 },
+      "variants": [
+        {
+          "id": "antigravity-desktop",
+          "kind": "desktop",
+          "name": "Antigravity",
+          "engine": "antigravity"
+        },
+        {
+          "id": "antigravity-cli",
+          "kind": "cli",
+          "name": "Antigravity CLI",
+          "orcaId": "antigravity",
+          "commands": [
+            "agy"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "kiro",
+      "name": "Kiro",
+      "sessionPicker": { "name": "Kiro", "vendor": "Kiro", "order": 6 },
+      "variants": [
+        {
+          "id": "kiro-cli",
+          "kind": "cli",
+          "name": "Kiro CLI",
+          "orcaId": "kiro",
+          "commands": [
+            "kiro-cli"
+          ],
+          "engine": "kiro"
+        },
+        {
+          "id": "kiro-desktop",
+          "kind": "desktop",
+          "name": "Kiro IDE",
+          "engine": "kiro-ide"
+        }
+      ]
+    },
+    {
+      "id": "grok",
+      "name": "Grok",
+      "sessionPicker": { "name": "Grok", "vendor": "xAI", "order": 1 },
+      "variants": [
+        {
+          "id": "grok-cli",
+          "kind": "cli",
+          "name": "Grok",
+          "orcaId": "grok",
+          "commands": [
+            "grok"
+          ],
+          "engine": "grok"
+        }
+      ]
+    },
+    {
+      "id": "grok-bot",
+      "name": "Grok Bot",
+      "sessionPicker": { "name": "Grok Bot", "vendor": "xAI", "order": 2 },
+      "variants": [
+        {
+          "id": "grok-bot-desktop",
+          "kind": "desktop",
+          "name": "Grok Bot",
+          "engine": "grok-bot"
+        }
+      ]
+    },
+    {
+      "id": "aider",
+      "name": "Aider",
+      "variants": [
+        {
+          "id": "aider-cli",
+          "kind": "cli",
+          "name": "Aider",
+          "orcaId": "aider",
+          "commands": [
+            "aider"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "amp",
+      "name": "Amp",
+      "variants": [
+        {
+          "id": "amp-cli",
+          "kind": "cli",
+          "name": "Amp",
+          "orcaId": "amp",
+          "commands": [
+            "amp"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ante",
+      "name": "Ante",
+      "variants": [
+        {
+          "id": "ante-cli",
+          "kind": "cli",
+          "name": "Ante",
+          "orcaId": "ante",
+          "commands": [
+            "ante"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "aug",
+      "name": "Auggie",
+      "variants": [
+        {
+          "id": "aug-cli",
+          "kind": "cli",
+          "name": "Auggie",
+          "orcaId": "aug",
+          "commands": [
+            "auggie"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "autohand",
+      "name": "Autohand Code",
+      "variants": [
+        {
+          "id": "autohand-cli",
+          "kind": "cli",
+          "name": "Autohand Code",
+          "orcaId": "autohand",
+          "commands": [
+            "autohand"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "crush",
+      "name": "Charm Crush",
+      "variants": [
+        {
+          "id": "crush-cli",
+          "kind": "cli",
+          "name": "Charm Crush",
+          "orcaId": "crush",
+          "commands": [
+            "crush"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cline",
+      "name": "Cline",
+      "variants": [
+        {
+          "id": "cline-cli",
+          "kind": "cli",
+          "name": "Cline",
+          "orcaId": "cline",
+          "commands": [
+            "cline"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "codebuddy",
+      "name": "CodeBuddy",
+      "variants": [
+        {
+          "id": "codebuddy-cli",
+          "kind": "cli",
+          "name": "CodeBuddy",
+          "orcaId": "codebuddy",
+          "commands": [
+            "codebuddy",
+            "cbc"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "codebuff",
+      "name": "Codebuff",
+      "variants": [
+        {
+          "id": "codebuff-cli",
+          "kind": "cli",
+          "name": "Codebuff",
+          "orcaId": "codebuff",
+          "commands": [
+            "codebuff"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "command-code",
+      "name": "Command Code",
+      "variants": [
+        {
+          "id": "command-code-cli",
+          "kind": "cli",
+          "name": "Command Code",
+          "orcaId": "command-code",
+          "commands": [
+            "command-code"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "continue",
+      "name": "Continue",
+      "variants": [
+        {
+          "id": "continue-cli",
+          "kind": "cli",
+          "name": "Continue",
+          "orcaId": "continue",
+          "commands": [
+            "cn"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dsh",
+      "name": "DeepSeek Harness",
+      "variants": [
+        {
+          "id": "dsh-cli",
+          "kind": "cli",
+          "name": "DeepSeek Harness",
+          "orcaId": "dsh",
+          "commands": [
+            "dsh-tui",
+            "dst"
+          ],
+          "requiredCommands": [
+            "dsh"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "devin",
+      "name": "Devin",
+      "variants": [
+        {
+          "id": "devin-cli",
+          "kind": "cli",
+          "name": "Devin",
+          "orcaId": "devin",
+          "commands": [
+            "devin"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "droid",
+      "name": "Droid",
+      "variants": [
+        {
+          "id": "droid-cli",
+          "kind": "cli",
+          "name": "Droid",
+          "orcaId": "droid",
+          "commands": [
+            "droid"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "freebuff",
+      "name": "Freebuff",
+      "variants": [
+        {
+          "id": "freebuff-cli",
+          "kind": "cli",
+          "name": "Freebuff",
+          "orcaId": "freebuff",
+          "commands": [
+            "freebuff"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "copilot",
+      "name": "GitHub Copilot",
+      "variants": [
+        {
+          "id": "copilot-cli",
+          "kind": "cli",
+          "name": "GitHub Copilot",
+          "orcaId": "copilot",
+          "commands": [
+            "copilot"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "goose",
+      "name": "Goose",
+      "variants": [
+        {
+          "id": "goose-cli",
+          "kind": "cli",
+          "name": "Goose",
+          "orcaId": "goose",
+          "commands": [
+            "goose"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "hermes",
+      "name": "Hermes",
+      "variants": [
+        {
+          "id": "hermes-cli",
+          "kind": "cli",
+          "name": "Hermes",
+          "orcaId": "hermes",
+          "commands": [
+            "hermes"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "jcode",
+      "name": "Jcode",
+      "variants": [
+        {
+          "id": "jcode-cli",
+          "kind": "cli",
+          "name": "Jcode",
+          "orcaId": "jcode",
+          "commands": [
+            "jcode"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "kilo",
+      "name": "Kilocode",
+      "variants": [
+        {
+          "id": "kilo-cli",
+          "kind": "cli",
+          "name": "Kilocode",
+          "orcaId": "kilo",
+          "commands": [
+            "kilo"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "kimi",
+      "name": "Kimi",
+      "variants": [
+        {
+          "id": "kimi-cli",
+          "kind": "cli",
+          "name": "Kimi",
+          "orcaId": "kimi",
+          "commands": [
+            "kimi",
+            "kimi-code"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mimo-code",
+      "name": "MiMo Code",
+      "variants": [
+        {
+          "id": "mimo-code-cli",
+          "kind": "cli",
+          "name": "MiMo Code",
+          "orcaId": "mimo-code",
+          "commands": [
+            "mimo"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mistral-vibe",
+      "name": "Mistral Vibe",
+      "variants": [
+        {
+          "id": "mistral-vibe-cli",
+          "kind": "cli",
+          "name": "Mistral Vibe",
+          "orcaId": "mistral-vibe",
+          "commands": [
+            "vibe",
+            "mistral-vibe"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "muse",
+      "name": "Muse",
+      "variants": [
+        {
+          "id": "muse-cli",
+          "kind": "cli",
+          "name": "Muse",
+          "orcaId": "muse",
+          "commands": [
+            "muse"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "omp",
+      "name": "OMP",
+      "variants": [
+        {
+          "id": "omp-cli",
+          "kind": "cli",
+          "name": "OMP",
+          "orcaId": "omp",
+          "commands": [
+            "omp"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "openclaude",
+      "name": "OpenClaude",
+      "variants": [
+        {
+          "id": "openclaude-cli",
+          "kind": "cli",
+          "name": "OpenClaude",
+          "orcaId": "openclaude",
+          "commands": [
+            "openclaude"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "openclaw",
+      "name": "OpenClaw",
+      "variants": [
+        {
+          "id": "openclaw-cli",
+          "kind": "cli",
+          "name": "OpenClaw",
+          "orcaId": "openclaw",
+          "commands": [
+            "openclaw"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "variants": [
+        {
+          "id": "opencode-cli",
+          "kind": "cli",
+          "name": "OpenCode",
+          "orcaId": "opencode",
+          "commands": [
+            "opencode"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "opencode2",
+      "name": "OpenCode 2",
+      "variants": [
+        {
+          "id": "opencode2-cli",
+          "kind": "cli",
+          "name": "OpenCode 2",
+          "orcaId": "opencode2",
+          "commands": [
+            "opencode2"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pi",
+      "name": "Pi",
+      "variants": [
+        {
+          "id": "pi-cli",
+          "kind": "cli",
+          "name": "Pi",
+          "orcaId": "pi",
+          "commands": [
+            "pi"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "prime-agent",
+      "name": "Prime Agent",
+      "variants": [
+        {
+          "id": "prime-agent-cli",
+          "kind": "cli",
+          "name": "Prime Agent",
+          "orcaId": "prime-agent",
+          "commands": [
+            "prime-agent"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "qoder",
+      "name": "Qoder CLI",
+      "variants": [
+        {
+          "id": "qoder-cli",
+          "kind": "cli",
+          "name": "Qoder CLI",
+          "orcaId": "qoder",
+          "commands": [
+            "qodercli",
+            "qoder"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "qoder-cn",
+      "name": "Qoder CLI China",
+      "variants": [
+        {
+          "id": "qoder-cn-cli",
+          "kind": "cli",
+          "name": "Qoder CLI China",
+          "orcaId": "qoder-cn",
+          "commands": [
+            "qoderclicn",
+            "qodercn"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "qwen-code",
+      "name": "Qwen Code",
+      "variants": [
+        {
+          "id": "qwen-code-cli",
+          "kind": "cli",
+          "name": "Qwen Code",
+          "orcaId": "qwen-code",
+          "commands": [
+            "qwen"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "reasonix",
+      "name": "Reasonix",
+      "variants": [
+        {
+          "id": "reasonix-cli",
+          "kind": "cli",
+          "name": "Reasonix",
+          "orcaId": "reasonix",
+          "commands": [
+            "reasonix"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rovo",
+      "name": "Rovo Dev",
+      "variants": [
+        {
+          "id": "rovo-cli",
+          "kind": "cli",
+          "name": "Rovo Dev",
+          "orcaId": "rovo",
+          "commands": [
+            "acli"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "trae",
+      "name": "Trae",
+      "variants": [
+        {
+          "id": "trae-cli",
+          "kind": "cli",
+          "name": "Trae",
+          "orcaId": "trae",
+          "commands": [
+            "traecli"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "zcode",
+      "name": "ZCode",
+      "variants": [
+        {
+          "id": "zcode-cli",
+          "kind": "cli",
+          "name": "ZCode",
+          "orcaId": "zcode",
+          "commands": [
+            "zcode"
+          ]
+        }
+      ]
+    }
+  ]
+}

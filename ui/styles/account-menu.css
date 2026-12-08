@@ -1,0 +1,38 @@
+@tailwind utilities;
+
+.linger-account-menu-root, .linger-preview-rail-root {
+  --account-card: var(--linger-ui-surface-elevated, #fff);
+  --account-text: var(--linger-ui-text, #192423);
+  --account-muted: var(--linger-ui-text-muted, #6b7775);
+  --account-border: var(--linger-ui-border, #e5e9e8);
+  --account-hover: color-mix(in srgb, var(--account-text) 6%, transparent);
+  --account-danger: var(--linger-ui-danger, #d94c53);
+  font: 13px/1.45 var(--linger-ui-font, "PingFang SC", sans-serif);
+}
+.linger-account-menu-root *, .linger-account-menu-root *::before, .linger-account-menu-root *::after { box-sizing: border-box; }
+.linger-account-menu-root button, .linger-account-menu-root a { font-family: inherit; cursor: pointer; text-decoration: none; }
+.linger-account-menu-root button { border: 0; background: transparent; margin: 0; }
+.linger-account-menu-root p { margin: 0; }
+.linger-account-menu-root .account-profile { border-style: solid; border-color: var(--account-border); box-shadow: 0 12px 44px #0002, 0 2px 8px #0001; }
+.linger-account-menu-root .account-profile-nav { overflow: visible; }
+.linger-account-menu-root .account-menu-link { min-height: 36px; transition: background 140ms, color 140ms; }
+.linger-account-menu-root .account-menu-link[aria-current] { background: var(--account-hover); color: var(--account-text); }
+.linger-account-menu-root .account-current { color: var(--linger-ui-accent, #258575); }
+.linger-account-menu-root button:disabled { cursor: default; opacity: .45; }
+.linger-account-menu-root button:focus, .linger-account-menu-root a:focus { outline: none; }
+.linger-account-menu-root .account-unread { flex-shrink:0; border-radius:6px; padding:2px 5px; color:var(--account-muted); font-size:10px; white-space:nowrap; }
+.linger-account-menu-root .account-unread.has-unread { background:var(--linger-ui-danger-soft,#d94c5314); color:var(--linger-ui-danger-text,var(--account-danger)); }
+.linger-account-menu-root .account-icon-button { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 7px; }
+.linger-account-menu-root .account-icon-button:hover { background: var(--account-hover); }
+.linger-account-menu-root .account-icon-button:focus-visible { outline: none; box-shadow: none; color: var(--linger-ui-accent, #258575); }
+.linger-account-menu-root .account-group-start { margin-top: 8px; border-top: 1px solid var(--account-border); padding-top: 8px; }
+.linger-account-menu-root .account-row-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; padding: 2px 6px 4px; }
+.linger-account-menu-root .account-row-actions button { min-height: 26px; padding: 2px 6px; border-radius: 5px; color: var(--account-text); font-size: 11px; }
+.linger-account-menu-root .account-row-actions button:hover:not(:disabled) { background: var(--account-hover); }
+.linger-account-menu-root .account-row-actions button:focus-visible { outline: 2px solid var(--linger-ui-accent, #258575); outline-offset: -2px; }
+
+.linger-account-menu-root .account-menu-branch { position:relative; }
+.linger-account-menu-root .account-submenu { position:absolute; z-index:2; max-height:calc(100dvh - 24px); overflow:auto; overscroll-behavior:contain; padding:10px; border:1px solid var(--account-border); border-radius:12px; background:var(--account-card); box-shadow:0 12px 36px #0002; }
+.linger-account-menu-root .account-submenu::before { content:''; position:absolute; left:-10px; top:0; width:10px; height:100%; }
+.linger-account-menu-root [data-account-submenu-trigger][aria-expanded=true] { background:var(--account-hover); color:var(--account-text); }
+@media(max-width:600px) { .linger-account-menu-root .account-submenu { position:static; width:auto!important; max-height:40vh; margin:6px 0; box-shadow:none; } }

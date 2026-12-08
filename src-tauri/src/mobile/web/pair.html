@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linger · 手机配对</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :where(button, input, textarea, select) { font-family: inherit; }
+  body {
+    min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    background: #0b0f1a; color: #e8ecf8; padding: 24px 0;
+    font: 15px/1.7 var(--linger-ui-font, "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Microsoft YaHei", "Noto Sans SC", sans-serif, "Apple Color Emoji", "Segoe UI Emoji");
+  }
+  .card {
+    width: min(460px, 92vw); padding: 34px 32px 28px; text-align: center;
+    background: #131a2b; border: 1px solid rgba(148, 163, 208, 0.16); border-radius: 20px;
+  }
+  h1 { font-size: 19px; margin-bottom: 4px; }
+  .sub { color: #8b94ad; font-size: 13px; margin-bottom: 22px; }
+  .label {
+    display: inline-block; font-size: 12px; letter-spacing: .04em; color: #8b94ad;
+    margin-bottom: 10px; padding: 2px 10px; border-radius: 999px;
+    background: rgba(148, 163, 208, 0.1);
+  }
+  .label.remote { color: #a99cff; background: rgba(124, 111, 247, 0.16); }
+  .qr {
+    display: inline-block; padding: 14px; background: #fff; border-radius: 14px;
+    line-height: 0; margin-bottom: 14px;
+  }
+  .qr svg { width: 232px; height: 232px; display: block; }
+  .url {
+    font: 12.5px/1.6 ui-monospace, Consolas, monospace; color: #7c6ff7;
+    word-break: break-all; background: rgba(124, 111, 247, 0.1);
+    border-radius: 10px; padding: 8px 12px; margin-bottom: 16px;
+    user-select: all;
+  }
+  .hint { color: #8b94ad; font-size: 12.5px; text-align: left; }
+  .hint li { margin: 4px 0 4px 18px; }
+  .warn { color: #fbbf24; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>用手机扫码接入 Linger</h1>
+  <div class="sub" id="sub">先扫下面这个局域网码。手机和电脑在同一 Wi-Fi 时，打开就能连上</div>
+
+  <section id="remote" hidden>
+    <div class="label remote">远程 · 任何网络</div>
+    <div class="qr" id="qr-remote"></div>
+    <div class="url" id="url-remote"></div>
+  </section>
+
+  <section id="lan">
+    <div class="label" id="lan-label">局域网 · 与电脑同一 Wi-Fi</div>
+    <div class="qr" id="qr-lan"></div>
+    <div class="url" id="url-lan"></div>
+  </section>
+
+  <ul class="hint" id="hint-lan">
+    <li>手机需与本机在<b>同一 Wi-Fi</b> 下</li>
+    <li>装了 <b>Linger 手机 App</b>（Android/iOS）就用 App 里的「扫码配对」扫这个码；没装就用相机/浏览器扫，网页版功能相同</li>
+    <li>扫不出就在手机浏览器手动输入上面的地址</li>
+    <li class="warn">连不上时依次检查：同一网段 → Windows 防火墙放行 linger → 端口没被占用</li>
+  </ul>
+  <ul class="hint" id="hint-remote" hidden>
+    <li>打开后用电脑上同一个邮箱登录，登录成功才会连上。</li>
+    <li>电脑上的 Linger 必须开着，并且这个账号的桌面在线。</li>
+    <li>启用端到端加密时，二维码片段包含配对密钥，请只用自己的手机扫描并妥善保管。</li>
+  </ul>
+</div>
+<script src="/qrcodegen.js"></script>
+<script>
+  var APP_URL = "{{APP_URL}}";
+  var REMOTE_URL = "{{REMOTE_URL}}";
+
+  function draw(id, text) {
+    var box = document.getElementById(id);
+    try {
+      var qr = qrcode(0, 'M');
+      qr.addData(text);
+      qr.make();
+      box.innerHTML = qr.createSvgTag({ cellSize: 6, margin: 0 });
+    } catch (e) {
+      // 库出岔子时退化成纯文字配对，别把页面整个白掉。
+      box.style.display = 'none';
+    }
+  }
+
+  if (REMOTE_URL) {
+    // 配了中继就只给远程码。局域网地址里带着桌面 token，配对页上不再画出来。
+    document.getElementById('lan').hidden = true;
+    document.getElementById('hint-lan').hidden = true;
+    document.getElementById('sub').textContent = '扫下面这个远程码。打开后用电脑上同一个邮箱登录';
+    document.getElementById('url-remote').textContent = REMOTE_URL;
+    draw('qr-remote', REMOTE_URL);
+    document.getElementById('remote').hidden = false;
+    document.getElementById('hint-remote').hidden = false;
+  } else {
+    document.getElementById('url-lan').textContent = APP_URL;
+    draw('qr-lan', APP_URL);
+  }
+</script>
+</body>
+</html>

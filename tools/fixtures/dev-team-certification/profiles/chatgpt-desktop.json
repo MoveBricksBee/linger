@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "revision": 4,
+  "id": "chatgpt-desktop-task-board-priority-v1",
+  "status": "selected_not_certified",
+  "client": {
+    "engine": "chatgpt",
+    "transport": "desktop-cdp",
+    "observedRunningAppPackageVersion": "26.1016.6573.0",
+    "observedRegisteredAppPackageVersion": "26.1021.3705.0",
+    "isolationCandidateAppPackageVersion": "26.1021.3705.0",
+    "cdpPort": 9334,
+    "versionPolicy": "freeze-running-package-and-control-surface-before-dispatch",
+    "modelPolicy": "discover-from-native-picker-and-freeze-before-run",
+    "observedModel": "gpt-6.1-sol",
+    "observedReasoningEffort": "xhigh",
+    "sessionPolicy": "new-dedicated-native-thread-per-role",
+    "windowPolicy": "dedicated-windows-guest-required-before-worker-dispatch",
+    "automaticRestart": false,
+    "reuseExistingUserThread": false,
+    "nativeCertification": "not_run"
+  },
+  "execution": {
+    "candidatePlatform": "windows-sandbox-dedicated-desktop",
+    "requiredNodeVersion": "22.19.0",
+    "executionProfile": "unverified",
+    "nativeAppContainerPreflight": "known-canary-passed-native-client-startup-blocked",
+    "windowsSandboxPreflight": "feature-enabled-host-reboot-required-guest-not-run",
+    "automaticHostReboot": false,
+    "allowedOperationsBeforeCertification": ["read-only-preflight", "prepare-known-input"],
+    "parallelWorkers": 1,
+    "externalWrites": "disabled",
+    "thirdPartyRuntimeDependencies": false,
+    "offlineVerificationReuse": "known-fixture-only-not-native-worker-isolation"
+  },
+  "project": {
+    "template": "project",
+    "entry": "server.cjs",
+    "requirements": "REQUIREMENTS.md",
+    "baselineChecks": "verification/baseline.checks.cjs",
+    "featureChecks": "verification/priority.checks.cjs",
+    "baselineExpected": { "passed": 7, "failed": 0 },
+    "featureExpectedBeforeImplementation": { "passed": 0, "failed": 9 },
+    "finalRequired": ["AC-01", "AC-02", "AC-03", "AC-04", "AC-05", "AC-06", "AC-07", "AC-08", "AC-09", "AC-10"]
+  },
+  "humanWork": {
+    "allowed": ["define-goal", "resolve-business-ambiguity", "visual-business-acceptance"],
+    "coordinationFailures": ["copy-context-between-roles", "manually-route-failure-logs", "prompt-next-role", "assemble-delivery-from-directories"]
+  },
+  "openPrerequisites": [
+    "freeze-actual-running-client-version-without-restarting-user-window",
+    "prove-exclusive-window-control-and-no-cross-workflow-dispatch",
+    "prove-dedicated-role-thread-and-exact-project-turn-binding",
+    "prove-native-execution-permissions-and-readonly-review-boundary",
+    "prove-native-terminal-cancel-reconcile-and-write-barrier",
+    "implement-team-owned-control-channel-without-workflow-native-adapter",
+    "prove-model-execution-and-account-availability-in-final-environment",
+    "complete-browser-delivery-and-team-evidence"
+  ]
+}

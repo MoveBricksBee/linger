@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "revision": 2,
+  "id": "claude-task-board-priority-v1",
+  "status": "selected_not_certified",
+  "client": {
+    "engine": "claude",
+    "observedLocalVersion": "2.1.152",
+    "transport": "acp",
+    "adapterPackage": "@agentclientprotocol/claude-agent-acp",
+    "adapterVersion": "0.95.0",
+    "agentSdkVersion": "0.3.309",
+    "protocolSdkVersion": "2.0.1",
+    "executablePolicy": "explicit-native-path-and-version-check",
+    "preflightProfile": "acp-tooling/pinned-profile.json",
+    "modelPolicy": "discover-from-client-and-freeze-before-run",
+    "sessionPolicy": "new-dedicated-noninteractive-session-per-role",
+    "nativeCertification": "not_run"
+  },
+  "execution": {
+    "candidatePlatform": "linux-container",
+    "requiredNodeVersion": "22.19.0",
+    "executionProfile": "unverified",
+    "offlineVerificationPreflight": "passed_known_fixture_only",
+    "parallelWorkers": 1,
+    "externalWrites": "disabled",
+    "thirdPartyRuntimeDependencies": false
+  },
+  "project": {
+    "template": "project",
+    "entry": "server.cjs",
+    "requirements": "REQUIREMENTS.md",
+    "baselineChecks": "verification/baseline.checks.cjs",
+    "featureChecks": "verification/priority.checks.cjs",
+    "baselineExpected": { "passed": 7, "failed": 0 },
+    "featureExpectedBeforeImplementation": { "passed": 0, "failed": 9 },
+    "finalRequired": ["AC-01", "AC-02", "AC-03", "AC-04", "AC-05", "AC-06", "AC-07", "AC-08", "AC-09", "AC-10"]
+  },
+  "humanWork": {
+    "allowed": ["define-goal", "resolve-business-ambiguity", "visual-business-acceptance"],
+    "coordinationFailures": ["copy-context-between-roles", "manually-route-failure-logs", "prompt-next-role", "assemble-delivery-from-directories"]
+  },
+  "openPrerequisites": [
+    "prove-authentication-in-isolated-profile",
+    "prove-model-execution-with-pinned-sdk-and-native-version",
+    "prove-online-worker-network-boundary",
+    "prove-native-terminal-cancel-reconcile-and-write-barrier",
+    "enforce-readonly-verification-and-requirements",
+    "complete-browser-delivery-and-team-evidence"
+  ]
+}

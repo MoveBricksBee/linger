@@ -1,0 +1,512 @@
+//! Account metadata for Claude Code subscription profiles. Claude owns the
+//! credentials and transcripts in each CLAUDE_CONFIG_DIR.
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use super::{
+    has_bound_session, read_registry, repository_lock, write_registry, Client, MAX_ACCOUNTS, STALE,
+};
+use crate::client_account_commands::AccountChild;
+use crate::platforms::acp_cli;
+use crate::store::Store;
+
+pub(crate) const SESSION_ACCOUNT: &str = "claudeClientAccountId";
+pub(crate) const SESSION_CWD: &str = "claudeSessionCwd";
+const CLIENT: Client = Client::Claude;
+const INVALID_IDENTITY: &str = "无法确认 Claude Code 的订阅账号，请在此配置目录登录后重试";
+const CHANGED_IDENTITY: &str = "Claude Code 配置的登录身份已变化，请在此目录中用原账号重新登录";
+// Older versions could share credentials across CLAUDE_CONFIG_DIR profiles.
+const MIN_VERSION: (u32, u32, u32) = (2, 1, 326);
+const UPDATE_REQUIRED: &str = "请升级到 Claude Code 2.1.326 或更新版本后使用多账号";
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Identity {
+    email: String,
+    org_id: Option<String>,
+    organization: Option<String>,
+}
+
+impl Identity {
+    fn matches(&self, other: &Self) -> bool {
+        self.email.eq_ignore_ascii_case(&other.email)
+            && self.org_id == other.org_id
+            && (self.org_id.is_some() || self.organization == other.organization)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Profile {
+    pub(crate) id: String,
+    #[serde(flatten)]
+    location: Location,
+    identity: Identity,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Location {
+    directory: PathBuf,
+    #[serde(default)]
+    builtin_default: bool,
+}
+
+impl Location {
+    fn configure(&self, command: &mut Command) {
+        // On macOS an explicit .claude path and the built-in default can
+        // select different Keychain entries. Reuse how the login was made.
+        configure(
+            command,
+            (!self.builtin_default).then_some(self.directory.as_path()),
+        );
+    }
+}
+
+impl Profile {
+    pub(crate) fn directory(&self) -> &Path {
+        &self.location.directory
+    }
+
+    pub(crate) fn configure(&self, command: &mut Command) {
+        self.location.configure(command);
+    }
+
+    fn label(&self) -> String {
+        match &self.identity.organization {
+            Some(org) => format!("{} · {org}", self.identity.email),
+            None => self.identity.email.clone(),
+        }
+    }
+
+    pub(crate) fn verify_cli(&self, executable: &Path, cwd: &Path) -> Result<CliIdentity, String> {
+        let identity = observe(executable, &self.location, cwd)?;
+        if !self.identity.matches(&identity) {
+            return Err(CHANGED_IDENTITY.into());
+        }
+        Ok(CliIdentity(identity))
+    }
+}
+
+pub(crate) struct CliIdentity(Identity);
+
+impl CliIdentity {
+    pub(crate) fn verify_agent(&self, value: &Value) -> Result<(), String> {
+        let account = value["accounts"].as_array().and_then(|accounts| {
+            let mut active = accounts.iter().filter(|account| account["active"] == true);
+            let account = active.next()?;
+            active.next().is_none().then_some(account)
+        });
+        if value["state"] == "authenticated"
+            && account.is_some_and(|account| {
+                account
+                    .pointer("/_meta/claudeCode/kind")
+                    .and_then(Value::as_str)
+                    == Some("account")
+                    && field(account, "email")
+                        .is_some_and(|email| self.0.email.eq_ignore_ascii_case(email))
+                    && self
+                        .0
+                        .organization
+                        .as_deref()
+                        .is_none_or(|expected| field(account, "organization") == Some(expected))
+            })
+        {
+            return Ok(());
+        }
+        Err("Claude Code 执行进程未确认所选账号，请检查此配置的登录与工作区设置".into())
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Registry {
+    revision: u64,
+    active_id: Option<String>,
+    accounts: Vec<Profile>,
+    note: String,
+}
+
+impl Registry {
+    fn profile(&self, id: &str) -> Result<&Profile, String> {
+        self.accounts
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| "找不到 Claude Code 账号配置".into())
+    }
+
+    fn view(&self) -> Value {
+        let accounts = self
+            .accounts
+            .iter()
+            .map(|p| json!({"id":p.id,"label":p.label()}))
+            .collect::<Vec<_>>();
+        json!({"clientId":CLIENT.id(),"accounts":accounts,"activeId":self.active_id,
+            "revision":self.revision,"note":self.note,
+            "capabilities":{"manual":true,"register":true,"login":true,"remove":true,"automatic":false,"reorder":false}})
+    }
+}
+
+pub(crate) fn active_profile(store: &Store) -> Result<Option<Profile>, String> {
+    let state: Registry = read_registry(store.dir(), CLIENT)?;
+    state
+        .active_id
+        .as_deref()
+        .map(|id| state.profile(id).cloned())
+        .transpose()
+}
+
+pub(crate) fn session_profile(store: &Store, id: &str) -> Result<Profile, String> {
+    read_registry::<Registry>(store.dir(), CLIENT)?
+        .profile(id)
+        .cloned()
+}
+
+pub(crate) fn with_binding<T>(
+    store: &Store,
+    profile: &Profile,
+    seed: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _lock = repository_lock(store.dir(), CLIENT)?;
+    let current = session_profile(store, &profile.id)?;
+    if !current.identity.matches(&profile.identity)
+        || current.directory() != profile.directory()
+        || current.location.builtin_default != profile.location.builtin_default
+    {
+        return Err("Claude Code 会话账号配置已变化，请重新选择".into());
+    }
+    seed()
+}
+
+pub(super) fn handle<G>(
+    store: &Store,
+    request: &Value,
+    desktop: bool,
+    check: &impl Fn() -> Result<G, String>,
+) -> Result<Value, String> {
+    check()?;
+    if !desktop && request.get("path").is_some() {
+        return Err("请在电脑上登记登录配置".into());
+    }
+    let root = store.dir();
+    let mut state: Registry = read_registry(root, CLIENT)?;
+    let action = request["action"].as_str().ok_or("缺少账号操作")?;
+    if action == "list" {
+        let _authorization = check()?;
+        return Ok(state.view());
+    }
+    if action != "select" && !(desktop && matches!(action, "register" | "remove")) {
+        return Err("Claude Code 当前支持手动切换账号，请在电脑上添加配置".into());
+    }
+    if request["revision"].as_u64() != Some(state.revision) {
+        return Err(STALE.into());
+    }
+    let id = request["id"].as_str().unwrap_or_default();
+    match action {
+        "register" => {
+            let executable = executable()?;
+            let location = profile_location(request["path"].as_str())?;
+            let identity = observe(&executable, &location, &location.directory)?;
+            let same_directory = |p: &Profile| {
+                same_file::is_same_file(p.directory(), &location.directory).unwrap_or(false)
+            };
+            if let Some(existing) = state
+                .accounts
+                .iter()
+                .find(|p| same_directory(p) || p.identity.matches(&identity))
+            {
+                if same_directory(existing) && existing.identity.matches(&identity) {
+                    check()?;
+                    let mut view = state.view();
+                    view["note"] = json!("此 Claude Code 账号已登记");
+                    return Ok(view);
+                }
+                return Err("目录或账号已登记，请使用另一份独立登录配置".into());
+            }
+            if state.accounts.len() >= MAX_ACCOUNTS {
+                return Err("已达到账号数量上限".into());
+            }
+            state.accounts.push(Profile {
+                id: crate::store::gen_id("claude-profile-"),
+                location,
+                identity,
+            });
+            state.note = "已添加 Claude Code 账号".into();
+        }
+        "select" => {
+            let profile = state.profile(id)?;
+            acp_cli::verify_claude_profile(profile.clone(), executable()?)?;
+            state.note = format!("新建 Claude Code 会话将使用 {}", profile.label());
+            state.active_id = Some(id.to_owned());
+        }
+        "remove" => {
+            state.profile(id)?;
+            if state.active_id.as_deref() == Some(id) {
+                return Err("请先选用其他默认账号".into());
+            }
+            state.accounts.retain(|profile| profile.id != id);
+            state.note = "已移除 Claude Code 账号登记".into();
+        }
+        _ => unreachable!(),
+    }
+    let _authorization = check()?;
+    let _lock = repository_lock(root, CLIENT)?;
+    if read_registry::<Registry>(root, CLIENT)?.revision != state.revision {
+        return Err(STALE.into());
+    }
+    if action == "remove"
+        && has_bound_session(store, |session| {
+            session.extra.get(SESSION_ACCOUNT).and_then(Value::as_str) == Some(id)
+        })
+    {
+        return Err("已有会话绑定此账号，无法移除".into());
+    }
+    state.revision = state
+        .revision
+        .checked_add(1)
+        .ok_or("账号列表版本超出上限")?;
+    write_registry(root, CLIENT, &state)?;
+    crate::bridge::request_state_push();
+    Ok(state.view())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_accounts_claude_removal_preserves_archived_binding() {
+        let dir = std::env::temp_dir().join(crate::store::gen_id("linger-claude-removal-"));
+        let store = Store::load(dir.clone());
+        let profile = |id: &str| Profile {
+            id: id.into(),
+            location: Location {
+                directory: dir.join(id),
+                builtin_default: false,
+            },
+            identity: Identity {
+                email: format!("{id}@example.invalid"),
+                org_id: None,
+                organization: None,
+            },
+        };
+        let state = Registry {
+            revision: 1,
+            active_id: Some("active".into()),
+            accounts: ["active", "history", "unused"].map(profile).to_vec(),
+            note: String::new(),
+        };
+        write_registry(&dir, CLIENT, &state).unwrap();
+        let archived = "claude-archived-registry-test";
+        store
+            .op_seed_empty_session(archived, |row| {
+                row.extra.insert(SESSION_ACCOUNT.into(), json!("history"));
+            })
+            .unwrap();
+        assert!(store.op_delete_session(archived).unwrap());
+        let remove = |id, desktop| {
+            handle(
+                &store,
+                &json!({"action":"remove","id":id,"revision":1}),
+                desktop,
+                &|| Ok(()),
+            )
+        };
+        assert!(remove("active", true).is_err());
+        assert!(remove("history", true).unwrap_err().contains("绑定"));
+        assert!(remove("unused", false).is_err());
+        let view = remove("unused", true).unwrap();
+        assert_eq!(view["revision"], 2);
+        assert_eq!(view["activeId"], "active");
+        assert_eq!(view["accounts"].as_array().unwrap().len(), 2);
+        assert!(store.op_restore_session_exact(archived).unwrap());
+        assert_eq!(session_profile(&store, "history").unwrap().id, "history");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn profile_location(path: Option<&str>) -> Result<Location, String> {
+    let explicit = path
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        });
+    let builtin_default = explicit.is_none();
+    let directory = explicit
+        .or_else(|| std::env::home_dir().map(|home| home.join(".claude")))
+        .ok_or("找不到默认 Claude Code 配置目录")?;
+    if !directory.is_absolute() || !directory.is_dir() {
+        return Err("请选择已登录的 Claude Code 配置目录".into());
+    }
+    Ok(Location {
+        directory,
+        builtin_default,
+    })
+}
+
+fn configure(command: &mut Command, directory: Option<&Path>) {
+    for (name, _) in std::env::vars_os() {
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("ANTHROPIC_")
+            || upper.starts_with("CLAUDE_CODE_OAUTH_")
+            || upper.starts_with("CLAUDE_CODE_USE_")
+            || matches!(
+                upper.as_str(),
+                "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+                    | "CLAUDE_CODE_SESSION_ACCESS_TOKEN"
+                    | "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR"
+                    | "CLAUDE_CODE_REMOTE"
+                    | "CLAUDE_CODE_ENTRYPOINT"
+            )
+        {
+            command.env_remove(name);
+        }
+    }
+    match directory {
+        Some(directory) => command.env("CLAUDE_CONFIG_DIR", directory),
+        None => command.env_remove("CLAUDE_CONFIG_DIR"),
+    }
+    .env("DISABLE_AUTOUPDATER", "1");
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value[key]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn parse_identity(value: &Value) -> Result<Identity, String> {
+    if value["loggedIn"] != true
+        || value["authMethod"] != "claude.ai"
+        || value["apiProvider"] != "firstParty"
+    {
+        return Err(INVALID_IDENTITY.into());
+    }
+    if field(value, "apiKeySource").is_some() {
+        return Err(INVALID_IDENTITY.into());
+    }
+    Ok(Identity {
+        email: field(value, "email").ok_or(INVALID_IDENTITY)?.to_owned(),
+        org_id: field(value, "orgId").map(str::to_owned),
+        organization: field(value, "orgName").map(str::to_owned),
+    })
+}
+
+pub(crate) fn login_command(executable: &Path, directory: &Path) -> Result<Command, String> {
+    let location = Location {
+        directory: directory.to_owned(),
+        builtin_default: false,
+    };
+    let status = auth_status(executable, &location, directory)?;
+    if status["loggedIn"] != false
+        || status["authMethod"] != "none"
+        || status["apiProvider"] != "firstParty"
+    {
+        return Err("新目录未获得独立的 Claude Code 登录环境，请检查 CLI 设置".into());
+    }
+    let mut command = cli_command(executable);
+    location.configure(&mut command);
+    command
+        .args(["auth", "login", "--claudeai"])
+        .stdin(Stdio::piped());
+    Ok(command)
+}
+
+fn observe(executable: &Path, location: &Location, cwd: &Path) -> Result<Identity, String> {
+    parse_identity(&auth_status(executable, location, cwd)?)
+}
+
+fn cli_command(executable: &Path) -> Command {
+    let mut command = crate::commands::no_window_command(executable);
+    #[cfg(test)]
+    if let Some(script) = std::env::var_os("LINGER_CLAUDE_ACCOUNT_CLI_FIXTURE") {
+        command.arg(script);
+    }
+    command
+}
+
+pub(crate) fn executable() -> Result<PathBuf, String> {
+    let executable = acp_cli::claude_executable()?;
+    let (status, output) = cli_output(cli_command(&executable).arg("--version"))?;
+    let version = String::from_utf8_lossy(&output);
+    let parse = || {
+        let mut parts = version.split_whitespace().next()?.split('.');
+        let result = (
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        );
+        parts.next().is_none().then_some(result)
+    };
+    if !status.success() || !parse().is_some_and(|version| version >= MIN_VERSION) {
+        return Err(UPDATE_REQUIRED.into());
+    }
+    Ok(executable)
+}
+
+fn auth_status(executable: &Path, location: &Location, cwd: &Path) -> Result<Value, String> {
+    if !location.directory.is_dir() {
+        return Err("Claude Code 配置目录不可用".into());
+    }
+    let mut command = cli_command(executable);
+    location.configure(&mut command);
+    let (status, output) = cli_output(command.args(["auth", "status", "--json"]).current_dir(cwd))?;
+    // auth status returns 1 when signed out, with valid JSON.
+    if !matches!(status.code(), Some(0 | 1)) {
+        return Err(INVALID_IDENTITY.into());
+    }
+    let value: Value = serde_json::from_slice(&output).map_err(|_| INVALID_IDENTITY)?;
+    let reported = field(&value, "configDirectory").ok_or(UPDATE_REQUIRED)?;
+    if !same_file::is_same_file(reported, &location.directory).unwrap_or(false) {
+        return Err("Claude Code 实际使用了其他配置目录，请检查 CLI 设置".into());
+    }
+    if value["loggedIn"].as_bool() != Some(status.success()) {
+        return Err(INVALID_IDENTITY.into());
+    }
+    Ok(value)
+}
+
+fn cli_output(command: &mut Command) -> Result<(ExitStatus, Vec<u8>), String> {
+    const NO_OUTPUT: &str = "无法读取 Claude Code CLI 状态";
+    let mut child = AccountChild::spawn(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .map_err(|_| "无法启动 Claude Code CLI")?;
+    let stdout = child.0.stdout.take().ok_or(NO_OUTPUT)?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("claude-auth-status".into())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            let output = stdout.take(65_537).read_to_end(&mut bytes).map(|_| bytes);
+            let _ = tx.send(output);
+        })
+        .map_err(|_| NO_OUTPUT)?;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let status = child.wait_until(deadline, "读取 Claude Code CLI 状态超时")?;
+    let output = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| NO_OUTPUT)?
+        .map_err(|_| NO_OUTPUT)?;
+    if output.len() > 65_536 {
+        return Err(NO_OUTPUT.into());
+    }
+    Ok((status, output))
+}

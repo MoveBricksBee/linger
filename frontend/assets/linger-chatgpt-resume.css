@@ -1,0 +1,29 @@
+.linger-task-resume-host[hidden] { display: none !important; }
+.linger-task-resume {
+  --resume-accent: var(--linger-ui-accent, var(--accent, #7c6ff7));
+  display: flex; align-items: center; gap: 10px; min-width: 0;
+  padding: 10px 12px; margin: 0 0 8px; border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--resume-accent) 23%, transparent);
+  background: color-mix(in srgb, var(--resume-accent) 7%, transparent);
+  color: var(--linger-ui-text, var(--text, #e8ecf8)); font: inherit;
+}
+.linger-task-resume__icon { color: var(--resume-accent); font-size: 18px; font-weight: 600; flex: 0 0 24px; text-align: center; }
+.linger-task-resume__body { display: grid; gap: 3px; min-width: 0; flex: 1; }
+.linger-task-resume__body strong { font-size: 13px; font-weight: 600; line-height: 1.4; }
+.linger-task-resume__note { color: var(--linger-ui-text-muted, var(--muted, #8b94ad)); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.linger-task-resume[data-state="error"] .linger-task-resume__note { color: var(--linger-ui-danger, var(--danger, #df7168)); }
+.linger-task-resume__action {
+  min-height: 40px; min-width: 104px; flex-shrink: 0; padding: 8px 14px;
+  border: 1px solid transparent; border-radius: 8px; background: color-mix(in srgb, var(--resume-accent) 82%, #000);
+  color: #fff; font: inherit; font-size: 13px; font-weight: 600; line-height: 1.4;
+  cursor: pointer; transition: opacity 140ms ease-out, transform 140ms ease-out;
+}
+.linger-task-resume__action:hover:not(:disabled) { opacity: .88; }
+.linger-task-resume__action:active:not(:disabled) { transform: scale(.96); }
+.linger-task-resume__action:focus-visible { outline: 2px solid var(--resume-accent); outline-offset: 3px; }
+.linger-task-resume__action:disabled { cursor: wait; opacity: .62; }
+@media (pointer: coarse), (max-width: 600px) {
+  .linger-task-resume { padding: 10px; gap: 8px; }
+  .linger-task-resume__action { min-height: 44px; min-width: 104px; }
+}
+@media (prefers-reduced-motion: reduce) { .linger-task-resume__action { transition: none; } }

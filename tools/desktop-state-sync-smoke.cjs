@@ -1,0 +1,97 @@
+'use strict';
+const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
+(async()=>{
+ const source=fs.readFileSync(process.env.LINGER_DESKTOP_SYNC_FILE || path.resolve(__dirname,'../frontend/assets/desktop-state-sync.js'),'utf8');
+ const {createDesktopStateSync}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
+ const message=(id,body)=>({id,role:'assistant',ts:1,body});
+ const session=(id,messages)=>({id,title:id,messages,messageCount:messages.length});
+ const snapshot=(sequence,sessions,epoch='one')=>({desktopSync:{kind:'snapshot',epoch,sequence},state:{sessions,activeSessionId:'a',settings:{colorTheme:'dark'}}});
+ const delta=(sequence,patch={})=>({desktopSync:{kind:'delta',epoch:'one',baseSequence:sequence-1,sequence},...patch});
+ const requests=[],queue=[],errors=[];
+ const sync=createDesktopStateSync({invoke:async(cmd,args)=>{requests.push({cmd,args});assert.equal(cmd,'get_desktop_state');assert.ok(queue.length,'An unexpected baseline was requested');return queue.shift();},warn:error=>errors.push(error)});
+ const image=message('img','![image](data:image/png;base64,'+'A'.repeat(100000)+')');
+ const original=[session('a',[message('m','old'),image]),session('b',[message('b1','other history')])];
+ queue.push(snapshot(0,original));assert.equal((await sync.fetchState()).sessions.length,2);
+ let latest,notified=0,unlistened=0;
+ const off=await sync.subscribe(value=>{latest=value;notified++;},async()=>()=>{unlistened++;});
+ assert.equal(notified,1,'Late subscribers immediately receive the existing baseline');
+ assert.equal(latest.activeSessionId,'a');
+ await sync.receive(delta(1,{rootPatch:{bridgeConnected:true}}));
+ assert.notEqual(latest.sessions[0].messages,original[0].messages,'UI array mutations are isolated');
+ assert.equal(latest.sessions[0].messages[1].body,image.body,'Image strings are preserved');
+ assert.equal(latest.sessions[1].messages[0].body,'other history','Inactive history stays searchable/exportable');
+ await sync.receive(delta(2,{sessionUpserts:[{id:'a',title:'renamed',messageCount:3}],messagePatches:[{
+  sessionId:'a',order:['img','m','new'],upserts:[{...message('m','new'),note:'edited'},message('new','appended')],
+ }]}));
+ assert.deepEqual(latest.sessions[0].messages.map(m=>m.id),['img','m','new']);
+ assert.equal(latest.sessions[0].messages[1].body,'new');assert.equal(latest.sessions[0].messages[1].note,'edited');
+ assert.equal(latest.sessions[0].messages[0].body,image.body);
+ latest.sessions[0].messages[1].body='optimistic edit';
+ latest.sessions[0].messages.push(message('optimistic','not committed'));
+ await sync.receive(delta(3,{sessionUpserts:[{id:'a',title:'renamed',messageCount:1}],messagePatches:[{sessionId:'a',order:['new'],upserts:[]}],removedSessions:['b'],sessionOrder:['a']}));
+ assert.deepEqual(latest.sessions.map(s=>s.id),['a']);assert.deepEqual(latest.sessions[0].messages.map(m=>m.id),['new']);
+ const count=notified;await sync.receive(delta(2));assert.equal(notified,count,'Late duplicate frames are ignored');
+ queue.push(snapshot(6,[session('a',[message('fixed','after missing frames')])]));
+ await sync.receive(delta(6));assert.equal(latest.sessions[0].messages[0].id,'fixed','Sequence gaps recover through a baseline');
+ assert.deepEqual(requests.at(-1).args,{});
+ queue.push(snapshot(7,[session('a',[message('complete','recovered')])]));
+ await sync.receive(delta(7,{rootPatch:{activeSessionId:'wrong'},messagePatches:[{sessionId:'a',order:['missing'],upserts:[]}]}));
+ assert.equal(latest.activeSessionId,'a','Malformed patches never expose a half-applied state');
+ assert.equal(latest.sessions[0].messages[0].id,'complete');
+ queue.push({desktopSync:{kind:'batch'},frames:[delta(8,{rootPatch:{bridgeConnected:false}}),delta(9,{rootPatch:{bridgeConnected:true}})]});
+ const fetched=await sync.fetchState();assert.equal(fetched.bridgeConnected,true);
+ assert.deepEqual(requests.at(-1).args,{knownEpoch:'one',knownSequence:7},'Refresh uses compact catch-up');
+ queue.push(snapshot(0,[session('a',[])],'restarted'));
+ await sync.receive({desktopSync:{kind:'reset',epoch:'restarted',sequence:1}});
+ assert.deepEqual(latest.sessions[0].messages,[],'A backend restart cannot resurrect old messages');
+ await off();assert.equal(unlistened,1);
+ const before=notified;await sync.receive({desktopSync:{kind:'delta',epoch:'restarted',baseSequence:0,sequence:1},rootPatch:{bridgeConnected:false}});
+ assert.equal(notified,before,'Removed listeners stay removed');assert.deepEqual(errors,[]);
+ const legacy=createDesktopStateSync({invoke:async cmd=>cmd==='get_desktop_state'?null:{sessions:original},warn:()=>{}});
+ assert.deepEqual((await legacy.fetchState()).sessions,original,'Legacy fixtures/executables remain supported');
+ let resolveInitial,initialCalls=0,earlyValue,earlyOff=0;
+ const initial=createDesktopStateSync({invoke:async()=>{initialCalls++;return new Promise(resolve=>resolveInitial=resolve)}});
+ const early=initial.subscribe(value=>earlyValue=value,async()=>()=>earlyOff++);
+ await Promise.resolve();
+ const concurrent=initial.fetchState();
+ resolveInitial({...snapshot(0,[]),state:{sessions:[],composerLive:{a:{pendingDecision:{bubbleId:'already-pending'}}}}});
+ const stopEarly=await early;await concurrent;
+ assert.equal(initialCalls,1,'Subscription shares the in-flight initial fetch');
+ assert.equal(earlyValue.composerLive.a.pendingDecision.bubbleId,'already-pending','Existing decisions arrive without a push');
+ await stopEarly();assert.equal(earlyOff,1);
+ let failedOff=0,recovered,warning;
+ const failed=createDesktopStateSync({invoke:async()=>{throw Error('offline')},warn:error=>warning=error});
+ const stopFailed=await failed.subscribe(value=>recovered=value,async()=>()=>failedOff++);
+ assert.equal(warning.message,'offline');assert.equal(failedOff,0,'An offline bootstrap keeps listening');
+ await failed.receive({sessions:[],composerLive:{a:{pendingDecision:{bubbleId:'recovered'}}}});
+ assert.equal(recovered.composerLive.a.pendingDecision.bubbleId,'recovered','A later push recovers the decision channel');
+ await stopFailed();assert.equal(failedOff,1);
+ // Count actual message copies as a listener switches sessions in a large library.
+ let reads=0,selected;
+ const library=Array.from({length:64},(_,s)=>session('s'+s,Array.from({length:128},(_,i)=>({
+   id:'m'+i,ts:i,role:'assistant',get body(){reads++;return 'body '+s+'/'+i;}
+ }))));
+ const large=createDesktopStateSync({invoke:async()=>snapshot(0,library)});
+ const initialLibrary=await large.fetchState();
+ const initialReads=reads;
+ await large.subscribe(state=>{selected=state.sessions.find(row=>row.id===state.activeSessionId);},async()=>()=>{});
+ await large.subscribe(state=>{void state.activeSessionId;},async()=>()=>{});
+ reads=0;
+ await large.receive(delta(1,{rootPatch:{activeSessionId:'s9'}}));
+ const statusReads=reads;
+ assert.equal(selected.messages[0].body,'body 9/0');
+ const openedReads=reads-statusReads;
+ console.log(JSON.stringify({libraryMessages:8192,initialReads,statusReads,openedReads}));
+ if(!process.argv.includes('--measure-only')){
+  assert.equal(initialReads,0,'Receiving the library does not copy inactive messages');
+  assert.equal(statusReads,0,'Metadata listeners do not copy chat histories');
+  assert.equal(openedReads,128,'Opening the selected history copies only its messages');
+ }
+ selected.messages[0].body='local';
+ assert.equal(initialLibrary.sessions[9].messages[0].body,'body 9/0');
+ const untouched=initialLibrary.sessions[3];
+ reads=0;untouched.messages=[];assert.deepEqual(untouched.messages,[]);
+ assert.equal(reads,0,'Replacing an unread transcript does not materialize it first');
+ assert.equal(JSON.parse(JSON.stringify(initialLibrary.sessions[4])).messages[127].body,'body 4/127','Export can read an unopened session');
+ console.log('PASS: compact refresh, authoritative cache isolation, image/history preservation, edits, annotations, add/delete/reorder, gaps, restart and listener teardown.');
+})().catch(error=>{console.error(error);process.exitCode=1;});

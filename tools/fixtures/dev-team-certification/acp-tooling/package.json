@@ -1,0 +1,8 @@
+{
+  "name": "linger-dev-team-acp-preflight-tools",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pinned preflight tools only; never imported by Linger or its workflow runtime.",
+  "engines": { "node": ">=22" },
+  "dependencies": { "@agentclientprotocol/claude-agent-acp": "0.95.0" }
+}

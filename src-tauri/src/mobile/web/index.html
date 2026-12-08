@@ -1,0 +1,762 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#141414">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="format-detection" content="telephone=no">
+<title>Linger</title>
+<script>
+function lingerMobileNormalizeThemePref(value) {
+  return value === 'light' || value === 'system' ? value : 'dark';
+}
+function lingerMobileResolveTheme(pref, light) {
+  const normalized = lingerMobileNormalizeThemePref(pref);
+  return normalized === 'system' ? (light ? 'light' : 'dark') : normalized;
+}
+window.lingerMobileAppearance = (() => {
+  // iPhone 标签页和主屏应用由 WebKit 自动放置在系统安全区内。
+  var iphone = navigator.platform === 'iPhone' || navigator.userAgent.includes('(iPhone;');
+  if (!iphone) document.querySelector('meta[name="viewport"]').content += ', viewport-fit=cover';
+  const themeKey = 'linger.mobile.theme.v1';
+  const paletteKey = 'linger.mobile.palette.v1';
+  const names = { classic: '经典', celadon: '青瓷', amber: '琥珀纸', mulberry: '暮莓' };
+  const media = window.matchMedia?.('(prefers-color-scheme: light)');
+  const root = document.documentElement;
+  const browserColor = document.querySelector('meta[name="theme-color"]');
+  let pref = 'dark', palette = 'classic';
+  let statusBar;
+  if (!iphone) {
+    statusBar = document.createElement('meta');
+    statusBar.name = 'apple-mobile-web-app-status-bar-style';
+    document.head.appendChild(statusBar);
+  }
+  function normalizePalette(value) {
+    return Object.hasOwn(names, value) ? value : 'classic';
+  }
+  function restore(key = null) {
+    try {
+      if (!key || key === themeKey) pref = lingerMobileNormalizeThemePref(localStorage.getItem(themeKey));
+      if (!key || key === paletteKey) palette = normalizePalette(localStorage.getItem(paletteKey));
+    } catch {}
+  }
+  function paint() {
+    const resolved = lingerMobileResolveTheme(pref, media?.matches);
+    root.dataset.theme = resolved;
+    root.dataset.themePref = pref;
+    root.dataset.palette = palette;
+    root.style.colorScheme = resolved;
+    if (statusBar) statusBar.content = resolved === 'light' ? 'default' : 'black-translucent';
+  }
+  function syncBrowserColor() {
+    const color = getComputedStyle(root).getPropertyValue('--topbar-bg').trim();
+    if (color) browserColor.content = color;
+  }
+  function select(key, value) {
+    const isTheme = key === themeKey;
+    const next = isTheme ? lingerMobileNormalizeThemePref(value) : normalizePalette(value);
+    if (isTheme) pref = next;
+    else palette = next;
+    try { localStorage.setItem(key, next); } catch {}
+    refresh();
+  }
+  function refresh() {
+    paint();
+    syncBrowserColor();
+  }
+  restore();
+  paint();
+  return {
+    storageKeys: [themeKey, paletteKey],
+    names, media, restore, refresh, syncBrowserColor,
+    selectTheme: value => select(themeKey, value),
+    selectPalette: value => select(paletteKey, value),
+  };
+})();
+</script>
+<link rel="stylesheet" href="/dev-teams.css?v=pingfang-20261106">
+<script defer src="/dev-teams.js?v=motion-review-20261118"></script>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
+<!-- linger-build fill-c -->
+<link rel="stylesheet" href="/app.css?workspace-availability=20261208&amp;reply-retry=20261208&amp;send-progress=20261202&amp;v=status-icons-20261202&amp;followups=multiple-hold-20261115&amp;unread=auto-collapse-20261115&amp;compose=transaction-20261115&amp;stream=turn-typewriter-20261115&amp;collapse=reply-done-20261115&amp;interaction=review-20261115&amp;dock=bottom-stream-20261116&amp;summary=execution-polish-20261116&amp;turns=question-owned-20261117&amp;loading=detail-feedback-20261117&amp;motion=mobile-craft-20261119&amp;account-menu=typography-20261130&amp;backdrop=full-viewport-20261118&amp;quick-commands=create-20261118&amp;header=chat-execution-20261119&amp;account-presence=20261119-2&amp;images=message-feedback-20261119-2&amp;execution-sync=auto-20261119&amp;palette=warm-light-20261119&amp;tabs=20261119-2&amp;controls=20261119-3&amp;polish=20261119-5&amp;rows=text-first-20261120&amp;topbar-inset=20261120-system-safe-area&amp;review=mobile-polish-20261120-1&amp;compose-ui=preview-20261120&amp;composer-tools=20261120-2&amp;status-preview=20261120&amp;status-tab-motion=20261120-9&amp;status-tap=20261120&amp;create-menu=20261120&amp;appearance=20261120-4&amp;group-chevron=20261123&amp;send-status=20261123-1&amp;sheet-dismiss=20261126&amp;antigravity-picker=20261127&amp;antigravity-usage=20261127&amp;chat-jumps=20261129&amp;menu-layout=20261202">
+<script>lingerMobileAppearance.syncBrowserColor();</script>
+<link rel="stylesheet" href="/format-assets/linger-session-list.css?v=workflow-conversation-20261206">
+</head>
+<body>
+<!-- client-icons:start -->
+<!-- Generated by tools/sync-mobile-client-icons.cjs; Lobe Icons 1.99.0, MIT. See frontend/assets/client-icons/LICENSE. -->
+<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false" style="position:absolute;width:0;height:0;overflow:hidden">
+<symbol id="client-icon-cursor" fill="currentColor" fill-rule="evenodd" style="flex:none;line-height:1" viewBox="0 0 24 24"><title>Cursor</title><path d="M22.106 5.68L12.5.135a.998.998 0 00-.998 0L1.893 5.68a.84.84 0 00-.419.726v11.186c0 .3.16.577.42.727l9.607 5.547a.999.999 0 00.998 0l9.608-5.547a.84.84 0 00.42-.727V6.407a.84.84 0 00-.42-.726zm-.603 1.176L12.228 22.92c-.063.108-.228.064-.228-.061V12.34a.59.59 0 00-.295-.51l-9.11-5.26c-.107-.062-.063-.228.062-.228h18.55c.264 0 .428.286.296.514z"></path></symbol>
+<symbol id="client-icon-grok" fill="currentColor" fill-rule="evenodd" style="flex:none;line-height:1" viewBox="0 0 24 24"><title>Grok</title><path d="M9.27 15.29l7.978-5.897c.391-.29.95-.177 1.137.272.98 2.369.542 5.215-1.41 7.169-1.951 1.954-4.667 2.382-7.149 1.406l-2.711 1.257c3.889 2.661 8.611 2.003 11.562-.953 2.341-2.344 3.066-5.539 2.388-8.42l.006.007c-.983-4.232.242-5.924 2.75-9.383.06-.082.12-.164.179-.248l-3.301 3.305v-.01L9.267 15.292M7.623 16.723c-2.792-2.67-2.31-6.801.071-9.184 1.761-1.763 4.647-2.483 7.166-1.425l2.705-1.25a7.808 7.808 0 00-1.829-1A8.975 8.975 0 005.984 5.83c-2.533 2.536-3.33 6.436-1.962 9.764 1.022 2.487-.653 4.246-2.34 6.022-.599.63-1.199 1.259-1.682 1.925l7.62-6.815"></path></symbol>
+<symbol id="client-icon-openai" fill="currentColor" fill-rule="evenodd" style="flex:none;line-height:1" viewBox="0 0 24 24"><title>OpenAI</title><path d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"></path></symbol>
+<symbol id="client-icon-claude-color" style="flex:none;line-height:1" viewBox="0 0 24 24"><title>Claude</title><path d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z" fill="#D97757" fill-rule="nonzero"></path></symbol>
+<symbol id="client-icon-antigravity-color" style="flex:none;line-height:1" viewBox="0 0 24 24"><title>Antigravity</title><mask height="23" id="client-antigravity-color-lobe-icons-antigravity-0-_R_0_" maskUnits="userSpaceOnUse" width="24" x="0" y="1"><path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z" fill="#fff"></path></mask><g mask="url(#client-antigravity-color-lobe-icons-antigravity-0-_R_0_)"><g filter="url(#client-antigravity-color-lobe-icons-antigravity-1-_R_0_)"><path d="M-1.018-3.992c-.408 3.591 2.686 6.89 6.91 7.37 4.225.48 7.98-2.043 8.387-5.633.408-3.59-2.686-6.89-6.91-7.37-4.225-.479-7.98 2.043-8.387 5.633z" fill="#FFE432"></path></g><g filter="url(#client-antigravity-color-lobe-icons-antigravity-2-_R_0_)"><path d="M15.269 7.747c1.058 4.557 5.691 7.374 10.348 6.293 4.657-1.082 7.575-5.653 6.516-10.21-1.058-4.556-5.691-7.374-10.348-6.292-4.657 1.082-7.575 5.653-6.516 10.21z" fill="#FC413D"></path></g><g filter="url(#client-antigravity-color-lobe-icons-antigravity-3-_R_0_)"><path d="M-12.443 10.804c1.338 4.703 7.36 7.11 13.453 5.378 6.092-1.733 9.947-6.95 8.61-11.652C8.282-.173 2.26-2.58-3.833-.848-9.925.884-13.78 6.1-12.443 10.804z" fill="#00B95C"></path></g><g filter="url(#client-antigravity-color-lobe-icons-antigravity-4-_R_0_)"><path d="M-12.443 10.804c1.338 4.703 7.36 7.11 13.453 5.378 6.092-1.733 9.947-6.95 8.61-11.652C8.282-.173 2.26-2.58-3.833-.848-9.925.884-13.78 6.1-12.443 10.804z" fill="#00B95C"></path></g><g filter="url(#client-antigravity-color-lobe-icons-antigravity-5-_R_0_)"><path d="M-7.608 14.703c3.352 3.424 9.126 3.208 12.896-.483 3.77-3.69 4.108-9.459.756-12.883C2.69-2.087-3.083-1.871-6.853 1.82c-3.77 3.69-4.108 9.458-.755 12.883z" fill="#00B95C"></path></g><g filter="url(#client-antigravity-color-lobe-icons-antigravity-6-_R_0_)"><path d="M9.932 27.617c1.04 4.482 5.384 7.303 9.7 6.3 4.316-1.002 6.971-5.448 5.93-9.93-1.04-4.483-5.384-7.304-9.7-6.301-4.316 1.002-6.971 5.448-5.93 9.93z" fill="#3186FF"></path></g><g filter="url(#client-antigravity-color-lobe-icons-antigravity-7-_R_0_)"><path d="M2.572-8.185C.392-3.329 2.778 2.472 7.9 4.771c5.122 2.3 11.042.227 13.222-4.63 2.18-4.855-.205-10.656-5.327-12.955-5.122-2.3-11.042-.227-13.222 4.63z" fill="#FBBC04"></path></g><g filter="url(#client-antigravity-color-lobe-icons-antigravity-8-_R_0_)"><path d="M-3.267 38.686c-5.277-2.072 3.742-19.117 5.984-24.83 2.243-5.712 8.34-8.664 13.616-6.592 5.278 2.071 11.533 13.482 9.29 19.195-2.242 5.713-23.613 14.298-28.89 12.227z" fill="#3186FF"></path></g><g filter="url(#client-antigravity-color-lobe-icons-antigravity-9-_R_0_)"><path d="M28.71 17.471c-1.413 1.649-5.1.808-8.236-1.878-3.135-2.687-4.531-6.201-3.118-7.85 1.412-1.649 5.1-.808 8.235 1.878s4.532 6.2 3.119 7.85z" fill="#749BFF"></path></g><g filter="url(#client-antigravity-color-lobe-icons-antigravity-10-_R_0_)"><path d="M18.163 9.077c5.81 3.93 12.502 4.19 14.946.577 2.443-3.612-.287-9.727-6.098-13.658-5.81-3.931-12.502-4.19-14.946-.577-2.443 3.612.287 9.727 6.098 13.658z" fill="#FC413D"></path></g><g filter="url(#client-antigravity-color-lobe-icons-antigravity-11-_R_0_)"><path d="M-.915 2.684c-1.44 3.473-.97 6.967 1.05 7.804 2.02.837 4.824-1.3 6.264-4.772 1.44-3.473.97-6.967-1.05-7.804-2.02-.837-4.824 1.3-6.264 4.772z" fill="#FFEE48"></path></g></g><defs><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="17.587" id="client-antigravity-color-lobe-icons-antigravity-1-_R_0_" width="19.838" x="-3.288" y="-11.917"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="1.117"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="38.565" id="client-antigravity-color-lobe-icons-antigravity-2-_R_0_" width="38.9" x="4.251" y="-13.493"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="5.4"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="36.517" id="client-antigravity-color-lobe-icons-antigravity-3-_R_0_" width="40.955" x="-21.889" y="-10.592"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="4.591"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="36.517" id="client-antigravity-color-lobe-icons-antigravity-4-_R_0_" width="40.955" x="-21.889" y="-10.592"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="4.591"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="36.595" id="client-antigravity-color-lobe-icons-antigravity-5-_R_0_" width="36.632" x="-19.099" y="-10.278"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="4.591"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="34.087" id="client-antigravity-color-lobe-icons-antigravity-6-_R_0_" width="33.533" x=".981" y="8.758"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="4.363"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="35.276" id="client-antigravity-color-lobe-icons-antigravity-7-_R_0_" width="35.978" x="-6.143" y="-21.659"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="3.954"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="46.523" id="client-antigravity-color-lobe-icons-antigravity-8-_R_0_" width="45.114" x="-11.96" y="-.46"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="3.531"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="24.054" id="client-antigravity-color-lobe-icons-antigravity-9-_R_0_" width="25.094" x="10.485" y=".58"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="3.159"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="30.007" id="client-antigravity-color-lobe-icons-antigravity-10-_R_0_" width="33.508" x="5.833" y="-12.467"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="2.669"></feGaussianBlur></filter><filter color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse" height="26.151" id="client-antigravity-color-lobe-icons-antigravity-11-_R_0_" width="22.194" x="-8.355" y="-8.876"><feFlood flood-opacity="0" result="BackgroundImageFix"></feFlood><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"></feBlend><feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="3.303"></feGaussianBlur></filter></defs></symbol>
+<symbol id="client-icon-kiro-color" style="flex:none;line-height:1" viewBox="0 0 24 24"><title>Kiro</title><path d="M18.8 0H5.2A5.2 5.2 0 000 5.2v13.6A5.2 5.2 0 005.2 24h13.6a5.2 5.2 0 005.2-5.2V5.2A5.2 5.2 0 0018.8 0z" fill="#9046FF"></path><path d="M7.97 16.376c-1.644 3.642 1.86 4.556 4.443 2.424.76 2.39 3.608.607 4.631-1.247 2.251-4.084 1.342-8.249 1.108-9.108-1.6-5.859-9.6-5.869-10.976.03-.323 1.033-.328 2.206-.507 3.423-.09.617-.16 1.009-.393 1.655-.139.373-.323.7-.62 1.257-.458.865-.264 2.53 2.101 1.665l.224-.1h-.01l-.001.001z" fill="#fff"></path><path d="M12.722 10.985c-.656 0-.755-.785-.755-1.252 0-.423.074-.756.218-.97a.61.61 0 01.537-.283c.229 0 .428.095.567.289.159.218.243.55.243.964 0 .785-.303 1.252-.805 1.252h-.005zm2.703 0c-.656 0-.755-.785-.755-1.252 0-.423.074-.756.219-.97a.61.61 0 01.536-.283c.229 0 .428.095.567.289.159.218.243.55.243.964 0 .785-.303 1.252-.805 1.252h-.005z" fill="#000"></path></symbol>
+</svg>
+<!-- client-icons:end -->
+<svg aria-hidden="true" focusable="false" style="position:absolute;width:0;height:0;overflow:hidden">
+  <symbol id="quick-command-icon" viewBox="0 0 24 24">
+    <path d="M8 7h11M8 12h11M8 17h11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"></path>
+    <circle cx="4.5" cy="7" r="1.1" fill="currentColor"></circle>
+    <circle cx="4.5" cy="12" r="1.1" fill="currentColor"></circle>
+    <circle cx="4.5" cy="17" r="1.1" fill="currentColor"></circle>
+  </symbol>
+</svg>
+<div id="app">
+
+  <div id="flight-overlay" class="flight-overlay" hidden role="status" aria-live="polite">
+    <span class="flight-ring" aria-hidden="true"></span>
+    <span class="sr-only">正在加载</span>
+  </div>
+
+  <section id="list-screen" class="screen">
+    <header id="list-topbar" class="topbar">
+      <div class="list-brand-context">
+        <div class="brand"><img src="/icon.png" alt="" class="brand-icon"><span class="brand-name">Linger</span></div>
+        <div class="engine-filter-wrap">
+          <div id="engine-filter" class="engine-filter" role="group" aria-label="当前客户端"></div>
+          <div id="engine-more-menu" class="engine-more-menu" role="menu" aria-label="切换客户端" hidden></div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <span class="net-spin" aria-hidden="true"><span class="net-ring"></span></span>
+        <div class="unread-wrap">
+          <button id="turn-badge" class="chip" type="button" aria-expanded="false" aria-controls="unread-panel" hidden><span>全部未读</span> <span class="unread-badge-count"></span></button>
+          <section id="unread-panel" class="unread-panel" aria-labelledby="unread-panel-title" hidden>
+            <div class="engine-more-heading">
+              <div><strong id="unread-panel-title">全部客户端未读</strong><span>打开会话后标为已读</span></div>
+              <button id="unread-close" class="icon-btn" type="button" aria-label="关闭未读列表"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+            </div>
+            <div id="unread-list" class="unread-list"></div>
+          </section>
+        </div>
+        <div id="quota-bar" class="quota-bar" hidden></div>
+        <button id="compose-btn" class="icon-btn" type="button" aria-label="新建" aria-haspopup="dialog" aria-controls="create-mode-sheet" aria-expanded="false" title="新建普通会话或工作流"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+      </div>
+      <span id="conn-inline" class="conn-inline" role="status" aria-live="polite"><span class="spinner" aria-hidden="true"></span><span class="conn-text">正在连接…</span></span>
+    </header>
+    <header id="select-bar" class="topbar select-bar" hidden>
+      <button id="select-cancel" class="text-btn">取消</button>
+      <span id="select-count" class="select-count">已选 0</span>
+      <button id="select-all" class="text-btn">全选</button>
+    </header>
+    <div class="search-row">
+      <div class="list-search">
+        <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>
+        <input id="search" class="search" type="search" aria-label="搜索会话、任务或项目" placeholder="搜索会话或任务" enterkeyhint="search" autocomplete="off">
+      </div>
+      <button id="session-type-trigger" class="sl-type-trigger" type="button" aria-label="会话类型：全部类型" aria-haspopup="dialog" aria-controls="session-type-sheet" aria-expanded="false" hidden>
+        <span class="sl-filter-icon" aria-hidden="true"></span>
+      </button>
+        <details id="list-tools" class="list-tools" hidden>
+          <summary id="list-tools-trigger" aria-label="列表操作" title="列表操作">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+          </summary>
+          <div class="list-tools-menu" role="group" aria-label="列表操作">
+            <button id="groups-toggle" class="text-btn" type="button" hidden>
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 4h10a2 2 0 0 1 2 2v10"/><rect x="3" y="8" width="13" height="13" rx="2"/><path d="M6 14.5h7"/><path id="groups-toggle-plus" d="M9.5 11v7" hidden/></svg>
+              <span id="groups-toggle-label">全部折叠分组</span>
+            </button>
+            <button id="select-btn" class="text-btn" type="button" title="勾选多个会话进行批量操作" hidden>
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 6 2 2 4-4m-6 12 2 2 4-4m4-8h8m-8 10h8"/></svg>
+              批量选择
+            </button>
+            <button id="automation-history-button" class="text-btn" type="button" aria-haspopup="dialog" hidden>
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 1 2.7 6.4M3 7v5h5m4-5v5l3 2"/></svg>
+              自动执行记录
+            </button>
+            <button id="session-archive-button" class="text-btn" type="button" aria-haspopup="dialog" aria-controls="session-archive-page" aria-expanded="false" hidden>
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9m-9 4h4"/></svg>
+              <span id="session-archive-menu-label">归档与回收站</span>
+              <svg class="list-tools-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>
+            </button>
+            <div id="list-stop-all" class="list-tools-stop" hidden>
+              <button id="stop-all-btn" class="text-btn" type="button" aria-describedby="stop-all-description" title="长按停止当前客户端的全部可停止会话；键盘按回车两次确认">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="9"/><rect x="8.5" y="8.5" width="7" height="7" rx="1"/></svg>
+                <span id="stop-all-label">停止全部</span><span id="stop-all-count" class="list-tools-count" aria-hidden="true"></span>
+              </button>
+              <span id="stop-all-description" class="sr-only"></span>
+            </div>
+          </div>
+        </details>
+    </div>
+    <details id="bridge-help" class="bridge-help" hidden>
+      <summary><span id="bridge-chip" hidden>MCP 未连接</span><span class="bridge-help-action">连接说明</span></summary>
+      <p id="bridge-explanation"></p>
+    </details>
+    <div id="engine-note" class="engine-note" hidden></div>
+    <div id="status-filter" class="status-filter" role="radiogroup" aria-label="按状态过滤，可左右滑动切换"></div>
+    <main id="session-list" class="scroll" aria-busy="true">
+      <div class="skel-list" role="status">
+        <span class="sr-only">正在加载会话</span>
+        <div class="motion-loader" aria-hidden="true"><span class="spinner"></span><span>正在加载</span></div>
+        <div class="skel-row" aria-hidden="true"><span class="skel-bar skel" style="width:72%"></span><span class="skel-bar sm skel"></span></div>
+        <div class="skel-row" aria-hidden="true"><span class="skel-bar skel" style="width:54%"></span><span class="skel-bar sm skel"></span></div>
+        <div class="skel-row" aria-hidden="true"><span class="skel-bar skel" style="width:80%"></span><span class="skel-bar sm skel"></span></div>
+        <div class="skel-row" aria-hidden="true"><span class="skel-bar skel" style="width:46%"></span><span class="skel-bar sm skel"></span></div>
+        <div class="skel-row" aria-hidden="true"><span class="skel-bar skel" style="width:66%"></span><span class="skel-bar sm skel"></span></div>
+        <div class="skel-row" aria-hidden="true"><span class="skel-bar skel" style="width:58%"></span><span class="skel-bar sm skel"></span></div>
+      </div>
+    </main>
+    <div id="list-empty" class="empty" hidden>
+      <svg class="empty-icon" viewBox="0 0 48 48" width="42" height="42" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10 10h28v20H25l-9 8v-8h-6z"/><path d="M17 18h14M17 23h9"/></svg>
+      <p id="empty-title">还没有会话</p>
+      <p id="empty-sub" class="empty-sub">在 Cursor 里让 agent 调一次 wait_for_user_input，会话就会出现在这里</p>
+      <div class="empty-actions"><button id="empty-clear" class="text-btn" type="button" hidden>清空搜索</button><button id="empty-all" class="text-btn" type="button" hidden>查看全部</button><button id="empty-clear-type" class="text-btn" type="button" hidden>清除类型筛选</button></div>
+    </div>
+    <footer id="select-actions" class="composer select-actions" hidden>
+      <button id="select-stop" class="danger-btn" disabled>停止</button>
+      <button id="select-delete" class="danger-btn" disabled>删除</button>
+    </footer>
+  </section>
+
+  <section id="workflow-conversation-screen" class="screen" hidden></section>
+  <section id="chat-screen" class="screen" hidden>
+    <header class="topbar">
+      <button id="back-btn" class="icon-btn" aria-label="返回">‹</button>
+      <div class="chat-heading">
+        <div class="chat-title-row">
+          <div id="chat-title" class="chat-title" role="heading" aria-level="1" tabindex="-1"></div>
+          <span id="chat-transport" class="chat-transport" hidden></span>
+          <span id="conn-inline-chat" class="conn-inline" role="status" aria-live="polite"><span class="spinner" aria-hidden="true"></span><span class="conn-text">正在连接…</span></span>
+        </div>
+        <div id="chat-sub" class="chat-sub" hidden></div>
+      </div>
+      <span class="net-spin" aria-hidden="true"><span class="net-ring"></span></span>
+      <button id="busy-btn" class="text-btn busy-btn" type="button" aria-pressed="false" aria-label="自动回复" title="只给当前这场设置">自动回复</button>
+    </header>
+    <div class="chat-thread">
+      <div id="chat-load-error" hidden role="status" aria-live="polite">
+        <span>会话加载失败，请检查连接后重试</span>
+        <button id="chat-load-retry" type="button" class="text-btn">重新加载</button>
+      </div>
+      <div class="chat-transcript">
+        <main id="messages" class="scroll" aria-label="会话消息" tabindex="0"><div id="turn-live" class="turn-live" hidden><button id="stop-btn" class="stop-btn turn-live-stop" type="button" aria-busy="false" hidden><span class="stop-action-icon" aria-hidden="true"></span><span class="stop-action-label">停止</span></button></div></main>
+        <div class="chat-transcript-actions">
+          <button id="turn-jump" class="turn-jump" type="button" hidden aria-label="查看当前回合执行过程">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            <span>查看执行</span>
+          </button>
+          <div id="chat-history-jumps" class="linger-chat-jumps" role="group" aria-label="聊天记录跳转" inert></div>
+        </div>
+      </div>
+      <span id="execution-sync-status" class="sr-only" role="status"></span>
+      <div id="execution-sync" class="execution-sync" aria-hidden="true" hidden>
+        <span id="execution-sync-label"></span>
+      </div>
+      <div id="turn-dock" class="turn-dock" hidden></div>
+      <div id="chat-loading" hidden role="status" aria-live="polite">
+        <div class="chat-load-status" aria-hidden="true">
+          <span class="chat-load-spinner"></span>
+          <span>正在加载会话…</span>
+        </div>
+        <div id="chat-loading-preview" class="msg" hidden>
+          <span class="msg-time">最近消息摘要</span>
+          <div class="bubble"></div>
+        </div>
+        <div class="chat-load-skel" aria-hidden="true">
+          <div class="chat-load-bubble is-assistant">
+            <span class="skel"></span>
+            <span class="skel sm"></span>
+          </div>
+          <div class="chat-load-bubble is-user">
+            <span class="skel"></span>
+          </div>
+          <div class="chat-load-bubble is-assistant">
+            <span class="skel"></span>
+            <span class="skel sm"></span>
+            <span class="skel xs"></span>
+          </div>
+        </div>
+        <span class="sr-only">正在加载会话</span>
+      </div>
+    </div>
+    <div id="workflow-chat-repair" class="wf-chat-repair-host" hidden></div>
+    <div class="chat-reply-area">
+      <div id="wait-bar" class="wait-bar" hidden>
+        <span class="wait-pulse" aria-hidden="true"></span>
+        <span id="wait-label">正在等待你的回复</span>
+        <span id="wait-count" class="wait-count" hidden></span>
+        <span id="wait-timer" class="wait-timer" hidden></span>
+        <button id="wait-stop-btn" class="stop-btn">停止</button>
+      </div>
+      <div id="busy-arm" class="busy-arm" hidden>
+        <svg class="busy-arm-ring" viewBox="0 0 36 36" aria-hidden="true">
+          <circle class="busy-arm-track" cx="18" cy="18" r="15"></circle>
+          <circle id="busy-arm-arc" class="busy-arm-arc" cx="18" cy="18" r="15"></circle>
+        </svg>
+        <div class="busy-arm-copy">
+          <div class="busy-arm-title"><span id="busy-arm-secs" class="busy-arm-secs"></span><span id="busy-arm-label"> 秒后自动回复</span></div>
+          <div id="busy-arm-note" class="busy-arm-note"></div>
+        </div>
+        <button id="busy-arm-skip" class="busy-arm-skip" type="button">这次不发</button>
+        <i id="busy-arm-fill" class="busy-arm-fill" aria-hidden="true"></i>
+      </div>
+      <div id="outbox" class="outbox" hidden></div>
+      <div id="followups" class="followups" hidden>
+        <div id="followup-options" class="followup-options" role="group" aria-label="推荐回复"></div>
+        <button id="followup-edit" class="followup-edit" type="button" aria-pressed="false"
+          aria-controls="followup-options" aria-label="将建议填入草稿" title="启用后，点建议填入草稿">填入</button>
+      </div>
+    </div>
+    <footer class="composer chat-composer">
+      <div class="composer-box">
+        <div id="cmd-sheet" class="cmd-pop" role="dialog" aria-labelledby="cmd-title" hidden>
+          <div class="sheet-head">
+            <div id="cmd-title" class="sheet-title">快捷指令</div>
+            <button id="cmd-close" class="icon-btn" type="button" aria-label="关闭">×</button>
+          </div>
+          <p id="cmd-hint" class="cmd-hint">点文字就发送，填入只放进输入框。</p>
+          <div id="cmd-read-status" class="cmd-read-state" role="status" hidden>
+            <p id="cmd-read-note"></p>
+            <button id="cmd-retry" class="cmd-retry" type="button">重新读取</button>
+          </div>
+          <div id="cmd-body" class="cmd-body"></div>
+          <form id="cmd-editor" class="cmd-editor" hidden>
+            <div class="cmd-editor-body">
+              <label id="cmd-editor-label" class="cmd-editor-label" for="cmd-text">编辑指令</label>
+              <textarea id="cmd-text" rows="3" maxlength="2000" placeholder="写一条常发的话"></textarea>
+            </div>
+            <div class="cmd-editor-actions">
+              <button type="button" id="cmd-cancel">取消</button>
+              <button type="button" id="cmd-save">保存</button>
+            </div>
+          </form>
+          <button type="button" id="cmd-add" class="cmd-add" data-act="add" hidden>新增指令</button>
+        </div>
+        <div id="session-model-sheet" class="model-pop" role="dialog" aria-labelledby="session-model-title" hidden>
+          <div class="sheet-head">
+            <div id="session-model-title" class="sheet-title">模型和档位</div>
+            <button id="session-model-close" class="icon-btn" type="button" aria-label="关闭">×</button>
+          </div>
+          <div id="session-model-note" class="field-note" hidden></div>
+          <main id="session-model-body" class="scroll compose-body"></main>
+        </div>
+        <div id="task-resume" class="linger-task-resume-host" hidden></div>
+        <div id="chatgpt-lifecycle" class="linger-chatgpt-lifecycle-host" hidden></div>
+        <section id="decision-card" class="decision-card" role="region" aria-label="需要你的决策" hidden></section>
+        <div id="attach-strip" class="attach-strip" hidden></div>
+        <textarea id="input" rows="1" placeholder="回复 agent…" enterkeyhint="enter"></textarea>
+        <div id="mode-row" class="mode-row" hidden>
+          <div id="mode-chips" class="mode-chips">
+            <button type="button" class="status-chip" data-mode="agent">Agent</button>
+            <button type="button" class="status-chip" data-mode="plan">Plan</button>
+            <button type="button" class="status-chip" data-mode="chat">Ask</button>
+          </div>
+          <button type="button" id="mode-collapse" class="mode-collapse">收起</button>
+        </div>
+        <div class="composer-bar">
+          <button type="button" id="attach-btn" class="attach-btn" aria-label="添加图片">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"></rect>
+              <circle cx="9" cy="10" r="1.6" fill="currentColor"></circle>
+              <path d="M3 16l5-4 4 3 3-2 6 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"></path>
+            </svg>
+          </button>
+          <button type="button" id="cmd-btn" class="attach-btn" aria-label="快捷指令" aria-haspopup="dialog" aria-controls="cmd-sheet" aria-expanded="false">
+            <svg width="18" height="18" aria-hidden="true"><use href="#quick-command-icon"></use></svg>
+          </button>
+          <input id="attach-input" type="file" accept="image/*" multiple hidden>
+          <div id="composer-tools" class="composer-tools" hidden>
+            <button type="button" id="mode-peek" class="mode-peek" hidden>Agent</button>
+            <button type="button" id="model-peek" class="mode-peek" hidden>模型</button>
+          </div>
+          <button type="button" id="send-btn" class="send-btn" disabled><span id="send-btn-label">发送</span></button>
+        </div>
+      </div>
+    </footer>
+  </section>
+
+  <div id="create-mode-sheet" class="create-mode-overlay" hidden>
+    <button id="create-mode-backdrop" class="create-mode-backdrop" type="button" aria-label="关闭新建菜单" tabindex="-1"></button>
+    <section class="create-mode-panel" role="dialog" aria-modal="true" aria-labelledby="create-mode-title">
+      <button id="create-mode-cancel" class="create-mode-handle" type="button" aria-label="关闭新建菜单"></button>
+      <h2 id="create-mode-title" tabindex="-1">新建</h2>
+      <div class="create-mode-options">
+        <button id="create-conversation" class="create-mode-option" type="button">
+          <span class="create-mode-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 3V6a2 2 0 0 1 2-2Z"/></svg></span>
+          <span class="create-mode-copy"><strong>普通会话</strong></span>
+          <span class="create-mode-arrow" aria-hidden="true">›</span>
+        </button>
+        <button id="workflow-launch" class="create-mode-option" type="button" aria-haspopup="dialog" aria-controls="linger-workflows">
+          <span class="create-mode-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="15" y="15" width="6" height="6" rx="1.5"/><path d="M9 6h6a3 3 0 0 1 3 3v6m-3-3 3 3 3-3"/></svg></span>
+          <span class="create-mode-copy"><strong>工作流</strong><span>按模板执行</span></span>
+          <span class="create-mode-arrow" aria-hidden="true">›</span>
+        </button>
+      </div>
+    </section>
+  </div>
+
+  <div id="busy-sheet" class="sheet" hidden>
+    <div class="sheet-head">
+      <div class="sheet-title">自动回复</div>
+      <button id="busy-close" class="icon-btn" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="busy-body">
+      <p class="field-note">只作用于当前这场。开着时，这场的每条等待倒计时后都会发下面这句话。次数满了就停，重新打开从 0 再计。Grok Bot 不代回。到点由桌面停。</p>
+      <div class="busy-durations">
+        <button type="button" data-minutes="0">直到关掉</button>
+        <button type="button" data-minutes="30">30 分钟</button>
+        <button type="button" data-minutes="60">1 小时</button>
+        <button type="button" data-minutes="120">2 小时</button>
+      </div>
+      <p id="busy-status" class="busy-status"></p>
+      <p id="busy-mode-error" class="busy-mode-error" role="alert"></p>
+      <div class="busy-delay">
+        <span>发送前等待</span>
+        <button type="button" data-step="-1" aria-label="少一秒">−</button>
+        <input id="busy-delay" type="number" min="0" max="60" step="1" inputmode="numeric" aria-label="等待秒数" value="2">
+        <span>秒</span>
+        <button type="button" data-step="1" aria-label="多一秒">+</button>
+      </div>
+      <p class="busy-delay-note">0 到 60 秒。改了之后，这场正在倒计时的从现在重算。别的会话用自己的秒数。</p>
+      <div class="busy-delay">
+        <span>最多代回</span>
+        <button type="button" data-count="-1" aria-label="少一次">−</button>
+        <input id="busy-max" type="number" min="1" max="99" step="1" inputmode="numeric" aria-label="代回次数" value="3">
+        <span>次</span>
+        <button type="button" data-count="1" aria-label="多一次">+</button>
+        <button type="button" id="busy-max-none" data-unlimited="1">不限</button>
+      </div>
+      <p class="busy-delay-note">1 到 99 次，或点不限。改大、或不限之后，这场还在等的下一条会接着发。改到已用次数及以下，正在倒计时的这次取消。</p>
+      <label class="busy-note-label">自动回复这句话
+        <textarea id="busy-note" maxlength="80" rows="3" placeholder="我这会儿不在。顺着你现在的做法做下去；要删数据、发版、提交推送、花钱，或有两个方案要选的时候，停下来等我。"></textarea>
+      </label>
+      <button id="busy-off" class="text-btn" type="button" hidden>关闭这场自动回复</button>
+    </div>
+  </div>
+
+  <div id="compose-sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="compose-title" hidden>
+    <div class="sheet-head">
+      <div id="compose-title" class="sheet-title">新建会话</div>
+      <button id="compose-close" class="icon-btn" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="compose-stage">
+    <fieldset id="compose-fields" class="scroll compose-body" aria-label="新会话设置">
+      <div id="compose-cursor-block">
+        <div class="field-label">窗口</div>
+        <div id="compose-clients-field" class="pick-select">
+          <button type="button" id="compose-clients-trigger" class="pick-select-trigger" hidden aria-haspopup="listbox" aria-expanded="false" aria-controls="compose-clients" aria-label="发到哪个窗口">
+            <span id="compose-clients-swatch" class="pick-swatch group-swatch" hidden></span>
+            <span class="pick-main">
+              <span id="compose-clients-name" class="pick-name">选择窗口</span>
+              <span id="compose-clients-sub" class="pick-sub"></span>
+            </span>
+            <span id="compose-clients-tag" class="pick-tag" hidden></span>
+            <span class="pick-select-chevron" aria-hidden="true"></span>
+          </button>
+          <div id="compose-clients-empty" class="pick-empty">正在找在线的 Cursor 窗口…</div>
+        </div>
+        <label class="field-label compose-section-label" for="compose-text">第一句</label>
+        <div class="composer-box">
+          <div id="compose-attach-strip" class="attach-strip" hidden></div>
+          <textarea id="compose-text" class="compose-text" rows="3" placeholder="描述要做的事，也可以只发图片"></textarea>
+          <div class="composer-bar">
+            <button type="button" id="compose-attach-btn" class="attach-btn" aria-label="添加图片">
+              <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                <rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"></rect>
+                <circle cx="9" cy="10" r="1.6" fill="currentColor"></circle>
+                <path d="M3 16l5-4 4 3 3-2 6 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"></path>
+              </svg>
+            </button>
+            <button type="button" class="attach-btn" data-compose-command="compose-text" aria-label="快捷指令" title="快捷指令" aria-haspopup="dialog" aria-controls="cmd-sheet" aria-expanded="false">
+              <svg width="18" height="18" aria-hidden="true"><use href="#quick-command-icon"></use></svg>
+            </button>
+          </div>
+        </div>
+        <div class="field-label compose-section-label">模型</div>
+        <div class="compose-model-row">
+          <button type="button" id="compose-model-trigger" class="pick-item" data-model="" disabled>
+            <div class="pick-main">
+              <div id="compose-model-name" class="pick-name">加载中…</div>
+              <div id="compose-model-sub" class="pick-sub"></div>
+            </div>
+            <span class="pick-chevron" aria-hidden="true">›</span>
+          </button>
+        </div>
+        <div id="compose-model-note" class="field-note" hidden></div>
+        <div id="compose-params" class="param-list" hidden></div>
+        <div class="field-label compose-section-label">模式</div>
+        <div id="compose-mode-row" class="mode-row" role="group" aria-label="会话模式">
+          <button type="button" class="status-chip on" data-mode="agent">Agent</button>
+          <button type="button" class="status-chip" data-mode="plan">Plan</button>
+          <button type="button" class="status-chip" data-mode="chat">Ask</button>
+        </div>
+      </div>
+      <div id="compose-bot-block" hidden>
+        <div class="field-label">Bot Agent</div>
+        <div id="compose-agents" class="pick-list"></div>
+        <div id="compose-bot-note" class="field-note" hidden></div>
+        <label class="field-label compose-section-label" for="compose-bot-text">第一句（可选）</label>
+        <div class="composer-box">
+          <div id="compose-bot-attach-strip" class="attach-strip" hidden></div>
+          <textarea id="compose-bot-text" class="compose-text" rows="3" placeholder="描述要做的事"></textarea>
+          <div class="composer-bar">
+            <button type="button" id="compose-bot-attach-btn" class="attach-btn" aria-label="添加图片">
+              <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                <rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"></rect>
+                <circle cx="9" cy="10" r="1.6" fill="currentColor"></circle>
+                <path d="M3 16l5-4 4 3 3-2 6 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"></path>
+              </svg>
+            </button>
+            <button type="button" class="attach-btn" data-compose-command="compose-bot-text" aria-label="快捷指令" title="快捷指令" aria-haspopup="dialog" aria-controls="cmd-sheet" aria-expanded="false">
+              <svg width="18" height="18" aria-hidden="true"><use href="#quick-command-icon"></use></svg>
+            </button>
+          </div>
+        </div>
+        <p class="field-note">电脑端 Grok Bot 未就绪时，可先创建会话。</p>
+      </div>
+      <div id="compose-grok-block" hidden>
+        <div class="field-label">项目</div>
+        <div id="compose-grok-workspace-field" class="pick-select">
+          <button type="button" id="compose-grok-workspace-trigger" class="pick-select-trigger" hidden aria-haspopup="listbox" aria-expanded="false" aria-controls="compose-grok-workspaces" aria-label="在哪个项目里新建">
+            <span class="pick-main">
+              <span id="compose-grok-workspace-name" class="pick-name">选择项目</span>
+              <span id="compose-grok-workspace-path" class="pick-sub"></span>
+            </span>
+            <span id="compose-grok-workspace-unavailable" class="pick-tag pick-tag-unavailable" hidden>目录不可用</span>
+            <span class="pick-select-chevron" aria-hidden="true"></span>
+          </button>
+          <div id="compose-grok-workspace-empty" class="pick-empty" hidden>没有可选项目。请先在电脑端打开项目。</div>
+        </div>
+        <div id="compose-chatgpt-transport-block" hidden>
+          <div class="field-label">运行通道</div>
+          <div id="compose-chatgpt-transport" class="compose-transport" role="group" aria-label="ChatGPT 运行通道"></div>
+          <p id="compose-chatgpt-transport-note" class="field-note"></p>
+        </div>
+        <label class="field-label compose-section-label" for="compose-grok-text">第一句（可选）</label>
+        <div class="composer-box">
+          <div id="compose-grok-attach-strip" class="attach-strip" hidden></div>
+          <textarea id="compose-grok-text" class="compose-text" rows="3" placeholder="描述要做的事"></textarea>
+          <div id="compose-grok-mode-row" class="mode-row" hidden>
+            <div class="mode-chips">
+              <button type="button" class="status-chip" data-mode="default">正常</button>
+              <button type="button" class="status-chip" data-mode="plan">计划</button>
+              <button type="button" class="status-chip" data-mode="auto">自动</button>
+              <button type="button" class="status-chip on" data-mode="bypassPermissions">始终批准</button>
+            </div>
+            <button type="button" id="compose-grok-mode-collapse" class="mode-collapse">收起</button>
+          </div>
+          <div id="compose-grok-bar" class="composer-bar">
+            <button type="button" id="compose-grok-attach-btn" class="attach-btn" aria-label="添加图片">
+              <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                <rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"></rect>
+                <circle cx="9" cy="10" r="1.6" fill="currentColor"></circle>
+                <path d="M3 16l5-4 4 3 3-2 6 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"></path>
+              </svg>
+            </button>
+            <button type="button" class="attach-btn" data-compose-command="compose-grok-text" aria-label="快捷指令" title="快捷指令" aria-haspopup="dialog" aria-controls="cmd-sheet" aria-expanded="false">
+              <svg width="18" height="18" aria-hidden="true"><use href="#quick-command-icon"></use></svg>
+            </button>
+            <div id="compose-grok-tools" class="composer-tools">
+              <button type="button" id="compose-grok-mode-peek" class="mode-peek">始终批准</button>
+              <button type="button" id="compose-grok-model-peek" class="mode-peek" disabled>加载中…</button>
+            </div>
+          </div>
+        </div>
+        <p id="compose-antigravity-note" class="field-note" hidden>首次发送前，请在 Antigravity 打开该项目。</p>
+      </div>
+      <input id="compose-attach-input" type="file" accept="image/*" multiple hidden>
+      <div id="compose-status" class="field-note" role="status" aria-live="polite" hidden></div>
+    </fieldset>
+    <footer id="compose-footer" class="composer">
+      <button id="compose-send" class="send-btn wide" aria-live="polite" disabled>发出并开始</button>
+    </footer>
+    </div>
+    <div id="compose-clients" class="pick-select-menu" role="listbox" aria-label="发到哪个窗口" hidden></div>
+    <div id="compose-grok-workspaces" class="pick-select-menu" role="listbox" aria-label="在哪个项目里新建" hidden></div>
+  </div>
+
+  <div id="compose-model-sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="compose-model-title" hidden>
+    <div class="sheet-head">
+      <div id="compose-model-title" class="sheet-title">选择模型</div>
+      <button id="compose-model-close" class="icon-btn" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="search-row">
+      <input id="compose-model-search" class="search" type="search" aria-label="搜索模型" placeholder="搜索模型" enterkeyhint="search" autocomplete="off">
+    </div>
+    <main class="scroll compose-model-body">
+      <div id="compose-model-list" class="pick-list"></div>
+      <div id="compose-grok-effort-block" class="compose-model-effort" hidden>
+        <div class="field-label">推理档位</div>
+        <div id="compose-grok-effort" class="compose-effort"></div>
+      </div>
+        <div id="compose-chatgpt-speed-block" class="compose-model-effort" hidden>
+          <div class="field-label">速度 / 倍速</div>
+          <div id="compose-chatgpt-speed" class="compose-effort"></div>
+          <div class="field-note">快速模式会增加用量，倍率以客户端当前可用选项为准。</div>
+        </div>
+    </main>
+  </div>
+
+  <section id="theme-sheet" data-account-page="appearance" hidden>
+    <div class="theme-body">
+      <div class="theme-options" role="group" aria-label="明暗模式">
+        <button type="button" class="status-chip on" data-theme-pref="dark" aria-pressed="true">深色</button>
+        <button type="button" class="status-chip" data-theme-pref="light" aria-pressed="false">浅色</button>
+        <button type="button" class="status-chip" data-theme-pref="system" aria-pressed="false">跟随系统</button>
+      </div>
+      <div class="palette-options" role="group" aria-label="主题配色">
+        <button type="button" class="palette-choice" data-palette-choice="classic" aria-pressed="true">
+          <span class="palette-preview" data-palette-preview="classic" aria-hidden="true"><span>检查退款重试</span><span>已补齐回归用例</span></span>
+          <span class="palette-choice-label">经典 <span aria-hidden="true">✓</span></span>
+        </button>
+        <button type="button" class="palette-choice" data-palette-choice="celadon" aria-pressed="false">
+          <span class="palette-preview" data-palette-preview="celadon" aria-hidden="true"><span>检查退款重试</span><span>已补齐回归用例</span></span>
+          <span class="palette-choice-label">青瓷 <span aria-hidden="true">✓</span></span>
+        </button>
+        <button type="button" class="palette-choice" data-palette-choice="amber" aria-pressed="false">
+          <span class="palette-preview" data-palette-preview="amber" aria-hidden="true"><span>检查退款重试</span><span>已补齐回归用例</span></span>
+          <span class="palette-choice-label">琥珀纸 <span aria-hidden="true">✓</span></span>
+        </button>
+        <button type="button" class="palette-choice" data-palette-choice="mulberry" aria-pressed="false">
+          <span class="palette-preview" data-palette-preview="mulberry" aria-hidden="true"><span>检查退款重试</span><span>已补齐回归用例</span></span>
+          <span class="palette-choice-label">暮莓 <span aria-hidden="true">✓</span></span>
+        </button>
+      </div>
+      <p class="field-note">只对这台手机生效，不影响电脑。</p>
+    </div>
+  </section>
+
+  <section id="alerts-sheet" data-account-page="alerts" hidden>
+    <p class="field-note" data-alerts-unavailable>连接就绪后可设置提醒。</p>
+    <div class="alerts-body" hidden>
+      <section class="alerts-block">
+        <div class="field-label">免打扰</div>
+        <label class="check alerts-check"><input id="alerts-dnd" type="checkbox"> 回复完成时不提醒我</label>
+        <span class="field-note">开着时不推锁屏通知、不响、不振、不弹提示；会话照常同步，列表的未读圆点与计数照常。只对这台手机生效，不影响电脑。</span>
+      </section>
+      <section class="alerts-block">
+        <div class="field-label">锁屏提醒（系统通知）</div>
+        <p id="alerts-push-status" class="alerts-status"></p>
+        <div class="alerts-actions">
+          <button id="alerts-enable" class="send-btn wide" hidden>开启锁屏提醒</button>
+          <button id="alerts-test" class="text-btn" hidden>5 秒后推一条测试</button>
+          <button id="alerts-disable" class="text-btn off" hidden>关闭锁屏提醒</button>
+        </div>
+      </section>
+      <section class="alerts-block">
+        <div class="field-label">前台提示音</div>
+        <label class="check alerts-check"><input id="alerts-sound" type="checkbox"> 会话回复完成时响一声</label>
+        <span class="field-note">页面亮屏在前台时有效，正在看的会话也会响；跟随媒体音量，静音拨片不影响。</span>
+      </section>
+    </div>
+  </section>
+
+  <section id="pair-screen" class="screen pair" hidden>
+    <img src="/icon.png" alt="" class="pair-icon">
+    <h1 id="account-title">登录 Linger</h1>
+    <p id="account-hint">用电脑上注册的邮箱登录。手机上不能注册。</p>
+    <div id="account-gate" class="account-gate">
+      <form id="account-login" novalidate>
+        <label>邮箱<input id="account-login-email" type="email" inputmode="email" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="username" required></label>
+        <label>密码<input id="account-login-pass" type="password" autocomplete="current-password" enterkeyhint="go" required></label>
+        <button type="submit">登录</button>
+        <button type="button" id="account-to-forgot" class="account-link">找回密码</button>
+      </form>
+      <form id="account-forgot" hidden>
+        <label>邮箱<input id="account-forgot-email" type="email" autocomplete="username" required></label>
+        <label for="account-forgot-cap">图形验证码</label>
+        <div class="account-row"><img id="account-fcap" alt="图形验证码"><button type="button" id="account-fcap-refresh">换一张</button></div>
+        <input id="account-forgot-cap" autocomplete="off" required>
+        <button type="button" id="account-fsend">发送验证码</button>
+        <label>邮箱验证码<input id="account-forgot-code" inputmode="numeric" autocomplete="one-time-code" required></label>
+        <label>新密码<input id="account-forgot-pass" type="password" autocomplete="new-password" required></label>
+        <button type="submit">重置密码</button>
+        <button type="button" id="account-to-login" class="account-link">返回登录</button>
+      </form>
+      <p id="account-err" class="account-err"></p>
+    </div>
+    <p class="empty-sub">用和电脑上同一个邮箱登录。电脑上的 Linger 要开着。</p>
+  </section>
+
+  <dialog id="image-lightbox" class="image-lightbox" aria-label="查看图片" hidden>
+    <button id="image-lightbox-close" class="image-lightbox-close" type="button" aria-label="关闭图片预览" autofocus>×</button>
+    <div id="image-lightbox-count" class="image-lightbox-count" hidden></div>
+    <div class="image-lightbox-stage">
+      <img id="image-lightbox-img" alt="">
+    </div>
+  </dialog>
+  <dialog id="group-delete-dialog" class="group-delete-dialog" aria-labelledby="group-delete-title"
+          aria-describedby="group-delete-name group-delete-description">
+    <div class="group-delete-icon" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 6h18M9 6V4h6v2M5 6l1 14h12l1-14M10 10v6M14 10v6"/>
+      </svg>
+    </div>
+    <h2 id="group-delete-title">删除分组？</h2>
+    <p id="group-delete-name" class="group-delete-name"></p>
+    <p id="group-delete-description" class="group-delete-description"></p>
+    <div class="group-delete-actions">
+      <button id="group-delete-cancel" type="button" autofocus>取消</button>
+      <button id="group-delete-confirm" type="button">删除分组</button>
+    </div>
+  </dialog>
+  <dialog id="session-type-sheet" class="sl-list-sheet" aria-labelledby="session-type-heading">
+    <header><h2 id="session-type-heading">会话类型</h2><button type="button" class="sl-dialog-button" data-list-sheet-close>关闭</button></header>
+    <div id="session-type-options" role="menu" aria-labelledby="session-type-heading"></div>
+  </dialog>
+  <dialog id="session-archive-page" class="session-archive-page" aria-labelledby="session-archive-heading">
+    <header class="session-archive-header">
+      <button id="session-archive-back" class="text-btn" type="button" autofocus>
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4 6 8l4 4"/></svg>
+        返回
+      </button>
+      <h2 id="session-archive-heading">归档与回收站</h2>
+    </header>
+    <div id="session-archive-tabs" class="session-archive-tabs" role="tablist" aria-label="会话状态">
+      <button id="session-tab-archived" type="button" role="tab" data-archive-tab="archived" aria-controls="session-archived-items" aria-selected="true">已归档</button>
+      <button id="session-tab-unavailable" type="button" role="tab" data-archive-tab="unavailable" aria-controls="session-unavailable-items" aria-selected="false" tabindex="-1">不可用</button>
+      <button id="session-tab-trash" type="button" role="tab" data-archive-tab="trash" aria-controls="session-trash-items" aria-selected="false" tabindex="-1">回收站</button>
+    </div>
+    <div id="session-archive-scroll" class="scroll">
+      <section id="session-archived-items" role="tabpanel" aria-labelledby="session-tab-archived"></section>
+      <section id="session-unavailable-items" role="tabpanel" aria-labelledby="session-tab-unavailable" hidden></section>
+      <section id="session-trash-items" role="tabpanel" aria-labelledby="session-tab-trash" aria-live="polite" hidden></section>
+    </div>
+  </dialog>
+  <div id="toast" class="toast" hidden></div>
+  <button id="turn-notice" class="turn-notice" type="button">
+    <span class="turn-notice-dot" aria-hidden="true"></span>
+    <span class="turn-notice-body">
+      <span id="turn-notice-title" class="turn-notice-title"></span>
+      <span id="turn-notice-sub" class="turn-notice-sub"></span>
+    </span>
+    <span class="turn-notice-chevron" aria-hidden="true">›</span>
+  </button>
+</div>
+<script src="/markdown-it.umd.min.js"></script>
+<link rel="stylesheet" href="/format-assets/linger-format.css?v=mobile-polish-20261120-1">
+<script src="/format-assets/linger-format.js?v=command-outcomes-20261105"></script>
+<script src="/format-assets/linger-chatgpt-mirror.js?v=workflow-chat-20261130-2"></script>
+<link rel="stylesheet" href="/format-assets/linger-chatgpt-resume.css">
+<script src="/format-assets/linger-chatgpt-resume.js"></script>
+<script src="/format-assets/linger-chatgpt-lifecycle.js"></script>
+<link rel="stylesheet" href="/format-assets/linger-chatgpt-reset.css?v=quota-contrast-20261201">
+<script src="/format-assets/linger-chatgpt-reset.js?v=quota-panel-20261126"></script>
+<link rel="stylesheet" href="/format-assets/linger-client-accounts.css?v=desktop-login-20261201">
+<script src="/format-assets/linger-client-accounts.js?v=claude-switch-20261202"></script>
+<link rel="stylesheet" href="/artifacts.css?v=pingfang-20261106">
+<script defer src="/artifacts.js?v=image-preload-20261105&amp;mdx=20261130"></script>
+<script src="/secure-channel.js?v=e2ee-v1"></script>
+<script src="/account-store.js?reply-retry=20261208&amp;v=chat-repair-review-20261204&amp;send-status=20261123-1&amp;draft-save=20261124&amp;notifications=20261125"></script>
+<script src="/accounts.js?workflow-repair-checklist=1&amp;v=account-sheet-20261120&amp;appearance=20261120-1&amp;reply-recovery=first-reply-20261123&amp;send-status=20261123-1&amp;draft-save=20261124&amp;notifications=20261125&amp;client-accounts=20261129"></script>
+<script src="/push.js"></script>
+<link rel="stylesheet" href="/format-assets/linger-interactions.css?v=chat-jumps-inertia-20261201&amp;send-progress=20261202">
+<script src="/format-assets/linger-interactions.js?v=chat-jumps-inertia-20261201"></script>
+<link rel="stylesheet" href="/automation.css?v=session-progress-20261126">
+<link rel="stylesheet" href="/instructions.css?v=instructions-markdown-20261201">
+<script src="/instructions.js?v=instructions-markdown-20261201"></script>
+<script src="/automation.js?v=session-progress-20261126"></script>
+<script src="/format-assets/linger-session-list.js?v=workflow-button-feedback-20261208"></script>
+<script src="/app.js?workspace-availability=20261208&amp;workflow-button-feedback=20261208&amp;reply-retry=20261208&amp;workflow-conversation=1&amp;client-management=20261206&amp;chat-repair-review=4&amp;manual-review-submission=1&amp;workflow-repair-checklist=1&amp;repair-source=1&amp;workflow-list-layout=20261203&amp;send-progress=20261202&amp;status-labels=20261202&amp;thread-lifecycle=20261202&amp;mixed-session-list=legacy-recycle-20261201&amp;v=account-unread-20261117&amp;feedback=timed-notice-20261119&amp;gesture=lifecycle-20261116&amp;state=sync-diagnostics-20261115&amp;list=polish-20261115&amp;unread=auto-collapse-20261115&amp;compose=chat-handoff-20261123&amp;compose-catalog=20261202&amp;connection=health-20261115&amp;stream=turn-typewriter-20261115&amp;outbox=immediate-20261126&amp;collapse=reply-done-20261115&amp;interaction=review-20261115&amp;dock=bottom-stream-20261116&amp;delivery=first-reply-20261123&amp;history=transcript-first-20261203&amp;summary=execution-polish-20261116&amp;turns=send-echo-20261119&amp;loading=turn-with-image-20261123&amp;motion=mobile-craft-20261119&amp;account-menu=20261118&amp;backdrop=full-viewport-20261118&amp;quick-commands=create-20261118&amp;start=fresh-chat-20261119-3&amp;execution-sync=auto-20261119&amp;palette=warm-light-20261119&amp;polish=20261119-5&amp;rows=text-first-20261120&amp;review=mobile-polish-20261120-1&amp;compose-ui=preview-20261120&amp;status-list-slide=20261120&amp;status-preview=20261120&amp;status-tab-motion=20261120-9&amp;create-menu=20261120&amp;appearance=20261120-1&amp;group-chevron=20261123&amp;send-status=20261123-1&amp;silent-start=20261124&amp;notifications=20261125&amp;workflow-timeouts=20261126&amp;sheet-dismiss=20261126&amp;workflow-clients=20261126&amp;workflow-step-instructions=20261126&amp;workflow-review-clients=20261126&amp;workflow-writer-busy=20261126&amp;chatgpt-reset=quota-panel-20261126&amp;antigravity-picker=20261127&amp;antigravity-usage=20261127&amp;chat-jumps=motion-20261129&amp;client-accounts=20261129&amp;workflow-chat=20261130-3&amp;workflow-progress=20261130&amp;workflow-refresh=inline-20261130&amp;workflow-review-limit=20261130&amp;workflow-groups=project-20261130&amp;writer-confirmation=20261130-2&amp;repair-branch=20261130&amp;workflow-step-results=20261130-2&amp;menu-layout=20261202"></script>
+<link rel="stylesheet" href="/autonomous.css">
+<script defer src="/autonomous.js?v=local-feedback-20261115"></script>
+<link rel="stylesheet" href="/session-autonomy.css?v=session-progress-20261126">
+<script defer src="/session-autonomy.js?v=session-progress-20261126"></script>
+</body>
+</html>

@@ -1,0 +1,166 @@
+.lsa-progress, .lsa-panel {
+  --lsa-text: var(--linger-ui-text, var(--text, #252b32));
+  --lsa-muted: color-mix(in srgb, var(--lsa-text) 77%, var(--lsa-surface));
+  --lsa-surface: var(--linger-ui-bg, var(--bg, #fff));
+  --lsa-soft: var(--linger-ui-surface-hover, var(--surface-2, #eef1f5));
+  --lsa-accent: var(--linger-ui-accent, var(--accent, #3259aa));
+  --lsa-line: var(--linger-ui-border, var(--border, #d2d8e0));
+  --lsa-warn: var(--linger-ui-warning-text, var(--warn, #985014));
+  --lsa-error: var(--linger-ui-danger-text, var(--danger, #922d29));
+  color: var(--lsa-text);
+  font: inherit;
+  line-height: 1.5;
+  min-width: 0;
+}
+.lsa-progress { flex: none; background: var(--lsa-surface); }
+.lsa-progress[hidden], .lsa-panel[hidden], .lsa-stages[hidden], .lsa-goal[hidden], .lsa-full-goal[hidden] { display: none; }
+.lsa-disclosure {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 44px;
+  padding: 5px 16px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--lsa-text);
+  text-align: start;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+.linger-ui-main .lsa-disclosure, .linger-ui-main .lsa-detail-content { padding-inline: clamp(16px, 4vw, 32px); }
+.lsa-disclosure:active { background: var(--lsa-soft); }
+.lsa-progress :focus-visible, .lsa-panel :focus-visible { outline: 2px solid var(--lsa-accent); outline-offset: -2px; }
+.lsa-state { font-weight: 650; flex: none; }
+.lsa-brief { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--lsa-muted); }
+.lsa-state-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  color: var(--lsa-text);
+  background: color-mix(in srgb, var(--lsa-accent) 15%, transparent);
+}
+.lsa-progress[data-tone="wait"] .lsa-state-icon {
+  color: var(--lsa-warn);
+  background: var(--linger-ui-warning-soft, color-mix(in srgb, var(--lsa-warn) 12%, transparent));
+}
+.lsa-progress[data-tone="rest"] .lsa-state-icon { color: var(--lsa-muted); background: var(--lsa-soft); }
+.lsa-progress[data-tone="error"] .lsa-state-icon { color: var(--lsa-error); background: var(--linger-ui-danger-soft, color-mix(in srgb, var(--lsa-error) 13%, transparent)); }
+.lsa-progress[data-tone="done"] .lsa-state-icon {
+  color: var(--linger-ui-success-text, var(--good, #087554));
+  background: var(--linger-ui-success-soft, color-mix(in srgb, var(--good, #087554) 13%, transparent));
+}
+.lsa-chevron {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-inline: auto 4px;
+  border-inline-end: 1.5px solid currentColor;
+  border-block-end: 1.5px solid currentColor;
+  transform: translateY(-2px) rotate(45deg);
+  transition: transform .22s ease;
+}
+.lsa-progress[data-expanded="true"] .lsa-chevron { transform: translateY(2px) rotate(225deg); }
+.lsa-live { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); white-space: nowrap; overflow: hidden; }
+.lsa-detail { display: grid; grid-template-rows: 0fr; visibility: hidden; transition: grid-template-rows .22s ease, visibility 0s .22s; }
+.lsa-progress[data-expanded="true"] .lsa-detail { grid-template-rows: 1fr; visibility: visible; transition: grid-template-rows .22s ease; }
+.lsa-detail-clip { min-height: 0; overflow: hidden; }
+.lsa-detail-content {
+  display: grid;
+  gap: 10px;
+  max-height: min(calc(var(--lsa-viewport, 100dvh) * .36), 350px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 7px 16px 14px;
+  font-size: 13px;
+}
+.lsa-goal, .lsa-summary, .lsa-plan-step, .lsa-control-note, .lsa-error { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.lsa-goal { font-weight: 650; }
+.lsa-goal[data-preview="true"]:not([hidden]) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.lsa-full-goal { justify-self: start; }
+.lsa-summary:empty, .lsa-plan-step:empty, .lsa-error:empty, .lsa-controls:empty, .lsa-legacy:empty { display: none; }
+.lsa-summary, .lsa-plan-step, .lsa-control-note { color: var(--lsa-muted); }
+.lsa-stages {
+  display: grid;
+  grid-template-columns: repeat(4,minmax(0,1fr));
+  max-width: 430px;
+  margin: 0;
+  list-style: none;
+  padding: 6px 0 0;
+}
+.lsa-stages li { position: relative; display: grid; justify-items: center; gap: 5px; font-size: 12px; color: var(--lsa-muted); }
+.lsa-stages li + li::before {
+  content: '';
+  position: absolute;
+  top: 7px;
+  inset-inline-end: 50%;
+  width: 100%;
+  height: 1px;
+  background: color-mix(in srgb, var(--lsa-text) 30%, var(--lsa-surface));
+}
+.lsa-stages li[data-stage="current"] { font-weight: 700; color: var(--lsa-text); }
+.lsa-stage-marker {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  box-sizing: border-box;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  background: var(--lsa-surface);
+  font: 700 10px/1 system-ui;
+}
+.lsa-stages li[data-stage="past"] .lsa-stage-marker { color: var(--linger-ui-success-text, var(--good, #087554)); }
+.lsa-stages li[data-stage="current"] .lsa-stage-marker { background: var(--lsa-accent); border-color: var(--lsa-accent); }
+.lsa-progress[data-tone="done"] [data-stage="current"] .lsa-stage-marker { color: var(--linger-ui-success-text, var(--good, #087554)); background: var(--lsa-surface); border-color: currentColor; }
+.lsa-progress[data-tone="wait"] [data-stage="current"] .lsa-stage-marker { background: var(--lsa-surface); color: var(--lsa-warn); border: 2px solid currentColor; }
+.lsa-progress[data-tone="rest"] [data-stage="current"] .lsa-stage-marker { background: var(--lsa-muted); border-color: var(--lsa-muted); }
+.lsa-controls { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; min-width: 0; }
+.lsa-controls :is(.lsa-label, .lsa-control-note, .lsa-delivery) { flex-basis: 100%; min-width: 0; }
+.lsa-button {
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--lsa-line);
+  border-radius: 7px;
+  color: var(--lsa-text);
+  background: var(--lsa-soft);
+  font: inherit;
+  cursor: pointer;
+}
+.lsa-button:disabled { opacity: .6; cursor: default; }
+.lsa-button:active:not(:disabled) { transform: translateY(1px); }
+.lsa-button.lsa-primary { border-color: var(--lsa-accent); background: color-mix(in srgb, var(--lsa-accent) 16%, var(--lsa-surface)); font-weight: 650; }
+.lsa-button.lsa-danger, .lsa-error { color: var(--lsa-error); }
+.lsa-label { display: grid; gap: 6px; font-weight: 550; }
+.lsa-label textarea {
+  font-family: inherit;
+  font-size: 16px;
+  line-height: 1.5;
+  color: var(--lsa-text);
+  background: var(--lsa-surface);
+  border: 1px solid var(--lsa-line);
+  border-radius: 8px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px;
+  resize: vertical;
+}
+.lsa-capability-note { margin: 0 0 10px; color: var(--lsa-muted); font-size: 13px; }
+.lsa-delivery { max-height: 136px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 8px; background: var(--lsa-soft); border-radius: 7px; font: inherit; }
+.lsa-schedule { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
+.lsa-todo { flex: none; color: var(--linger-ui-warning-text, var(--warn, #985014)); font-size: 11px; white-space: nowrap; }
+.lsa-result-highlight { outline: 2px solid var(--linger-ui-accent, var(--accent, #3259aa)); outline-offset: -2px; }
+@media (max-width: 600px) {
+  .lsa-button { min-height: 44px; }
+  .lsa-detail-content { max-height: min(calc(var(--lsa-viewport, 100dvh) * .42), 290px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lsa-progress :is(.lsa-detail, .lsa-chevron), .lsa-progress[data-expanded="true"] .lsa-detail { transition: none; }
+  .lsa-button:active:not(:disabled) { transform: none; }
+}

@@ -1,0 +1,26 @@
+[Unit]
+Description=Linger mobile relay (phone <-> desktop Linger)
+Documentation=https://github.com/ (see relay/README.md in the linger repo)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=linger
+Group=linger
+WorkingDirectory=/opt/linger-relay
+# RELAY_SECRET / PORT / HOST 都在这里；文件 640 root:linger，systemd 以 root 读。
+EnvironmentFile=/etc/linger-relay.env
+ExecStart=__NODE_BIN__ /opt/linger-relay/linger-relay.mjs
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+# CentOS 7 的 systemd 219 不认 strict，full 已把 /usr /boot /etc 挂成只读。
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

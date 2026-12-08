@@ -1,0 +1,11 @@
+{
+  "name": "linger-frontend-runtime",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Reproducible Monaco assets for the prebuilt Linger frontend.",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "esbuild": "0.25.12",
+    "monaco-editor": "0.55.1"
+  }
+}

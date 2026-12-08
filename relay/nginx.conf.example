@@ -1,0 +1,159 @@
+# Linger 中继 · nginx 片段。deploy.sh 渲染 __DOMAIN__ / __PORT__ / __CERT__ / __KEY__ 后写到
+# /etc/nginx/conf.d/linger-relay.conf。证书来源见 deploy.sh（certbot webroot 或手工放置的 pem/key）。
+#
+# 两条硬要求（计划 §4.5「安全」）：
+#   · access_log off —— 手机 token 在查询串里（EventSource 带不了 header），日志记全 URI 就等于记密钥。
+#   · 不缓冲 —— /api/events 是 SSE，/_relay/pull 是 25s 长轮询。
+server {
+    listen 80;
+    listen [::]:80;
+    server_name __DOMAIN__;
+    access_log off;
+
+    # certbot --webroot 用；备案拦截的机器上公网到不了这里，但不碍事。
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name __DOMAIN__;
+
+    ssl_certificate     __CERT__;
+    ssl_certificate_key __KEY__;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers on;
+    ssl_session_cache shared:LingerRelaySSL:1m;
+
+    access_log off;
+
+    # 手机 → 桌面：普通接口 1MB。发图放宽 POST /api/reply 和新建会话的 POST /api/compose。
+    client_max_body_size 1m;
+
+    # 24 MiB plaintext + AES-GCM/base64 envelope; opaque API/SSE tunnel.
+    location = /api/secure {
+        client_max_body_size 34m;
+        proxy_pass http://127.0.0.1:__PORT__;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 90s;
+        proxy_send_timeout 90s;
+    }
+
+    location = /api/reply {
+        client_max_body_size 97m;
+        proxy_pass http://127.0.0.1:__PORT__;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 90s;
+        proxy_send_timeout 90s;
+    }
+
+    location = /api/compose {
+        client_max_body_size 97m;
+        proxy_pass http://127.0.0.1:__PORT__;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 90s;
+        proxy_send_timeout 90s;
+    }
+
+    # 桌面端版本检查：走中继进程读 desktop-version.json（不依赖桌面在线）。
+    location = /desktop/version.json {
+        access_log off;
+        proxy_pass http://127.0.0.1:__PORT__;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_buffering off;
+        proxy_read_timeout 30s;
+        proxy_send_timeout 30s;
+    }
+
+    # 桌面安装包静态目录。发布脚本把 release/*.exe 传到这里。
+    location /desktop/releases/ {
+        alias /var/www/linger-desktop/releases/;
+        access_log off;
+        default_type application/octet-stream;
+        add_header Cache-Control "public, max-age=300";
+        add_header Access-Control-Allow-Origin "*";
+        try_files $uri =404;
+    }
+
+    # 注册 / 登录 / 找回。请求体很小；不记访问日志，避免把验证码和邮箱写进日志。
+    location /_account/ {
+        client_max_body_size 64k;
+        access_log off;
+        proxy_pass http://127.0.0.1:__PORT__;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 90s;
+        proxy_send_timeout 90s;
+    }
+
+    # 注册用户后台。登录请求体里是管理密钥，不记访问日志。
+    location /_admin {
+        client_max_body_size 64k;
+        access_log off;
+        proxy_pass http://127.0.0.1:__PORT__;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 30s;
+        proxy_send_timeout 30s;
+    }
+
+    # 桌面 → 中继：状态帧可能有几 MiB（图片内嵌在消息体里）。
+    location /_relay/ {
+        client_max_body_size 32m;
+        proxy_pass http://127.0.0.1:__PORT__;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        # > 25s 的 pull 长轮询窗口。
+        proxy_read_timeout 90s;
+        proxy_send_timeout 90s;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:__PORT__;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        # SSE：不缓冲；15s 一次 ping 撑着读超时。
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 90s;
+        proxy_send_timeout 90s;
+    }
+}

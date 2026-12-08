@@ -1,0 +1,53 @@
+name: Native license runtime regression
+
+on:
+  push:
+    paths:
+      - 'src-tauri/**'
+      - 'frontend/**'
+      - 'tools/frontend-runtime/**'
+      - 'tools/prepare-frontend.cjs'
+      - '.github/workflows/license-runtime.yml'
+      - '.github/native-ci.toml'
+  pull_request:
+    paths:
+      - 'src-tauri/**'
+      - 'frontend/**'
+      - 'tools/frontend-runtime/**'
+      - 'tools/prepare-frontend.cjs'
+      - '.github/workflows/license-runtime.yml'
+      - '.github/native-ci.toml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  license-runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          cache-on-failure: true
+      - name: Prepare frontend before Cargo records input timestamps
+        run: node ../tools/prepare-frontend.cjs
+      - name: Async activation and worker failure regressions
+        run: cargo --config ../.github/native-ci.toml test --locked --no-default-features activation_work_
+      - name: License verification and recovery tests
+        run: 'cargo --config ../.github/native-ci.toml test --locked --no-default-features license::'
+      - name: Build native desktop
+        run: cargo --config ../.github/native-ci.toml build --locked --no-default-features

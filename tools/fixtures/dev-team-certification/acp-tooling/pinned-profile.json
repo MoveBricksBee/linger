@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "id": "claude-task-board-preflight-v1",
+  "observedDate": "2026-10-25",
+  "certified": false,
+  "client": {
+    "adapterPackage": "@agentclientprotocol/claude-agent-acp",
+    "adapterVersion": "0.95.0",
+    "agentSdkVersion": "0.3.309",
+    "protocolSdkVersion": "2.0.1",
+    "protocolVersion": 1,
+    "nativeVersion": "2.1.152",
+    "nativeSelection": "explicit-CLAUDE_CODE_EXECUTABLE",
+    "windowsNativeSha256": "bbea6d550bdd765c3b9e3b1fa19a49d04dd16c1687e5b21f9e0974a18b867a73",
+    "adapterEntrySha256": "dac87af861bedf6ee1444e99832274d6f517f5e83006f3905094cfc4479b3b00",
+    "dependencyLockSha256": "e227353d8c293a101e9f8b8794093b18b01424489486bb775f0d269e3c8c6983"
+  },
+  "hostInitialize": {
+    "platform": "win32-x64",
+    "status": "passed",
+    "defaultLogin": "not_logged_in",
+    "freshProfileLogin": "not_logged_in",
+    "sessionsCreated": 0,
+    "promptsSent": 0,
+    "modelExecutionCompatibility": "not_run",
+    "originalClaudeConfigurationUnchanged": true
+  },
+  "offlineVerification": {
+    "status": "passed_known_fixture_only",
+    "engineVersion": "29.2.1",
+    "image": "node:22.19.0-bookworm-slim",
+    "digest": "sha256:4a4884e8a44826194dff92ba316264f392056cbe243dcc9fd3551e71cea02b90",
+    "nodeVersion": "22.19.0",
+    "cgroupVersion": 1,
+    "checksPassed": 20,
+    "environmentChecksPassed": 19,
+    "baselinePassed": 7,
+    "network": "none",
+    "user": "1000:1000",
+    "memoryBytes": 402653184,
+    "cpus": 1,
+    "pidsLimit": 128,
+    "inputsReadOnly": true,
+    "containersRemoved": true
+  },
+  "notCovered": [
+    "linux-claude-native-runtime-and-authentication",
+    "model-catalog-and-real-prompt",
+    "online-worker-network-policy",
+    "native-cancel-background-process-write-barrier",
+    "durable-team-scheduler-and-recovery",
+    "browser-business-acceptance-and-final-package"
+  ]
+}

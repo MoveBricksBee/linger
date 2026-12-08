@@ -1,0 +1,10 @@
+{
+  "version": "0.0.0",
+  "release_notes": "Example update manifest",
+  "files": [
+    {
+      "type": "windows",
+      "download_url": "https://releases.example.com/linger-standalone-setup.exe"
+    }
+  ]
+}

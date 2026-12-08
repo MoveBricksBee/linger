@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>任务看板 · 认证样例</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <main>
+    <p class="eyebrow">独立认证样例 · 基线 v0.1</p>
+    <h1>任务看板</h1>
+    <p>创建任务、标记完成，数据保存在本次实例的独立目录。</p>
+    <form id="create-task">
+      <label for="title">任务名称</label>
+      <div class="compose">
+        <input id="title" name="title" maxlength="120" required autocomplete="off">
+        <button type="submit">添加任务</button>
+      </div>
+    </form>
+    <p id="message" role="status" aria-live="polite"></p>
+    <ul id="tasks" aria-label="任务列表"></ul>
+  </main>
+</body>
+</html>

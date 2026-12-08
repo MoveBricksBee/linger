@@ -1,0 +1,15 @@
+'use strict';
+const assert=require('node:assert/strict');
+const {translate,nativeAnswer}=require('../src-tauri/resources/mcp/linger_claude_decision_hook.cjs');
+const permission={hook_event_name:'PermissionRequest',session_id:'independent-session',tool_use_id:'tool',tool_name:'Bash',tool_input:{command:'echo fixture'}};
+const args=translate(permission);assert.equal(args.decision.questions[0].options[0].id,'allow');
+assert.equal(translate(permission).decision.decisionId,args.decision.decisionId);
+assert.notEqual(translate({...permission,session_id:'other'}).sessionId,args.sessionId);
+assert.equal(nativeAnswer(permission,{action:'accept',answers:[{questionId:'permission',selectedOptionIds:['allow']}]}).hookSpecificOutput.decision.behavior,'allow');
+assert.equal(nativeAnswer(permission,{action:'reject'}).hookSpecificOutput.decision.behavior,'deny');
+assert.throws(()=>nativeAnswer(permission,null),/explicit/);
+const question={hook_event_name:'PreToolUse',session_id:'independent-session',tool_name:'AskUserQuestion',tool_input:{questions:[{question:'Which?',multiSelect:true,options:[{label:'Alpha'},{label:'Beta'}]}]}};
+assert.equal(translate(question).decision.questions[0].selectionMode,'multiple');
+assert.deepEqual(nativeAnswer(question,{action:'accept',answers:[{questionId:'0',selectedOptionIds:['0','1']}]}).hookSpecificOutput.updatedInput.answers,{'Which?':'Alpha, Beta'});
+assert.equal(translate({...question,tool_name:'Read'}),null,'ordinary pre-tool actions do not request permission');
+console.log('PASS: independent Claude permission/question hook mappings, stable identities, explicit choices, multi-select, native fallback.');
