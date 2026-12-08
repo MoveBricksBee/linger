@@ -2,6 +2,10 @@
 
 Linger is a local desktop inbox for the MCP tool `wait_for_user_input`. An agent posts a request, Linger shows it in its session, and the reply goes back to the waiting tool call. Linger saves the conversation on the computer.
 
+## Download
+
+Download **Linger Standalone** for Windows x64, Apple Silicon, or Intel Mac from [GitHub Releases](https://github.com/MoveBricksBee/linger/releases). The release also includes SHA-256 checksums. The current installers are unsigned.
+
 ## Run from source
 
 Install Node.js 20 or later, Rust stable, Tauri CLI 2, and the [Tauri prerequisites for your platform](https://v2.tauri.app/start/prerequisites/).

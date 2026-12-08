@@ -1,6 +1,6 @@
 # Contributing to Linger
 
-Fork the repository on GitHub. Start each change from the current upstream `main`, commit it on a feature branch and push the branch to your fork. Open a pull request with the original repository's `main` as the base and your fork's feature branch as the head.
+Fork the repository on GitHub. Start each change from the current upstream `main`, commit it on a feature branch and push the branch to your fork. Open a pull request with the original repository's `main` as the base and your fork's feature branch as the head. Maintainers can use a feature branch in the upstream repository. Pull requests require CI and are squash-merged into `main`.
 
 Use the prerequisites and build steps in the [README](README.md#run-from-source). Run the checks affected by your change. These checks work from a clean checkout:
 
