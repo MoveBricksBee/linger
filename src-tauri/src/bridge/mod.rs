@@ -640,6 +640,7 @@ fn handle_frame(
             } else {
                 false
             };
+            crate::session_handoff::on_wait_arrived(&outbox_session, &busy_message);
             // 手机在 agent 回复期间排下的消息：等待一到就替用户回出去，用户不用守着。
             // 必须在 emit_state **之前**：emit_state 同步广播给手机，先推一帧「等待中」再回掉，
             // 手机会为这条只活了几十毫秒的等待弹一次「回来了」。桌面弹框不叫人——

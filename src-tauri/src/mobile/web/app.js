@@ -6504,6 +6504,20 @@ window.lingerStartMobile = async function (context) {
   window.lingerSessionAutonomyPhoneBinding = {scope:context.scope,signal:context.life.signal,storage:context.localStorage,
     request:window.lingerSessionAutonomyRequest,context:window.lingerAutonomousContext,loadHistory:id=>id===view?requestViewFrame(id):undefined};
   window.lingerSessionAutonomy?.bindPhone(window.lingerSessionAutonomyPhoneBinding);
+  window.lingerSessionHandoffRequest = request => api('/api/session-handoff', request, { background: request.op === 'status' });
+  window.lingerSessionHandoffPhoneBinding = {
+    scope: context.scope,
+    signal: context.life.signal,
+    request: window.lingerSessionHandoffRequest,
+    context: window.lingerAutonomousContext,
+    openTarget: (id, engine) => {
+      if (engine) setClientEngine(engine === 'kiro-ide' ? 'kiro' : engine, { animateList: false });
+      openSession(id);
+    },
+    toast: (msg, opts) => showToast(msg, opts),
+    refreshState: () => (view ? requestViewFrame(view) : undefined),
+  };
+  window.lingerSessionHandoff?.bindPhone(window.lingerSessionHandoffPhoneBinding);
   context.paintAutomaticReply=paintBusySheet;
   context.automationMode=()=>{const row=frame?.sessions?.find(s=>s.id===view),mode=row?.sessionAutonomyMode;if(mode==='unattended')return 'goal';const auto=sessionBusy(view);return auto?.enabled&&(!auto.untilMs||auto.untilMs>Date.now())&&(!mode||mode==='auto_reply')?'reply':'off';};
   context.readAutomationReply=()=>({...sessionBusyView(),used:busyUsedCount(view),mode:context.automationMode(),status:busyWindowText(sessionBusy(view),Date.now()).status});
@@ -7660,6 +7674,7 @@ window.lingerStartMobile = async function (context) {
     if (workflow) title.title = [label, sessionTitle].filter(Boolean).join('\n');
     else title.removeAttribute('title');
     window.lingerSessionAutonomy?.setContext(window.lingerAutonomousContext());
+    window.lingerSessionHandoff?.setActiveSession(view || '');
     const line = lingerMobileChatSubtitle(lingerMobileSubtitleSession(sessionForView(), meta));
     const session = Object.assign({}, meta || {}, sessionForView() || {});
     sub.textContent = [line.text, session.clientForm].filter(Boolean).join(' · ');
@@ -14012,7 +14027,7 @@ window.lingerStartMobile = async function (context) {
     if (state.hidden || help.dataset.engine !== clientEngine) help.open = false;
     help.dataset.engine = clientEngine;
     const explanations = {
-      antigravity: '电脑端 Antigravity 的调试连接暂不可用。请确认客户端主窗口已打开，并在电脑端 Linger 的客户端连接设置中检查连接。',
+      antigravity: '电脑端 Antigravity 的调试连接暂不可用。请确认客户端主窗口已打开，并在电脑端 Linger 顶部的环境检测中修复连接。',
       'grok-bot': '电脑端 Grok Bot 的调试连接暂不可用。请在电脑端检查 Grok Bot 连接设置；本页仍可尝试发送，由发送流程建立连接。',
     };
     $('bridge-explanation').textContent = explanations[clientEngine] || '当前客户端的 Linger MCP 尚未连接。请在电脑端检查该客户端的 Linger MCP 配置；调用 wait_for_user_input 后，会话等待会同步到这里。';

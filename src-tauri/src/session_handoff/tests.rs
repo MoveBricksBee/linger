@@ -1,0 +1,878 @@
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use rusqlite::Connection;
+use serde_json::{json, Value};
+
+use super::capabilities::*;
+use super::runtime::*;
+use super::transcript::*;
+use super::types::*;
+use crate::store::{Message, Session, Store};
+use crate::wait::{WaitRequest, WaitState};
+
+struct TestEnv {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    workspace_a: PathBuf,
+    workspace_b: PathBuf,
+    store: Store,
+    wait: WaitState,
+}
+
+impl TestEnv {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let export_dir = root.join("exports");
+        let workspace_a = root.join("proj-a");
+        let workspace_b = root.join("proj-b");
+        fs::create_dir_all(&export_dir).unwrap();
+        fs::create_dir_all(&workspace_a).unwrap();
+        fs::create_dir_all(&workspace_b).unwrap();
+        let store = Store::load(root.join("data"));
+        let _ = store.mutate_settings(|settings| {
+            settings.extra.insert(
+                "transferContextExportDir".into(),
+                json!(normalize_path_str(&export_dir.to_string_lossy())),
+            );
+        });
+        let wait = WaitState::default();
+        Self {
+            _dir: dir,
+            root,
+            workspace_a,
+            workspace_b,
+            store,
+            wait,
+        }
+    }
+
+    fn install_cursor_rules(&self, ws: &Path) -> PathBuf {
+        crate::commands::workspace::write_rules_for_workspace(&ws.to_string_lossy()).unwrap()
+    }
+
+    fn add_session(&self, id: &str, title: &str, platform: Option<&str>, workspace: Option<&Path>, extra: Value, msgs: &[(&str, &str)]) {
+        let mut extra_map = extra.as_object().cloned().unwrap_or_default();
+        if let Some(p) = platform {
+            extra_map.insert("platform".into(), json!(p));
+        }
+        let session = Session {
+            id: id.into(),
+            title: title.into(),
+            pinned: false,
+            pin_origin: None,
+            workspace: workspace.map(|p| normalize_path_str(&p.to_string_lossy())),
+            workspace_source: workspace.map(|_| "authoritative".into()),
+            payload: None,
+            messages: msgs
+                .iter()
+                .enumerate()
+                .map(|(i, (role, body))| Message {
+                    id: format!("m-{id}-{i}"),
+                    role: (*role).into(),
+                    ts: 1_700_000_000_000 + i as i64,
+                    body: (*body).into(),
+                    extra: Default::default(),
+                })
+                .collect(),
+            title_provisional: false,
+            seed_pending_since: None,
+            extra: extra_map,
+        };
+        self.store
+            .mutate_sessions(|data| {
+                data.sessions.retain(|s| s.id != id);
+                data.sessions.push(session);
+            })
+            .unwrap();
+    }
+
+    fn enqueue_wait(&self, session_id: &str) {
+        let req = WaitRequest {
+            execution_report: None,
+            decision: None,
+            request_id: format!("req-{session_id}"),
+            session_id: session_id.into(),
+            composer_id: None,
+            message: "ready".into(),
+            prompt: "ready".into(),
+            title: None,
+            followups: vec![],
+            images: vec![],
+            deadline_ms: crate::store::now_ms() + 60_000,
+            progress_total_ms: 60_000,
+            mcp_client: None,
+            grok_session_id: None,
+            tool_call_id: None,
+        };
+        self.wait.enqueue_in_workspace(req, None, None, None);
+    }
+}
+
+#[derive(Default)]
+struct FakeBackend {
+    sends: Mutex<Vec<(String, String, String)>>,
+    outcomes: Mutex<VecDeque<DeliveryOutcome>>,
+    reconciles: Mutex<VecDeque<ReconcileCheck>>,
+    closed: Mutex<Vec<String>>,
+}
+
+impl FakeBackend {
+    fn new(outcomes: Vec<DeliveryOutcome>) -> Arc<Self> {
+        Arc::new(Self {
+            sends: Mutex::new(Vec::new()),
+            outcomes: Mutex::new(outcomes.into()),
+            reconciles: Mutex::new(VecDeque::new()),
+            closed: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn push_reconcile(&self, check: ReconcileCheck) {
+        self.reconciles.lock().unwrap().push_back(check);
+    }
+
+    fn sends(&self) -> Vec<(String, String, String)> {
+        self.sends.lock().unwrap().clone()
+    }
+}
+
+impl DeliveryBackend for FakeBackend {
+    fn send_message(
+        &self,
+        store: &Store,
+        _wait: &WaitState,
+        session_id: &str,
+        text: &str,
+        delivery_id: &str,
+    ) -> DeliveryOutcome {
+        self.sends.lock().unwrap().push((
+            session_id.to_string(),
+            delivery_id.to_string(),
+            text.to_string(),
+        ));
+        let outcome = self
+            .outcomes
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(DeliveryOutcome::Accepted);
+        if outcome == DeliveryOutcome::Accepted {
+            let _ = store.op_append_message(session_id, "user".into(), text.to_string(), true);
+        }
+        outcome
+    }
+
+    fn reconcile_delivery(
+        &self,
+        _store: &Store,
+        _wait: &WaitState,
+        _session_id: &str,
+        _delivery_id: &str,
+        _expected_text: &str,
+    ) -> ReconcileCheck {
+        self.reconciles
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(ReconcileCheck::StillUnknown {
+                detail: "unknown".into(),
+                raw: None,
+            })
+    }
+
+    fn close_source(&self, store: &Store, wait: &WaitState, record: &HandoffRecord) -> Result<()> {
+        self.closed.lock().unwrap().push(record.source_id.clone());
+        // 复用真实改名与关闭等待语义
+        let titles = store.read(|d| {
+            (
+                d.sessions.sessions.iter().find(|s| s.id == record.source_id).map(|s| s.title.clone()),
+                d.sessions.sessions.iter().find(|s| s.id == record.target_id).map(|s| s.title.clone()),
+            )
+        });
+        if let (Some(src), Some(tgt)) = titles {
+            let base = src.trim().trim_end_matches("（已转移）");
+            if !base.is_empty() && base != record.source_id {
+                if tgt != base {
+                    let _ = store.op_rename(&record.target_id, base.into());
+                }
+                let _ = store.op_rename(&record.source_id, format!("{base}（已转移）"));
+            }
+        }
+        if !wait.pending_request_ids(&record.source_id).is_empty() {
+            wait.clear_session(&record.source_id, true);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn p0_capabilities_and_rules_cover_all_seven_clients() {
+    let env = TestEnv::new();
+    let ws_a = env.workspace_a.clone();
+    let ws_b = env.workspace_b.clone();
+    env.install_cursor_rules(&ws_a);
+    // ws_b 故意不写 Cursor 规则
+
+    env.add_session("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "Cursor 源", None, Some(&ws_a), json!({}), &[("user", "hi")]);
+    env.add_session("11111111-2222-3333-4444-555555555555", "Cursor 缺规则", None, Some(&ws_b), json!({}), &[]);
+    env.add_session("chatgpt-desktop-1", "ChatGPT 桌面", Some("chatgpt"), Some(&ws_a), json!({"pageThreadId": "t1"}), &[]);
+    env.add_session("chatgpt-silent-1", "ChatGPT 静默", Some("chatgpt"), None, json!({"chatgptTransport": "silent"}), &[]);
+    env.add_session("antigravity-conv-1", "Antigravity 会话", Some("antigravity"), Some(&ws_b), json!({}), &[]);
+    env.add_session("claude-sess-1", "Claude 会话", Some("claude"), Some(&ws_b), json!({}), &[]);
+    env.add_session("grok-sess-1", "Grok CLI 会话", Some("grok"), Some(&ws_b), json!({}), &[]);
+    env.add_session("grokbot-bound-1", "Grok Bot 已绑定", Some("grok-bot"), Some(&ws_a), json!({"botAgentId": "agent-1"}), &[]);
+    env.add_session("grokbot-unbound-1", "Grok Bot 未绑定", Some("grok-bot"), None, json!({}), &[]);
+    env.add_session("kiro-cli-1", "Kiro CLI", Some("kiro"), Some(&ws_b), json!({}), &[]);
+    env.add_session("kiro-ide-sess-1", "Kiro IDE", Some("kiro-ide"), Some(&ws_b), json!({}), &[]);
+
+    let runtime = Runtime::open(&env.root.join("handoff"));
+    let preview = runtime
+        .preview_with(
+            &env.store,
+            &env.wait,
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            Some("chatgpt-desktop-1"),
+            Some(HandoffMode::NativeArchive),
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+
+    // 7 个客户端分组都应出现
+    let group_ids: Vec<&str> = preview.groups.iter().map(|g| g.id.as_str()).collect();
+    assert_eq!(
+        group_ids,
+        vec!["chatgpt", "cursor", "grok", "grok-bot", "claude", "antigravity", "kiro"]
+    );
+
+    let find_target = |id: &str| {
+        preview
+            .groups
+            .iter()
+            .flat_map(|g| g.sessions.iter())
+            .find(|s| s.id == id)
+            .cloned()
+            .unwrap()
+    };
+
+    // Cursor 缺规则目标应被置灰且提供一键写入规则
+    let cursor_missing = find_target("11111111-2222-3333-4444-555555555555");
+    assert!(!cursor_missing.available);
+    assert!(cursor_missing.can_write_rules);
+    assert!(cursor_missing.unavailable_reason.unwrap().contains("规则"));
+
+    // ChatGPT / Antigravity / Claude / Grok / Grok Bot(已绑定) / Kiro CLI / Kiro IDE 均不被 Cursor 规则拦截
+    for ok_id in [
+        "chatgpt-desktop-1",
+        "chatgpt-silent-1",
+        "antigravity-conv-1",
+        "claude-sess-1",
+        "grok-sess-1",
+        "grokbot-bound-1",
+        "kiro-cli-1",
+        "kiro-ide-sess-1",
+    ] {
+        let row = find_target(ok_id);
+        assert!(row.available, "{ok_id} should be available: {:?}", row.unavailable_reason);
+    }
+
+    // 未绑定 Agent 的 Grok Bot 应置灰
+    let bot_unbound = find_target("grokbot-unbound-1");
+    assert!(!bot_unbound.available);
+    assert!(bot_unbound.unavailable_reason.unwrap().contains("未绑定"));
+
+    // 决策 3：固定导出目录在 proj-a 之外，ChatGPT(FileAccess::Workspace) 应自动切换为 Inline，
+    // 而 Antigravity/Claude/Grok/Kiro(FileAccess::AnyLocal) 保持 FileRef。
+    assert_eq!(find_target("chatgpt-desktop-1").delivery_format, DeliveryFormat::Inline);
+    assert_eq!(find_target("chatgpt-silent-1").delivery_format, DeliveryFormat::Inline);
+    assert_eq!(find_target("antigravity-conv-1").delivery_format, DeliveryFormat::FileRef);
+    assert_eq!(find_target("claude-sess-1").delivery_format, DeliveryFormat::FileRef);
+    assert_eq!(find_target("kiro-cli-1").delivery_format, DeliveryFormat::FileRef);
+    assert_eq!(find_target("kiro-ide-sess-1").engine, "kiro-ide");
+
+    // 选中的 ChatGPT 预览提示词：不得要求 wait_for_user_input，且标注内联
+    assert!(!preview.preview_prompt.contains("wait_for_user_input"));
+    assert!(preview.preview_prompt.contains("INLINE CONTEXT"));
+    assert_eq!(preview.delivery_format, Some(DeliveryFormat::Inline));
+
+    // 若固定导出目录位于 ChatGPT 项目目录内，应转为 FileRef
+    let inside_export = ws_a.join(".handoff-exports");
+    let preview_inside = runtime
+        .preview_with(
+            &env.store,
+            &env.wait,
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            Some("chatgpt-desktop-1"),
+            Some(HandoffMode::ContextFile),
+            Some(&inside_export.to_string_lossy()),
+            false,
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(preview_inside.delivery_format, Some(DeliveryFormat::FileRef));
+}
+
+#[test]
+fn p1_cross_client_transfer_idempotency_source_wait_close_and_rename() {
+    let env = TestEnv::new();
+    env.install_cursor_rules(&env.workspace_a);
+    env.add_session(
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "重构支付链路",
+        None,
+        Some(&env.workspace_a),
+        json!({}),
+        &[("user", "请梳理支付重试逻辑"), ("assistant", "已完成初版分析")],
+    );
+    env.add_session(
+        "chatgpt-target-1",
+        "新对话",
+        Some("chatgpt"),
+        Some(&env.workspace_b),
+        json!({"pageThreadId": "t-1"}),
+        &[],
+    );
+    // 源会话有挂起的 MCP wait，决策 2 要求转移完成后关闭该等待。
+    env.enqueue_wait("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+    assert_eq!(env.wait.pending_request_ids("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").len(), 1);
+
+    let backend = FakeBackend::new(vec![DeliveryOutcome::Accepted]);
+    let runtime = Runtime::open(&env.root.join("handoff"));
+    runtime.set_backend(backend.clone());
+
+    let (rec, created) = runtime
+        .start_with(
+            &env.store,
+            &env.wait,
+            "op-unique-1",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "chatgpt-target-1",
+            HandoffMode::ContextFile,
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(created);
+    assert_eq!(rec.phase, HandoffPhase::Completed);
+    assert!(rec.source_closed);
+    assert_eq!(rec.delivery_format, DeliveryFormat::Inline);
+    assert!(rec.archive_path.as_deref().is_some_and(|p| Path::new(p).is_file()));
+
+    // 验证发送只有一次且带稳定 deliveryId，且提示词无 wait_for_user_input
+    let sends = backend.sends();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].0, "chatgpt-target-1");
+    assert_eq!(sends[0].1, format!("handoff:{}", rec.id));
+    assert!(!sends[0].2.contains("wait_for_user_input"));
+    assert!(sends[0].2.contains("请梳理支付重试逻辑"));
+
+    // 源等待已被关闭，标题正确交接
+    assert!(env.wait.pending_request_ids("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").is_empty());
+    let (src_title, tgt_title) = env.store.read(|d| {
+        (
+            d.sessions.sessions.iter().find(|s| s.id == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap().title.clone(),
+            d.sessions.sessions.iter().find(|s| s.id == "chatgpt-target-1").unwrap().title.clone(),
+        )
+    });
+    assert_eq!(src_title, "重构支付链路（已转移）");
+    assert_eq!(tgt_title, "重构支付链路");
+
+    // 幂等回放：同一个 operationId 不得再次发送
+    let (replay, created_again) = runtime
+        .start_with(
+            &env.store,
+            &env.wait,
+            "op-unique-1",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "chatgpt-target-1",
+            HandoffMode::ContextFile,
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(!created_again);
+    assert_eq!(replay.id, rec.id);
+    assert_eq!(backend.sends().len(), 1);
+}
+
+#[test]
+fn p1_delivery_unknown_never_auto_resends_across_restart_and_reconciles_safely() {
+    let env = TestEnv::new();
+    env.add_session("chatgpt-src", "源任务", Some("chatgpt"), None, json!({}), &[("user", "hello")]);
+    env.add_session("antigravity-tgt", "目标", Some("antigravity"), Some(&env.workspace_a), json!({}), &[]);
+
+    let db_dir = env.root.join("handoff-restart");
+    let backend = FakeBackend::new(vec![DeliveryOutcome::Unknown("network_timeout".into())]);
+    let runtime = Runtime::open(&db_dir);
+    runtime.set_backend(backend.clone());
+
+    let (rec, _) = runtime
+        .start_with(
+            &env.store,
+            &env.wait,
+            "op-unknown-1",
+            "chatgpt-src",
+            "antigravity-tgt",
+            HandoffMode::ContextFile,
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(rec.phase, HandoffPhase::DeliveryUnknown);
+    assert_eq!(backend.sends().len(), 1);
+
+    // 模拟重启：重新打开 SQLite 数据库，tick 多次绝不能自动重发！
+    let reopened = Runtime::open(&db_dir);
+    let backend2 = FakeBackend::new(vec![]);
+    reopened.set_backend(backend2.clone());
+    reopened.tick_with(&env.store, &env.wait);
+    reopened.tick_with(&env.store, &env.wait);
+    assert_eq!(backend2.sends().len(), 0);
+    assert_eq!(
+        reopened.with_repo(|r| r.get(&rec.id)).unwrap().unwrap().phase,
+        HandoffPhase::DeliveryUnknown
+    );
+
+    // 核对回执确认已送达 → 直接收敛为 Completed，不重发！
+    backend2.push_reconcile(ReconcileCheck::ConfirmedSent {
+        detail: "receipt ok".into(),
+        raw: Some(json!({"delivered": true})),
+    });
+    let outcome = reopened
+        .reconcile_with(&env.store, &env.wait, &rec.id, None, None, None)
+        .unwrap();
+    assert_eq!(outcome.status, "confirmed_sent");
+    assert_eq!(outcome.handoff.phase, HandoffPhase::Completed);
+    assert_eq!(backend2.sends().len(), 0);
+}
+
+#[test]
+fn p1_offline_mcp_target_queues_in_backend_and_delivers_on_wait_arrival() {
+    let env = TestEnv::new();
+    env.install_cursor_rules(&env.workspace_a);
+    env.add_session("claude-src", "Claude 源", Some("claude"), Some(&env.workspace_a), json!({}), &[("user", "分析架构")]);
+    env.add_session("mcp-10-1", "Cursor 目标", None, Some(&env.workspace_a), json!({}), &[]);
+
+    let backend = FakeBackend::new(vec![
+        DeliveryOutcome::TargetBusyOrOffline("目标暂无等待".into()),
+        DeliveryOutcome::Accepted,
+    ]);
+    let runtime = Runtime::open(&env.root.join("handoff-mcp-queue"));
+    runtime.set_backend(backend.clone());
+
+    let (rec, _) = runtime
+        .start_with(
+            &env.store,
+            &env.wait,
+            "op-mcp-queue-1",
+            "claude-src",
+            "mcp-10-1",
+            HandoffMode::ContextFile,
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(rec.phase, HandoffPhase::WaitingTarget);
+
+    // 当目标 Cursor 会话发起下一次 wait_for_user_input 时，自动补投并完成！
+    env.enqueue_wait("mcp-10-1");
+    runtime.on_turn_signal_with(&env.store, &env.wait, "mcp-10-1", Some("waiting"));
+    let updated = runtime.with_repo(|r| r.get(&rec.id)).unwrap().unwrap();
+    assert_eq!(updated.phase, HandoffPhase::Completed);
+    assert_eq!(backend.sends().len(), 2);
+    // 目标为 Cursor 时，提示词包含验证后的规则路径与 wait_for_user_input 指令
+    assert!(backend.sends()[1].2.contains(".cursor/rules/linger.mdc"));
+    assert!(backend.sends()[1].2.contains("wait_for_user_input"));
+}
+
+#[test]
+fn p1_oversized_inline_payload_splits_into_sequential_chunks() {
+    let env = TestEnv::new();
+    let big_body = "line of technical analysis and code diff\n".repeat(2_600); // > 100k chars
+    env.add_session("grok-src", "超长对话", Some("grok"), Some(&env.workspace_a), json!({}), &[("user", "开始"), ("assistant", &big_body)]);
+    env.add_session("chatgpt-tgt", "目标", Some("chatgpt"), None, json!({}), &[]);
+
+    let backend = FakeBackend::new(vec![DeliveryOutcome::Accepted, DeliveryOutcome::Accepted]);
+    let runtime = Runtime::open(&env.root.join("handoff-chunks"));
+    runtime.set_backend(backend.clone());
+
+    let (rec, _) = runtime
+        .start_with(
+            &env.store,
+            &env.wait,
+            "op-chunk-1",
+            "grok-src",
+            "chatgpt-tgt",
+            HandoffMode::ContextFile,
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(rec.chunks.len() >= 2);
+    for chunk in &rec.chunks {
+        assert!(chunk.chars().count() <= MAX_INLINE_CHARS);
+    }
+    // 第一段送达后进入 WaitingTarget 等下一轮再发第二段
+    assert_eq!(rec.phase, HandoffPhase::WaitingTarget);
+    assert_eq!(rec.chunk_index, 1);
+    assert!(backend.sends()[0].2.contains("INLINE PART 1/"));
+
+    runtime.on_turn_signal_with(&env.store, &env.wait, "chatgpt-tgt", Some("received part 1"));
+    let done = runtime.with_repo(|r| r.get(&rec.id)).unwrap().unwrap();
+    assert_eq!(done.phase, HandoffPhase::Completed);
+    assert_eq!(backend.sends().len(), 2);
+    assert_eq!(backend.sends()[1].1, format!("handoff:{}:part:2", rec.id));
+    assert!(backend.sends()[1].2.contains("(FINAL)"));
+}
+
+#[test]
+fn p2_native_transcript_readers_and_redaction_fixtures() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Cursor SQLite fixture
+    let cursor_db = dir.path().join("state.vscdb");
+    let conn = Connection::open(&cursor_db).unwrap();
+    conn.execute_batch("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);").unwrap();
+    let cid = "12345678-1234-1234-1234-123456789abc";
+    conn.execute(
+        "INSERT INTO cursorDiskKV VALUES (?1, ?2)",
+        [
+            format!("bubbleId:{cid}:1"),
+            json!({"type": 1, "createdAt": "2026-12-01T00:00:01Z", "text": "<user_info>secret</user_info>修复登录 bug"}).to_string(),
+        ],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO cursorDiskKV VALUES (?1, ?2)",
+        [
+            format!("bubbleId:{cid}:2"),
+            json!({"type": 2, "createdAt": "2026-12-01T00:00:02Z", "toolFormerData": {"name": "edit_file", "status": "completed"}}).to_string(),
+        ],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO cursorDiskKV VALUES (?1, ?2)",
+        [
+            format!("bubbleId:{cid}:3"),
+            json!({"type": 2, "createdAt": "2026-12-01T00:00:03Z", "text": "已修复，注意不要泄露 sk-proj-1234567890abcdefghij"}).to_string(),
+        ],
+    ).unwrap();
+    let cursor_entries = read_cursor_sqlite_from(&cursor_db, cid).unwrap();
+    assert_eq!(cursor_entries.len(), 2);
+    assert_eq!(cursor_entries[0].body, "修复登录 bug");
+    assert!(cursor_entries[1].activities[0].contains("edit_file"));
+    assert!(!cursor_entries[1].body.contains("sk-proj-1234567890abcdefghij"));
+    assert!(cursor_entries[1].body.contains("[REDACTED]"));
+
+    // 2. ChatGPT rollout JSONL fixture
+    let rollout = dir.path().join("rollout.jsonl");
+    fs::write(
+        &rollout,
+        [
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"查看日志 Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc"}}).to_string(),
+            json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","command":"cargo test"}}}).to_string(),
+            json!({"type":"event_msg","payload":{"type":"agent_message","message":"测试已通过 ![pic](data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==)"}}).to_string(),
+        ].join("\n"),
+    ).unwrap();
+    let chatgpt_entries = read_chatgpt_rollout_from(&rollout).unwrap();
+    assert_eq!(chatgpt_entries.len(), 2);
+    assert!(chatgpt_entries[0].body.contains("Bearer [REDACTED]"));
+    assert!(chatgpt_entries[1].activities[0].contains("cargo test"));
+    assert!(chatgpt_entries[1].body.contains("[图片附件已省略]"));
+
+    // 3. Antigravity JSONL fixture
+    let ag_log = dir.path().join("transcript.jsonl");
+    fs::write(
+        &ag_log,
+        [
+            json!({"type":"USER_INPUT","content":"重构转移模块"}).to_string(),
+            json!({"type":"PLANNER_RESPONSE","content":"已完成设计","tool_calls":[{"name":"read_file"}]}).to_string(),
+        ].join("\n"),
+    ).unwrap();
+    let ag_entries = read_antigravity_jsonl_from(&ag_log).unwrap();
+    assert_eq!(ag_entries.len(), 2);
+    assert!(ag_entries[1].activities[0].contains("read_file"));
+
+    // 4. Grok updates.jsonl fixture
+    let grok_log = dir.path().join("updates.jsonl");
+    fs::write(
+        &grok_log,
+        [
+            json!({"method":"session/update","params":{"update":{"sessionUpdate":"user_message_chunk","content":{"text":"你好"}}}}).to_string(),
+            json!({"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","title":"grep src"}}}).to_string(),
+            json!({"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"查到了"}}}}).to_string(),
+        ].join("\n"),
+    ).unwrap();
+    let grok_entries = read_grok_updates_from(&grok_log).unwrap();
+    assert_eq!(grok_entries.len(), 2);
+    assert_eq!(grok_entries[1].body, "查到了");
+
+    // 5. Claude JSONL fixture
+    let claude_log = dir.path().join("claude.jsonl");
+    fs::write(
+        &claude_log,
+        [
+            json!({"type":"user","isMeta":true,"message":{"content":"meta ignored"}}).to_string(),
+            json!({"type":"user","message":{"content":"检查权限"}}).to_string(),
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"},{"type":"text","text":"权限正常"}]}}).to_string(),
+        ].join("\n"),
+    ).unwrap();
+    let claude_entries = read_claude_jsonl_from(&claude_log).unwrap();
+    assert_eq!(claude_entries.len(), 2);
+    assert_eq!(claude_entries[0].body, "检查权限");
+    assert!(claude_entries[1].activities[0].contains("Bash"));
+}
+
+#[test]
+fn p3_cross_client_summary_mode_file_verification_and_timeout_manual_confirm() {
+    let env = TestEnv::new();
+    env.install_cursor_rules(&env.workspace_a);
+    env.add_session(
+        "chatgpt-src-ws",
+        "ChatGPT 有工作区",
+        Some("chatgpt"),
+        Some(&env.workspace_a),
+        json!({}),
+        &[("user", "开发跨端转移"), ("assistant", "正在进行中")],
+    );
+    env.add_session(
+        "cursor-tgt-1",
+        "Cursor 接手",
+        None,
+        Some(&env.workspace_a),
+        json!({}),
+        &[],
+    );
+
+    let backend = FakeBackend::new(vec![DeliveryOutcome::Accepted, DeliveryOutcome::Accepted]);
+    let runtime = Runtime::open(&env.root.join("handoff-summary"));
+    runtime.set_backend(backend.clone());
+
+    let (rec, _) = runtime
+        .start_with(
+            &env.store,
+            &env.wait,
+            "op-sum-1",
+            "chatgpt-src-ws",
+            "cursor-tgt-1",
+            HandoffMode::ContextFileSummarize,
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(rec.phase, HandoffPhase::SummaryRequested);
+    let summary_path = rec.summary_path.clone().unwrap();
+    assert!(Path::new(&summary_path).is_file());
+
+    // 文件仍是占位内容时，收到信号也不得提前投递
+    runtime.on_turn_signal_with(&env.store, &env.wait, "chatgpt-src-ws", Some("还在写"));
+    assert_eq!(
+        runtime.with_repo(|r| r.get(&rec.id)).unwrap().unwrap().phase,
+        HandoffPhase::SummaryRequested
+    );
+    assert_eq!(backend.sends().len(), 1);
+
+    // 模拟 ChatGPT 覆盖写入了完整摘要文件并完成本轮
+    fs::write(&summary_path, "# 交接摘要\n\n- 已完成核心设计\n- 下一步实现前端弹窗\n").unwrap();
+    runtime.on_turn_signal_with(&env.store, &env.wait, "chatgpt-src-ws", Some("已写入摘要"));
+
+    let done = runtime.with_repo(|r| r.get(&rec.id)).unwrap().unwrap();
+    assert_eq!(done.phase, HandoffPhase::Completed);
+    assert_eq!(backend.sends().len(), 2);
+    assert_eq!(backend.sends()[1].0, "cursor-tgt-1");
+    assert!(backend.sends()[1].2.contains(&summary_path));
+    assert!(backend.sends()[1].2.contains(".cursor/rules/linger.mdc"));
+}
+
+#[test]
+fn p3_summary_mode_without_file_access_and_timeout_manual_confirm() {
+    let env = TestEnv::new();
+    // 无工作区的 ChatGPT 源 → summary_via_file == false，改由助手在回复正文输出摘要
+    env.add_session(
+        "chatgpt-noworkspace",
+        "纯对话源",
+        Some("chatgpt"),
+        None,
+        json!({}),
+        &[("user", "讨论方案"), ("assistant", "方案 A 更好")],
+    );
+    env.add_session(
+        "kiro-tgt",
+        "Kiro 目标",
+        Some("kiro"),
+        Some(&env.workspace_a),
+        json!({}),
+        &[],
+    );
+
+    let backend = FakeBackend::new(vec![DeliveryOutcome::Accepted, DeliveryOutcome::Accepted]);
+    let runtime = Runtime::open(&env.root.join("handoff-summary-nofile"));
+    runtime.set_backend(backend.clone());
+    runtime.set_summary_timeout_ms(0); // 立即触发超时以测试人工确认出口
+
+    let (rec, _) = runtime
+        .start_with(
+            &env.store,
+            &env.wait,
+            "op-sum-nofile",
+            "chatgpt-noworkspace",
+            "kiro-tgt",
+            HandoffMode::ContextFileSummarize,
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(!rec.summary_via_file);
+    assert_eq!(rec.phase, HandoffPhase::SummaryRequested);
+
+    // 未收到新助手回复 + 超时 → 进入 SummaryNeedsConfirm
+    runtime.tick_with(&env.store, &env.wait);
+    let waiting_confirm = runtime.with_repo(|r| r.get(&rec.id)).unwrap().unwrap();
+    assert_eq!(waiting_confirm.phase, HandoffPhase::SummaryNeedsConfirm);
+
+    // 助手返回摘要后，用户点「我已确认写完」
+    let _ = env.store.op_append_message(
+        "chatgpt-noworkspace",
+        "assistant".into(),
+        "# 结构化摘要\n\n选择方案 A，继续实现。".into(),
+        true,
+    );
+    let outcome = runtime
+        .reconcile_with(
+            &env.store,
+            &env.wait,
+            &rec.id,
+            Some("op-confirm-sum"),
+            Some(waiting_confirm.revision),
+            Some("confirm_summary_ready"),
+        )
+        .unwrap();
+    assert_eq!(outcome.handoff.phase, HandoffPhase::Completed);
+    assert_eq!(backend.sends().len(), 2);
+    assert!(fs::read_to_string(rec.summary_path.unwrap()).unwrap().contains("选择方案 A"));
+}
+
+#[test]
+fn p4_legacy_outbox_restore_migration_is_idempotent() {
+    let env = TestEnv::new();
+    env.add_session("mcp-9-2", "旧源", None, Some(&env.workspace_a), json!({}), &[("user", "hi")]);
+    env.add_session("mcp-9-1", "旧目标", None, Some(&env.workspace_a), json!({}), &[]);
+
+    let backend = FakeBackend::new(vec![DeliveryOutcome::Accepted]);
+    let runtime = Runtime::open(&env.root.join("handoff-migrate"));
+    runtime.set_backend(backend.clone());
+
+    let item = LegacyRestoreItem {
+        key: Some("ob8".into()),
+        source_id: "mcp-9-2".into(),
+        target_id: "mcp-9-1".into(),
+        system_prompt_for_target: "[LINGER HANDOFF] legacy body".into(),
+        requires_source_wait: false,
+        delete_source_after_handoff: false,
+        skip_source_linger_close: true,
+        allow_empty_source_messages: true,
+    };
+
+    let first = runtime
+        .migrate_legacy_with(&env.store, &env.wait, vec![item.clone()])
+        .unwrap();
+    assert_eq!(first["migrated"].as_array().unwrap().len(), 1);
+    assert_eq!(backend.sends().len(), 1);
+
+    // 重复迁移相同项不得再次发送
+    let second = runtime
+        .migrate_legacy_with(&env.store, &env.wait, vec![item])
+        .unwrap();
+    assert_eq!(second["migrated"].as_array().unwrap().len(), 1);
+    assert_eq!(backend.sends().len(), 1);
+}
+
+#[test]
+fn p1_reconcile_not_sent_and_cancel_guard_on_delivery_unknown() {
+    let env = TestEnv::new();
+    env.add_session("kiro-src", "Kiro 源", Some("kiro"), Some(&env.workspace_a), json!({}), &[("user", "task")]);
+    env.add_session("grokbot-tgt", "Bot 目标", Some("grok-bot"), Some(&env.workspace_a), json!({"botAgentId": "ag-1"}), &[]);
+
+    let backend = FakeBackend::new(vec![
+        DeliveryOutcome::Unknown("bridge_timeout".into()),
+        DeliveryOutcome::Accepted,
+    ]);
+    let runtime = Runtime::open(&env.root.join("handoff-rec-notsent"));
+    runtime.set_backend(backend.clone());
+
+    let (rec, _) = runtime
+        .start_with(
+            &env.store,
+            &env.wait,
+            "op-rec-ns-1",
+            "kiro-src",
+            "grokbot-tgt",
+            HandoffMode::ContextFile,
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(rec.phase, HandoffPhase::DeliveryUnknown);
+
+    // 未强制取消时不得直接取消 DeliveryUnknown
+    assert!(runtime.cancel_with(&rec.id, Some("op-cancel-no-force"), Some(rec.revision), false).is_err());
+
+    // 核对回执确认未送达 → 自动重新投递一次并完成
+    backend.push_reconcile(ReconcileCheck::ConfirmedNotSent {
+        detail: "not sent".into(),
+        raw: Some(json!({"delivered": false, "notSent": true})),
+    });
+    let outcome = runtime
+        .reconcile_with(&env.store, &env.wait, &rec.id, None, None, None)
+        .unwrap();
+    assert_eq!(outcome.status, "confirmed_not_sent");
+    assert_eq!(outcome.handoff.phase, HandoffPhase::Completed);
+    assert_eq!(backend.sends().len(), 2);
+
+    // 幂等重放 confirm_action 不会在完成后报错
+    let replay = runtime
+        .reconcile_with(&env.store, &env.wait, &rec.id, Some("op-rec-ns-1"), None, Some("mark_delivered"))
+        .unwrap();
+    assert_eq!(replay.status, "replayed");
+    assert_eq!(backend.sends().len(), 2);
+}

@@ -95,6 +95,8 @@ const ANON_STATIC = new Set([
   '/autonomous.css',
   '/session-autonomy.js',
   '/session-autonomy.css',
+  '/session-handoff.js',
+  '/session-handoff.css',
   '/mirror-history.js',
   '/artifacts.js',
   '/artifacts.css',

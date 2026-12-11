@@ -67,6 +67,7 @@ pub trait MobileHost: Send + Sync + 'static {
         Err("此版本尚未提供 Skill / Rule 目录".into())
     }
     fn session_autonomy(&self,_body:&Value)->Result<Value,String>{Err("session_autonomy_unavailable".into())}
+    fn session_handoff(&self,_body:&Value)->Result<Value,String>{Err("session_handoff_unavailable".into())}
     fn workflows(&self,_method:&str,_body:&Value)->Result<Value,String>{Err("workflows_unavailable".into())}
     fn dev_teams(&self,_method:&str,_body:&Value)->Result<Value,String>{Err("team_mobile_unavailable".into())}
     fn unavailable_compose_workspaces(&self) -> Vec<String> {
@@ -554,6 +555,7 @@ impl MobileHost for TauriHost {
         crate::instructions::request(&self.0.state::<Store>(), body)
     }
     fn session_autonomy(&self,body:&Value)->Result<Value,String>{crate::session_autonomy_runtime::request(&self.0,body.clone())}
+    fn session_handoff(&self,body:&Value)->Result<Value,String>{crate::session_handoff::mobile_request(&self.0,body)}
     fn workflows(&self,method:&str,body:&Value)->Result<Value,String>{crate::workflows::commands::mobile(&self.0,method,body)}
     fn dev_teams(&self,method:&str,body:&Value)->Result<Value,String>{crate::dev_teams::mobile::handle(&self.0,method,body)}
     fn unavailable_compose_workspaces(&self) -> Vec<String> {
@@ -4045,6 +4047,8 @@ fn dispatch_context(state:&MobileState,host:&Arc<dyn MobileHost>,request:&Reques
             "/automation.js" => return asset_response("text/javascript; charset=utf-8", include_bytes!("../../../frontend/assets/linger-automation.js")),
             "/session-autonomy.js" => return asset_response("text/javascript; charset=utf-8", include_bytes!("../../../frontend/assets/linger-session-autonomy.js")),
             "/session-autonomy.css" => return asset_response("text/css; charset=utf-8", include_bytes!("../../../frontend/assets/linger-session-autonomy.css")),
+            "/session-handoff.js" => return asset_response("text/javascript; charset=utf-8", include_bytes!("../../../frontend/assets/linger-session-handoff.js")),
+            "/session-handoff.css" => return asset_response("text/css; charset=utf-8", include_bytes!("../../../frontend/assets/linger-session-handoff.css")),
             "/autonomous.js" => return asset_response("text/javascript; charset=utf-8", include_bytes!("../../../frontend/assets/linger-autonomous.js")),
             "/autonomous.css" => return asset_response("text/css; charset=utf-8", include_bytes!("../../../frontend/assets/linger-autonomous.css")),
             "/dev-teams.css" => return asset_response("text/css; charset=utf-8", include_bytes!("../../../frontend/assets/linger-dev-teams.css")),
@@ -4165,6 +4169,21 @@ fn dispatch_context(state:&MobileState,host:&Arc<dyn MobileHost>,request:&Reques
             match host.session_autonomy(&body) {
                 Ok(value) => json_response(200, &value),
                 Err(error) => json_response(409, &crate::session_autonomy_runtime::request_error(&body, &error)),
+            }
+        }
+        ("GET", "/api/session-handoff") | ("POST", "/api/session-handoff") => {
+            let body = if request.method == "GET" {
+                json!({
+                    "op": "status",
+                    "sessionId": query_param(&request.query, "sessionId"),
+                    "handoffId": query_param(&request.query, "handoffId"),
+                })
+            } else {
+                parse_body(&request.body)
+            };
+            match host.session_handoff(&body) {
+                Ok(value) => json_response(200, &value),
+                Err(error) => json_response(409, &json!({ "ok": false, "error": error })),
             }
         }
         ("GET", "/api/dev-teams") | ("POST", "/api/dev-teams") => {
@@ -5849,6 +5868,9 @@ mod tests {
         assert_eq!(http(port, "POST", "/api/instructions", Some(json!({"action":"list","sessionId":"fixture"}))).0, 401);
         assert_eq!(http(port, "POST", "/api/session-autonomy", Some(json!({"action":"enroll"}))).0, 401);
         assert_eq!(http(port, "GET", "/api/session-autonomy?k=secret", None).0, 409);
+        assert_eq!(http(port, "GET", "/api/session-handoff", None).0, 401);
+        assert_eq!(http(port, "POST", "/api/session-handoff", Some(json!({"op":"start"}))).0, 401);
+        assert_eq!(http(port, "GET", "/api/session-handoff?k=secret", None).0, 409);
         assert_eq!(http(port, "GET", "/api/workflows", None).0, 401);
         assert_eq!(http(port, "POST", "/api/workflows", Some(json!({"action":"start"}))).0, 401);
         assert_eq!(http(port, "GET", "/api/workflows?k=wrong", None).0, 401);
