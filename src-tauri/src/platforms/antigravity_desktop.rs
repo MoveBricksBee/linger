@@ -2226,7 +2226,7 @@ fn submit_inner(
         Some(super::antigravity_delivery::ImageDisplay::capture(&text, &images).ok_or("无法读取图片，消息尚未发送")?)
     } else { None };
     let full_text = if images.is_empty() {
-        text
+        text.clone()
     } else {
         super::grok::materialize_tool_images_for_retry(
             store.session_workspace(session_id).as_deref(),
@@ -2491,9 +2491,15 @@ fn submit_inner(
     })?;
     if tracks_input { let _ = send_ui("forgetDelivery", &prepared); }
     wait.start_replying_from_user(session_id, session_id);
-    let _ = store.op_append_message(session_id, "user".into(), full_text, true);
+    append_desktop_user_message(store, session_id, &text, &images);
     crate::bridge::request_state_push();
     Ok(Value::Bool(true))
+}
+
+fn append_desktop_user_message(store: &Store, session_id: &str, text: &str, images: &[Value]) {
+    let body = crate::wait::markdown_body_with_images(text, images);
+    let _ = store.op_append_message(session_id, "user".into(), body, true);
+    let _ = store.op_title_opening_from_send(session_id, text);
 }
 
 fn submit_mcp_confirmed(
@@ -4137,5 +4143,48 @@ mod tests {
             "    0 /Applications/Antigravity.app/Contents/MacOS/Antigravity\n",
         );
         assert_eq!(macos_main_pids(ps), vec![101, 102]);
+    }
+
+    #[test]
+    fn desktop_user_message_persists_markdown_images_instead_of_read_file_note() {
+        let root = std::env::temp_dir().join(format!(
+            "linger-anti-desktop-img-{}-{}",
+            std::process::id(),
+            crate::store::now_ms()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let store = Store::load(root.join("store"));
+        test_block_transport(true);
+        let created = create_session(&store, root.to_str().unwrap(), None).unwrap();
+        test_block_transport(false);
+        let session_id = created["sessionId"].as_str().unwrap();
+
+        let images = vec![
+            json!({"name": "first.png", "mimeType": "image/png", "data": "QUJD"}),
+            json!({"name": "second.jpg", "mimeType": "image/jpeg", "data": "REVG"}),
+        ];
+        let text = "点击会话中的readme文件显示都是白色的看不清楚，如图2";
+        append_desktop_user_message(&store, session_id, text, &images);
+
+        store.read(|data| {
+            let session = data
+                .sessions
+                .sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .unwrap();
+            assert_eq!(session.messages.len(), 1);
+            assert_eq!(session.messages[0].role, "user");
+            assert_eq!(
+                session.messages[0].body,
+                crate::wait::markdown_body_with_images(text, &images)
+            );
+            assert!(!session.messages[0].body.contains("请用 read_file"));
+            assert!(!session.messages[0].body.contains("[Image #"));
+            assert_eq!(session.title, text);
+        });
+
+        drop(store);
+        let _ = fs::remove_dir_all(root);
     }
 }
