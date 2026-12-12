@@ -8,13 +8,14 @@
 
 Keep long-running agent sessions interactive, transfer context across clients, and reply from your desktop or phone — without losing state or handing your conversations to a third-party cloud.
 
+[![Website](https://img.shields.io/badge/Website-linger.thinkerly.cn-111827?logo=google-chrome&logoColor=white)](https://linger.thinkerly.cn/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Built with Tauri 2](https://img.shields.io/badge/Tauri-2.x-24C8DB?logo=tauri&logoColor=white)](https://v2.tauri.app/)
 [![Rust](https://img.shields.io/badge/Rust-stable-000000?logo=rust)](https://www.rust-lang.org/)
 [![Node.js](https://img.shields.io/badge/Node.js-20%2B-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
-[Features](#features) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Connect an MCP Client](#connect-an-mcp-client) · [Documentation](#documentation) · [Contributing](#contributing)
+[Website](https://linger.thinkerly.cn/) · [Features](#features) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Connect an MCP Client](#connect-an-mcp-client) · [Documentation](#documentation) · [Contributing](#contributing)
 
 </div>
 
@@ -55,6 +56,8 @@ flowchart LR
 ---
 
 ## Quick Start
+
+> **Prebuilt Installers:** Download desktop installers directly from the official website at [linger.thinkerly.cn](https://linger.thinkerly.cn/).
 
 ### Prerequisites
 
