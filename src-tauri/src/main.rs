@@ -34,6 +34,7 @@ mod screen;
 mod single_instance;
 mod session_autonomy;
 mod session_autonomy_runtime;
+mod session_handoff;
 mod session_list;
 mod store;
 #[cfg(feature = "standalone")]
@@ -177,6 +178,7 @@ fn main() {
             // Account recovery precedes consumers of the compatibility projection.
             app.manage(account_vault::AccountVault::open(&app.state::<store::Store>()));
             app.manage(Arc::new(session_autonomy_runtime::Runtime::open(&data_dir)));
+            app.manage(Arc::new(session_handoff::Runtime::open(&data_dir)));
             // Disabled by default; this only stores a path, with no I/O or host.
             app.manage(dev_teams::Runtime::new(data_dir.join("dev-teams").join("teams.db")));
             app.state::<dev_teams::Runtime>().attach(app.handle().clone());
@@ -332,6 +334,7 @@ fn main() {
             platforms::chatgpt_desktop::attach(app.handle().clone());
             platforms::chatgpt_native::attach(app.handle().clone());
             session_autonomy_runtime::attach(app.handle().clone());
+            session_handoff::attach(app.handle().clone());
             platforms::antigravity_desktop::attach(app.handle().clone());
             platforms::chatgpt_workspaces::spawn(app.handle().clone());
             platforms::chatgpt_ingress::spawn(app.handle().clone());
@@ -426,6 +429,7 @@ fn main() {
             commands::update_client_installation,
             commands::update_kiro_cli,
             session_autonomy_runtime::session_autonomy_request,
+            session_handoff::session_handoff_request,
             dev_teams::commands::dev_team_status,
             dev_teams::commands::dev_team_set_enabled,
             dev_teams::commands::dev_team_request,
@@ -470,6 +474,7 @@ fn main() {
             quota::linger_account_quota,
             client_account_commands::linger_client_accounts,
             quota::linger_chatgpt_quota_refresh,
+            quota::linger_antigravity_quota_refresh,
             quota::linger_chatgpt_reset_credit,
             commands::linger_list_session_workspaces,
             commands::linger_create_grok_session,
@@ -645,6 +650,9 @@ fn main() {
             commands::linger_chatgpt_environment_status,
             commands::linger_chatgpt_environment_confirm,
             commands::linger_chatgpt_environment_repair,
+            commands::linger_antigravity_environment_status,
+            commands::linger_antigravity_environment_confirm,
+            commands::linger_antigravity_environment_repair,
             commands::linger_download_update,
             commands::linger_open_installer,
             commands::linger_show_in_folder,

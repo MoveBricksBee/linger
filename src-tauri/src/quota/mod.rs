@@ -170,6 +170,31 @@ fn kiro_cache() -> &'static Mutex<Value> {
     CACHE.get_or_init(|| Mutex::new(json!({"ok":false,"engine":"kiro","error":"尚未刷新"})))
 }
 
+pub(crate) fn refresh_antigravity_now() {
+    static REFRESH: Mutex<()> = Mutex::new(());
+    let _refresh = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+    let next = crate::platforms::antigravity_desktop::read_account_quota().unwrap_or_else(|error|
+        json!({"ok":false,"engine":"antigravity","label":"Antigravity 2.0","active":false,"error":error}));
+    let changed = {
+        let mut cached = antigravity_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let merged = if next["ok"] == true {
+            next
+        } else {
+            let mut prev = cached.clone();
+            prev["ok"] = json!(false);
+            prev["error"] = next["error"].clone();
+            prev["active"] = json!(false);
+            prev
+        };
+        let changed = *cached != merged;
+        *cached = merged;
+        changed
+    };
+    if changed {
+        crate::bridge::request_state_push();
+    }
+}
+
 pub fn spawn_refresh() {
     chatgpt::spawn_refresh();
     let _ = std::thread::Builder::new().name("kiro-quota-refresh".into()).spawn(|| loop {
@@ -181,16 +206,7 @@ pub fn spawn_refresh() {
         std::thread::sleep(Duration::from_secs(60));
     });
     let _ = std::thread::Builder::new().name("antigravity-quota-refresh".into()).spawn(|| loop {
-        let next = crate::platforms::antigravity_desktop::read_account_quota().unwrap_or_else(|error|
-            json!({"ok":false,"engine":"antigravity","label":"Antigravity 2.0","active":false,"error":error}));
-        let changed = {
-            let mut cached = antigravity_cache().lock().unwrap_or_else(|e| e.into_inner());
-            let changed = *cached != next;
-            if next["ok"] == true { *cached = next; }
-            else { cached["ok"] = json!(false); cached["error"] = next["error"].clone(); cached["active"] = json!(false); }
-            changed
-        };
-        if changed { crate::bridge::request_state_push(); }
+        refresh_antigravity_now();
         std::thread::sleep(Duration::from_secs(60));
     });
     std::thread::Builder::new()
@@ -611,6 +627,14 @@ fn apply(
 pub async fn linger_chatgpt_quota_refresh() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(|| {
         chatgpt::refresh_now();
+        cached_json()
+    }).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn linger_antigravity_quota_refresh() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        refresh_antigravity_now();
         cached_json()
     }).await.map_err(|error| error.to_string())
 }

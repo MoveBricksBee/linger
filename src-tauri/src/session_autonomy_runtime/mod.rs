@@ -1050,6 +1050,33 @@ pub fn guard_user_stop(session: &str) -> Result<()> {
     }
     guard_send(session, false)
 }
+/// 只读检查：供会话转移判断是否被「按目标执行」托管占用，不会暂停或修改任务状态。
+pub(crate) fn guard_handoff(session: &str) -> Result<()> {
+    let Some(app) = APP.get() else {
+        return Ok(());
+    };
+    let state = runtime(app);
+    let found = match state.find(session) {
+        Ok(v) => v,
+        Err(_) if !managed(session) => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(goal) = found {
+        if !goal.phase.terminal() && goal.mode == Mode::Unattended {
+            return Err("该会话正处于「按目标执行」托管中，请先停止或完成后再转移".into());
+        }
+        if state
+            .with_repo(|r| {
+                Ok(r.runtime(&goal.id)?.stop_requested && r.claim_token(&goal.id)?.is_some())
+            })
+            .unwrap_or(false)
+        {
+            return Err("托管原回合仍在收束，确认停止后再转移".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn guard_send(session: &str, automatic: bool) -> Result<()> {
     if INTERNAL.with(Cell::get) {
         return Ok(());

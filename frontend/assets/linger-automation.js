@@ -44,7 +44,10 @@
     more.setAttribute('aria-label', '更多会话操作'); more.setAttribute('aria-expanded', 'false'); more.setAttribute('aria-controls', 'chat-actions-menu');
     const menu = make('div', 'chat-actions-menu'); menu.id = 'chat-actions-menu'; menu.hidden = true;
     const instructions = window.lingerInstructions?.bind(context, menu);
-    if (!desktop) menu.prepend(launcher);
+    if (!desktop) {
+      menu.prepend(launcher);
+      window.lingerSessionHandoff?.bindMenu(context, menu, () => setMore(false));
+    }
     if (desktop && instructions) {
       header.append(more, menu);
       more.classList.add('instructions-desktop-more');

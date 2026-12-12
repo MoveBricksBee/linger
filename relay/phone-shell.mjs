@@ -18,7 +18,7 @@ export function phoneSourceFiles() {
   files.set('/format-assets/linger-chatgpt-lifecycle.js', path.join(assets, 'linger-chatgpt-lifecycle.js'));
   for (const ext of ['js', 'css']) files.set('/format-assets/linger-chatgpt-reset.' + ext, path.join(assets, 'linger-chatgpt-reset.' + ext));
   for (const ext of ['js', 'css']) files.set('/format-assets/linger-client-accounts.' + ext, path.join(assets, 'linger-client-accounts.' + ext));
-  for (const name of ['workflows', 'dev-teams', 'autonomous', 'artifacts', 'session-autonomy', 'instructions']) for (const ext of ['js', 'css']) files.set('/' + name + '.' + ext, path.join(assets, 'linger-' + name + '.' + ext));
+  for (const name of ['workflows', 'dev-teams', 'autonomous', 'artifacts', 'session-autonomy', 'session-handoff', 'instructions']) for (const ext of ['js', 'css']) files.set('/' + name + '.' + ext, path.join(assets, 'linger-' + name + '.' + ext));
   files.set('/mirror-history.js', path.join(assets, 'linger-mirror-history.js'));
   files.set('/icon.png', path.join(assets, 'linger-icon.png'));
   return files;

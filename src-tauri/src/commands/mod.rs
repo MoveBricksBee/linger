@@ -12,6 +12,8 @@ use crate::cursor_net;
 use crate::modes;
 use crate::store::Store;
 
+mod antigravity_environment;
+pub use antigravity_environment::*;
 mod chatgpt_environment;
 pub use chatgpt_environment::*;
 mod chatgpt_resume;

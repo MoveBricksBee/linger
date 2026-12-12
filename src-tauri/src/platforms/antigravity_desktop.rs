@@ -13,6 +13,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -33,6 +34,7 @@ pub const ANTIGRAVITY_PLATFORM: &str = "antigravity";
 pub const DEFAULT_CDP_PORT: u16 = 53547;
 
 static TEST_BLOCK_TRANSPORT: AtomicBool = AtomicBool::new(false);
+static RELAUNCHING: AtomicBool = AtomicBool::new(false);
 static WINDOW_SEND: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
 pub fn attach(app: tauri::AppHandle) {
@@ -2827,19 +2829,420 @@ fn desktop_ui() -> std::borrow::Cow<'static,str> {
     std::borrow::Cow::Borrowed(DESKTOP_UI)
 }
 
+fn connection_unavailable_message() -> String {
+    if let Some(configured) = configured_cdp_port() {
+        if relaunch_disabled() {
+            return format!("Antigravity 本机连接不可用（端口 {configured}）。请用 --remote-debugging-port={configured} 启动 Antigravity 后重试。");
+        }
+        return format!("Antigravity 本机连接不可用（端口 {configured}），请在顶部环境检测中修复连接后重试。");
+    }
+    if relaunch_disabled() {
+        #[cfg(windows)]
+        if std::env::var_os("APPDATA").is_some_and(|path| PathBuf::from(path)
+            .join("Microsoft/Windows/Start Menu/Programs/Antigravity (Linger).lnk").is_file()) {
+            return "Antigravity 本机连接不可用。请保存工作并退出 Antigravity，从开始菜单打开 Antigravity (Linger)，再点重试。".into();
+        }
+        return "Antigravity 本机连接不可用。请保存工作并退出 Antigravity，再用 --remote-debugging-port=0 启动后重试。".into();
+    }
+    "Antigravity 本机连接不可用，请在顶部环境检测中修复连接后重试。".into()
+}
+
+pub fn relaunch_disabled() -> bool {
+    std::env::var("LINGER_ANTIGRAVITY_NO_RELAUNCH")
+        .ok()
+        .is_some_and(|value| value.trim() == "1")
+}
+
+struct RelaunchGuard;
+
+impl Drop for RelaunchGuard {
+    fn drop(&mut self) {
+        RELAUNCHING.store(false, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_relaunch() -> Option<RelaunchGuard> {
+    RELAUNCHING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .ok()
+        .map(|_| RelaunchGuard)
+}
+
+fn window_claim_blocks_relaunch() -> bool {
+    if WINDOW_SEND.try_lock().is_err() || super::antigravity_delivery::OPERATION.try_lock().is_err() {
+        return true;
+    }
+    use tauri::Manager;
+    let Some(app) = APP.get() else { return false; };
+    let (Some(store), Some(wait)) = (app.try_state::<Store>(), app.try_state::<WaitState>()) else {
+        return false;
+    };
+    wait.replying_targets()
+        .into_iter()
+        .any(|(id, _)| crate::commands::session_is_antigravity(&store, &id))
+}
+
+#[cfg(windows)]
+fn windows_shortcut_install_exe() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    let shortcut = PathBuf::from(appdata)
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("Antigravity.lnk");
+    if !shortcut.is_file() {
+        return None;
+    }
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$shell = New-Object -ComObject WScript.Shell
+$target = $shell.CreateShortcut($env:LINGER_ANTIGRAVITY_SHORTCUT).TargetPath
+if ($target -and [IO.Path]::GetFileName($target) -ieq 'Antigravity.exe' -and (Test-Path -LiteralPath $target -PathType Leaf)) {
+    Write-Output $target
+}
+"#;
+    let output = crate::commands::no_window_command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("LINGER_ANTIGRAVITY_SHORTCUT", &shortcut)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let candidate = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    candidate.is_file().then_some(candidate)
+}
+
+#[cfg(windows)]
+fn windows_install_exe() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(|root| PathBuf::from(root).join("Programs").join("antigravity").join("Antigravity.exe"));
+    let system = std::env::var_os("ProgramFiles")
+        .map(|root| PathBuf::from(root).join("antigravity").join("Antigravity.exe"));
+    [local, system]
+        .into_iter()
+        .flatten()
+        .find(|exe| exe.is_file())
+        .or_else(windows_shortcut_install_exe)
+}
+
+pub fn install_exe() -> Result<PathBuf, String> {
+    if let Ok(raw) = std::env::var("LINGER_ANTIGRAVITY_EXE") {
+        let path = PathBuf::from(raw.trim());
+        if path.is_file() {
+            if crate::host::is_app_translocation(&path) {
+                return Err(
+                    "这个应用还在磁盘映像的临时目录里。请先把它拖进「应用程序」再打开。".into(),
+                );
+            }
+            return Ok(path);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = home_dir();
+        let candidates = crate::host::macos_bundle_candidates(home.as_deref(), "Antigravity.app");
+        return crate::host::find_macos_app_exe(&candidates).map_err(|error| {
+            if error.starts_with("没有找到应用：") {
+                "未找到 Antigravity，请先安装桌面客户端".into()
+            } else {
+                error
+            }
+        });
+    }
+    #[cfg(windows)]
+    {
+        windows_install_exe().ok_or_else(|| "未找到 Antigravity，请先安装桌面客户端".into())
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        Err("当前系统暂不支持自动启动 Antigravity".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_antigravity_ps() -> Result<String, String> {
+    let output = Command::new("ps")
+        .args(["-axww", "-o", "pid=,comm="])
+        .output()
+        .map_err(|e| format!("查询 Antigravity 运行状态失败: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("查询 Antigravity 运行状态失败: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+// Helpers and the standalone language_server live under Frameworks/Resources.
+// Only the main executable owns Electron's single-instance lock.
+fn macos_main_pids(text: &str) -> Vec<u32> {
+    text.lines().filter_map(|line| {
+        let (pid, command) = line.trim().split_once(char::is_whitespace)?;
+        let command = command.trim();
+        // ps comm supplies the executable path only; reject arguments or other bundles.
+        let prefix = command.strip_suffix("/Antigravity.app/Contents/MacOS/Antigravity")?;
+        if prefix.is_empty()
+            || !prefix.starts_with('/')
+            || prefix.ends_with(char::is_whitespace)
+            || prefix.contains(" /")
+        {
+            return None;
+        }
+        pid.parse::<u32>().ok().filter(|pid| *pid > 0)
+    }).collect()
+}
+
+fn official_window_running() -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let text = macos_antigravity_ps()?;
+        return Ok(!macos_main_pids(&text).is_empty());
+    }
+    #[cfg(windows)]
+    {
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+$running = @(Get-CimInstance Win32_Process -Filter "Name = 'Antigravity.exe'" |
+    Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '(?:^|\s)--type(?:=|\s)' })
+if ($running.Count -gt 0) { 'running' } else { 'stopped' }
+"#;
+        let output = crate::commands::no_window_command("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .output()
+            .map_err(|e| format!("查询 Antigravity 运行状态失败: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("查询 Antigravity 运行状态失败: {}", String::from_utf8_lossy(&output.stderr).trim()));
+        }
+        return match String::from_utf8_lossy(&output.stdout).trim() {
+            "running" => Ok(true),
+            "stopped" => Ok(false),
+            _ => Err("无法确认 Antigravity 运行状态，未启动新进程".into()),
+        };
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        Ok(false)
+    }
+}
+
+fn cdp_connected() -> bool {
+    if transport_blocked() {
+        return false;
+    }
+    let port = cdp_port();
+    if !port_open(port) {
+        return false;
+    }
+    super::grok_bot_cdp::list_page_targets(port)
+        .map(|targets| select_send_page(&targets, None).is_some())
+        .unwrap_or(false)
+}
+
+fn launch_debug_args(configured_port: Option<u16>) -> [String; 2] {
+    let port = configured_port.unwrap_or(0);
+    [
+        "--remote-debugging-address=127.0.0.1".into(),
+        format!("--remote-debugging-port={port}"),
+    ]
+}
+
+fn launch_debug_window(exe: &Path, configured_port: Option<u16>) -> Result<(), String> {
+    let args = launch_debug_args(configured_port);
+    let mut cmd = Command::new(exe);
+    cmd.args(&args)
+        .env_remove("ELECTRON_RUN_AS_NODE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn().map_err(|e| {
+        #[cfg(target_os = "macos")]
+        {
+            crate::host::explain_exec_error("Antigravity", &e)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            format!("启动 Antigravity 失败: {e}")
+        }
+    })?;
+    eprintln!(
+        "[antigravity-environment] launched {} with {}",
+        exe.display(),
+        args.join(" ")
+    );
+    Ok(())
+}
+
+fn start_official_window_if_absent(
+    is_running: impl FnOnce() -> Result<bool, String>,
+    launch: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if is_running()? {
+        return Err("Antigravity 已在运行，但本机调试连接暂不可用；已保留现有窗口，请稍后重试。".into());
+    }
+    launch()
+}
+
+fn require_environment_repair(running: bool, busy: bool, disabled: bool, confirmed: bool) -> Result<(), String> {
+    if disabled {
+        return Err("当前配置禁止自动启动 Antigravity".into());
+    }
+    if busy {
+        return Err("Antigravity 正在处理任务，请完成后再修复".into());
+    }
+    if running && !confirmed {
+        return Err("修复需要重启 Antigravity，请先确认".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+const WINDOWS_ANTIGRAVITY_QUIT_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$running = @(Get-CimInstance Win32_Process -Filter "Name = 'Antigravity.exe'" |
+    Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '(?:^|\s)--type(?:=|\s)' -and
+        $_.ExecutablePath -ieq $env:LINGER_ANTIGRAVITY_QUIT_EXE })
+foreach ($client in $running) {
+    $process = Get-Process -Id $client.ProcessId -ErrorAction SilentlyContinue
+    if (-not $process) { continue }
+    if ($process.Path -ine $env:LINGER_ANTIGRAVITY_QUIT_EXE) { throw 'Antigravity process identity changed' }
+    # Retain a handle before requesting exit, avoiding PID reuse at fallback.
+    $null = $process.Handle
+    & "$env:SystemRoot\System32\taskkill.exe" /PID $client.ProcessId
+    if (-not $process.WaitForExit(4000)) {
+        $process.Kill()
+        if (-not $process.WaitForExit(4000)) { throw 'Antigravity main process did not exit' }
+    }
+}
+"#;
+
+fn request_antigravity_quit(exe: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let _ = exe;
+        let pids = macos_main_pids(&macos_antigravity_ps()?);
+        if pids.is_empty() {
+            return Ok(());
+        }
+        let mut cmd = Command::new("/bin/kill");
+        cmd.arg("-TERM").args(pids.iter().map(u32::to_string));
+        cmd
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = crate::commands::no_window_command("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", WINDOWS_ANTIGRAVITY_QUIT_SCRIPT])
+            .env("LINGER_ANTIGRAVITY_QUIT_EXE", exe);
+        cmd
+    };
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let _ = exe;
+        return Err("当前系统暂不支持自动重启 Antigravity".into());
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        struct QuitHelper(std::process::Child);
+        impl Drop for QuitHelper {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut helper = QuitHelper(
+            cmd.stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("无法请求 Antigravity 退出: {e}"))?,
+        );
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline {
+            if let Some(status) = helper.0.try_wait().map_err(|e| e.to_string())? {
+                if !status.success() && official_window_running()? {
+                    return Err(format!("Antigravity 退出请求失败（{status}），请检查系统权限后重试"));
+                }
+            }
+            if !official_window_running()? {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        Err("Antigravity 主进程尚未退出，请处理客户端提示后重试".into())
+    }
+}
+
+/// Read-only: a listening socket alone does not prove it is the Antigravity window.
+pub fn environment_status() -> Result<Value, String> {
+    let connected = cdp_connected();
+    let running = connected || official_window_running()?;
+    let install_result = install_exe();
+    let installed = install_result.is_ok();
+    let busy = RELAUNCHING.load(Ordering::SeqCst) || window_claim_blocks_relaunch();
+    let disabled = relaunch_disabled();
+    let restart_required = running && !connected;
+    let message = if connected {
+        "Antigravity 已连接".to_owned()
+    } else if !installed {
+        install_result
+            .err()
+            .unwrap_or_else(|| "未找到 Antigravity，请先安装桌面客户端".to_owned())
+    } else if disabled {
+        "当前配置禁止自动启动 Antigravity".to_owned()
+    } else if busy {
+        "Antigravity 正在处理任务，请完成后再修复".to_owned()
+    } else if restart_required {
+        "Antigravity 已在运行但未启用本机调试连接，点击「重启并修复」即可自动恢复".to_owned()
+    } else {
+        "当前环境未连接".to_owned()
+    };
+    Ok(json!({
+        "connected": connected,
+        "running": running,
+        "installed": installed,
+        "busy": busy,
+        "restartRequired": restart_required,
+        "canRepair": installed && !connected && !busy && !disabled,
+        "message": message,
+    }))
+}
+
+/// Only a deliberate repair may close an existing app; background checks only cold-launch.
+pub fn repair_environment(confirm_restart: bool) -> Result<Value, String> {
+    let status = environment_status()?;
+    if status["connected"] == true {
+        return Ok(status);
+    }
+    let exe = install_exe()?;
+    let _guard = try_acquire_relaunch().ok_or("正在修复，请稍候")?;
+    if cdp_connected() {
+        drop(_guard);
+        return environment_status();
+    }
+    let running = official_window_running()?;
+    require_environment_repair(running, window_claim_blocks_relaunch(), relaunch_disabled(), confirm_restart)?;
+    if running {
+        eprintln!("[antigravity-environment] stopping main process");
+        request_antigravity_quit(&exe)?;
+        eprintln!("[antigravity-environment] main process stopped");
+    }
+    let configured = configured_cdp_port();
+    start_official_window_if_absent(official_window_running, || launch_debug_window(&exe, configured))?;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        if cdp_connected() {
+            // Do not report the guard's own repairing state after success.
+            drop(_guard);
+            return environment_status();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    Err("Antigravity 已启动，连接尚未就绪，请稍后重新检查".into())
+}
+
 fn ui_call(method: &str, value: &Value) -> Result<Value, String> {
     if transport_blocked() { return Err("Antigravity 传输已关闭".into()); }
     let port = cdp_port();
     if !port_open(port) {
-        if let Some(configured) = configured_cdp_port() {
-            return Err(format!("Antigravity 本机连接不可用（端口 {configured}）。请用 --remote-debugging-port={configured} 启动 Antigravity 后重试。"));
-        }
-        #[cfg(windows)]
-        if std::env::var_os("APPDATA").is_some_and(|path| PathBuf::from(path)
-            .join("Microsoft/Windows/Start Menu/Programs/Antigravity (Linger).lnk").is_file()) {
-            return Err("Antigravity 本机连接不可用。请保存工作并退出 Antigravity，从开始菜单打开 Antigravity (Linger)，再点重试。".into());
-        }
-        return Err("Antigravity 本机连接不可用。请保存工作并退出 Antigravity，再用 --remote-debugging-port=0 启动后重试。".into());
+        return Err(connection_unavailable_message());
     }
     let targets = super::grok_bot_cdp::list_page_targets(port)?;
     let page = select_send_page(&targets, None).ok_or("Antigravity 主页面不可用")?;
@@ -3693,5 +4096,46 @@ mod tests {
         let simple = "file:///Users/admin/project";
         let decoded = local_path_from_uri(simple).expect("valid unix path");
         assert!(decoded.contains("Users/admin/project"));
+    }
+
+    #[test]
+    fn environment_repair_guards_launch_args_and_macos_pid_filter() {
+        assert!(require_environment_repair(true, false, false, false).is_err());
+        assert!(require_environment_repair(true, false, false, true).is_ok());
+        assert!(require_environment_repair(false, false, false, false).is_ok());
+        for running in [false, true] {
+            for confirmed in [false, true] {
+                assert!(require_environment_repair(running, true, false, confirmed).is_err());
+                assert!(require_environment_repair(running, false, true, confirmed).is_err());
+            }
+        }
+
+        assert_eq!(
+            launch_debug_args(None),
+            ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0"]
+        );
+        assert_eq!(
+            launch_debug_args(Some(9229)),
+            ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=9229"]
+        );
+
+        let mut launched = false;
+        assert!(start_official_window_if_absent(|| Ok(true), || { launched = true; Ok(()) }).is_err());
+        assert!(!launched);
+        assert!(start_official_window_if_absent(|| Ok(false), || { launched = true; Ok(()) }).is_ok());
+        assert!(launched);
+
+        let ps = concat!(
+            "  101 /Applications/Antigravity.app/Contents/MacOS/Antigravity\n",
+            "  102 /Users/alice/Applications/Antigravity.app/Contents/MacOS/Antigravity\n",
+            "  103 /Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper\n",
+            "  104 /Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper (Renderer).app/Contents/MacOS/Antigravity Helper (Renderer)\n",
+            "  105 /Applications/Antigravity.app/Contents/Resources/bin/language_server\n",
+            "  106 /usr/bin/grep /Antigravity.app/Contents/MacOS/Antigravity\n",
+            "  107 relative/Antigravity.app/Contents/MacOS/Antigravity\n",
+            "  108 /Applications/Other.app/Contents/MacOS/Antigravity\n",
+            "    0 /Applications/Antigravity.app/Contents/MacOS/Antigravity\n",
+        );
+        assert_eq!(macos_main_pids(ps), vec![101, 102]);
     }
 }

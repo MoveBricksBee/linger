@@ -216,6 +216,12 @@ pub fn native_latest(session: &str, dispatch: Option<&str>, kind: EvidenceKind) 
             .map(str::to_owned)
             .unwrap_or_default()
     });
+    if kind.completion_candidate() {
+        crate::session_handoff::on_native_turn_settled(
+            session,
+            (!body.trim().is_empty()).then_some(body.as_str()),
+        );
+    }
     if kind.completion_candidate() && body.trim().is_empty() {
         native_turn(
             session,
@@ -241,6 +247,12 @@ fn current_turn_body(messages: &[crate::store::Message]) -> Option<&str> {
 /// logical workflow steps. Resolving that wait carries the next durable user
 /// stamp, while the native thread still holds its original prompt's stamp.
 pub fn native_turn(session: &str, captured: Option<&str>, kind: EvidenceKind, body: &str) {
+    if kind.completion_candidate() {
+        crate::session_handoff::on_native_turn_settled(
+            session,
+            (!body.trim().is_empty()).then_some(body),
+        );
+    }
     if captured.is_none() {
         return;
     }

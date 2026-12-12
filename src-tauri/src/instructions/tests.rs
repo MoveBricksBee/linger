@@ -77,6 +77,8 @@ impl Fixture {
     fn new() -> Self {
         let path = std::env::temp_dir().join(crate::store::gen_id("linger-inventory-test-"));
         fs::create_dir_all(&path).unwrap();
+        #[cfg(target_os = "macos")]
+        let path = fs::canonicalize(&path).unwrap_or(path);
         Self(path)
     }
     fn write(&self, name: &str, body: &str) {
@@ -119,7 +121,10 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        assert!(self.0.is_absolute() && self.0.starts_with(std::env::temp_dir()));
+        let base = std::env::temp_dir();
+        #[cfg(target_os = "macos")]
+        let base = fs::canonicalize(&base).unwrap_or(base);
+        assert!(self.0.is_absolute() && self.0.starts_with(base));
         let _ = fs::remove_dir_all(&self.0);
     }
 }
