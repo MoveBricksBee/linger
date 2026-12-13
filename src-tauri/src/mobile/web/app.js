@@ -2131,9 +2131,9 @@ function lingerMobileLoadWorkflows() {
   if (lingerMobileWorkflowAssets) return lingerMobileWorkflowAssets;
   const style = document.createElement('link');
   style.rel = 'stylesheet';
-  style.href = '/workflows.css?v=workflow-button-feedback-20261208';
+  style.href = '/workflows.css?v=ui-review-20261213';
   const script = window.lingerWorkflows ? null : document.createElement('script');
-  if (script) script.src = '/workflows.js?v=workflow-button-feedback-20261208';
+  if (script) script.src = '/workflows.js?v=ui-review-20261213';
   const assets = script ? [style, script] : [style];
   lingerMobileWorkflowAssets = Promise.all(assets.map(asset => new Promise((resolve, reject) => {
     asset.addEventListener('load', resolve, { once: true });
@@ -2730,6 +2730,7 @@ window.lingerStartMobile = async function (context) {
   let frame = null;            // 最近一帧 state
   let view = null;             // 正在看的 sessionId；null = 会话列表
   let workflowView = null;
+  let workflowOpenRequest = 0;
   let workflowConversation;
   let workflowListScroll = 0;
   let viewOpenedFromClientPicker = false;
@@ -4330,7 +4331,8 @@ window.lingerStartMobile = async function (context) {
       action.type = 'button';
       action.className = 'sl-dialog-button';
       action.textContent = '重试';
-      action.onclick = retry;
+      action.dataset.archiveRetry = 'true';
+      action.onclick = () => retry();
       message.append(action);
     }
     items.replaceChildren(message);
@@ -4361,19 +4363,44 @@ window.lingerStartMobile = async function (context) {
     }
   }
 
-  async function loadTrash() {
+  function trashFocus(items, control) {
+    if (!items.contains(control)) return null;
+    const row = control.closest('[data-archive-session]');
+    const tab = $('session-tab-trash');
+    return { id: row?.dataset.archiveSession, index: [...items.children].indexOf(row),
+      fallback: tab.hidden || archiveTabs.hidden ? $('session-archive-back') : tab };
+  }
+
+  async function loadTrash(retainedFocus) {
     const load = ++trashLoad;
     const current = () => archivePage.open && archiveTab === 'trash' && load === trashLoad;
     const items = $('session-trash-items');
-    archiveMessage(items, '正在读取回收站…');
+    const status = $('session-trash-status');
+    const focus = trashFocus(items, document.activeElement) || retainedFocus;
+    if (focus && items.contains(document.activeElement)) focus.fallback.focus({ preventScroll: true });
+    const restoreFocus = () => {
+      if (!focus || document.activeElement !== focus.fallback) return;
+      const actions = [...items.querySelectorAll('[data-archive-restore]:enabled')];
+      const next = actions.find(action => action.dataset.archiveRestore === focus.id)
+        || actions[Math.min(Math.max(focus.index, 0), actions.length - 1)]
+        || items.querySelector('[data-archive-retry]');
+      next?.focus({ preventScroll: true });
+    };
+    status.textContent = '正在读取回收站…';
+    archiveMessage(items, status.textContent);
     try {
       const response = await api('/api/sessions/trash', undefined, { background: true });
       if (response?.ok !== true || !Array.isArray(response.sessions)) throw Error('回收站读取失败');
       if (!current()) return;
       if (response.sessions.length) items.replaceChildren(...response.sessions.map(entry => archiveRow(entry, 'trash')));
       else archiveMessage(items, '回收站为空');
+      status.textContent = response.sessions.length ? '回收站已更新，共 ' + response.sessions.length + ' 个会话' : '回收站为空';
+      restoreFocus();
     } catch {
-      if (current()) archiveMessage(items, '暂时无法读取回收站', loadTrash);
+      if (!current()) return;
+      status.textContent = '暂时无法读取回收站';
+      archiveMessage(items, status.textContent, loadTrash);
+      restoreFocus();
     }
   }
 
@@ -4382,8 +4409,11 @@ window.lingerStartMobile = async function (context) {
     if (context.stopped || context.frozen || archiveRestoring.has(id)) return;
     archiveRestoring.add(id);
     const selector = '[data-archive-restore="' + CSS.escape(id) + '"]';
-    archivePage.querySelectorAll(selector).forEach(button => { button.disabled = true; });
     const fromTrash = kind === 'trash';
+    const focused = document.activeElement;
+    const focus = fromTrash && focused?.matches(selector) ? trashFocus($('session-trash-items'), focused) : null;
+    focus?.fallback.focus({ preventScroll: true });
+    archivePage.querySelectorAll(selector).forEach(button => { button.disabled = true; });
     const feedback = () => ({ surface: archivePage.open ? archivePage : null });
     try {
       const result = fromTrash
@@ -4399,7 +4429,7 @@ window.lingerStartMobile = async function (context) {
       archiveRestoring.delete(id);
       archivePage.querySelectorAll(selector).forEach(button => { button.disabled = false; });
       if (!context.stopped) {
-        if (fromTrash && archivePage.open && archiveTab === 'trash') loadTrash();
+        if (fromTrash && archivePage.open && archiveTab === 'trash') loadTrash(focus);
         probeState(true);
       }
     }
@@ -4846,6 +4876,18 @@ window.lingerStartMobile = async function (context) {
       deleteSessions([s.id], s.title || s.id);
     });
     wrap.append(item, stop, del);
+    wrap.addEventListener('keydown', event => {
+      if (!selecting && event.target === item && (event.key === 'ArrowLeft' || event.key === 'Delete')) {
+        event.preventDefault();
+        setRowSwipeOpen(s.id);
+        (event.key === 'Delete' || stop.disabled ? del : stop).focus({ preventScroll: true });
+      } else if (event.key === 'Escape' && rowSwipeOpenId === s.id) {
+        event.preventDefault();
+        event.stopPropagation();
+        setRowSwipeOpen(null);
+        item.focus({ preventScroll: true });
+      }
+    });
     const badge = !selecting && sessionListUi?.badge(s);
     if (badge) {
       const tag = document.createElement(badge.tone === 'workflow' ? 'span' : 'button');
@@ -5791,17 +5833,16 @@ window.lingerStartMobile = async function (context) {
     else openLinkedSession(block.sessionId, block.kind === 'automation');
   }
 
-  let workflowOpenRequest = 0;
   async function openWorkflowRun(id, fromConversation = false) {
     const request = ++workflowOpenRequest;
+    const current = () => request === workflowOpenRequest && !context.life.signal.aborted
+      && !context.stopped && !context.frozen && !view
+      && (fromConversation ? workflowView === id : !workflowView);
     try {
       const workflows = await lingerMobileLoadWorkflows();
-      if (request === workflowOpenRequest && !context.life.signal.aborted && !view
-        && (fromConversation ? workflowView === id : !workflowView)) {
-        await workflows.openRun(id, { fromConversation });
-      }
+      if (current()) await workflows.openRun(id, { fromConversation });
     } catch {
-      if (!context.life.signal.aborted) showToast('加载工作流失败，请重试');
+      if (current()) showToast('加载工作流失败，请重试', 'error');
     }
   }
 
@@ -6402,14 +6443,20 @@ window.lingerStartMobile = async function (context) {
       ? window.lingerInteractions.mobileGroupPrepare(opts.groupMotion, nodes)
       : window.lingerInteractions?.mobileGroupReconcile?.(listEl, nodes) || nodes;
     const focusedControl = listEl.contains(document.activeElement) ? document.activeElement : null;
-    const focusedSession = focusedControl?.closest('.session-item')?.dataset.sessionId;
+    const focusedRow = focusedControl?.closest('.swipe-wrap');
+    const focusedSession = (focusedRow || focusedControl?.closest('.session-item'))?.dataset.sessionId;
+    const focusedRowAction = focusedRow && ['swipe-stop', 'swipe-delete', 'sl-phone-badge']
+      .find(name => focusedControl.classList.contains(name));
     const focusedGroup = focusedControl?.closest('.group-head')?.dataset.groupKey;
     const focusedRun = focusedControl?.closest('[data-workflow-run]')?.dataset.workflowRun;
     const focusedGroupControl = focusedGroup && ['group-toggle', 'group-check', 'group-add', 'group-del']
       .find(name => focusedControl.classList.contains(name));
     listEl.replaceChildren(...motionNodes);
     if (focusedSession && !$('list-screen').hidden) {
-      listEl.querySelector('.session-item[data-session-id="' + CSS.escape(focusedSession) + '"]')?.focus({ preventScroll: true });
+      const id = CSS.escape(focusedSession);
+      const row = listEl.querySelector('.swipe-wrap[data-session-id="' + id + '"]:not([data-group-leaving="true"])');
+      const action = focusedRowAction && row?.querySelector('button.' + focusedRowAction + ':enabled');
+      (action || listEl.querySelector('.session-item[data-session-id="' + id + '"]'))?.focus({ preventScroll: true });
     } else if (focusedRun && !$('list-screen').hidden) {
       listEl.querySelector('[data-workflow-run="' + CSS.escape(focusedRun) + '"]')?.focus({ preventScroll: true });
     } else if (focusedGroupControl && !$('list-screen').hidden) {
@@ -13095,6 +13142,7 @@ window.lingerStartMobile = async function (context) {
   }
 
   function showSession(id, title, created = null) {
+    ++workflowOpenRequest;
     chatJumps?.reset();
     closeUnreadPanel();
     resetSwipe();
@@ -13287,6 +13335,7 @@ window.lingerStartMobile = async function (context) {
       });
     }
     if (id !== workflowView) {
+      ++workflowOpenRequest;
       if (!workflowView) workflowListScroll = $('session-list').scrollTop;
       workflowView = id;
       finishStatusSwipe(true);
@@ -13320,6 +13369,7 @@ window.lingerStartMobile = async function (context) {
 
   function leaveWorkflowConversation({ focus = true } = {}) {
     const id = workflowView;
+    ++workflowOpenRequest;
     workflowView = null;
     workflowConversation?.dispose();
     $('workflow-conversation-screen').hidden = true;

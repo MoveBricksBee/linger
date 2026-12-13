@@ -3561,7 +3561,33 @@
       if(event.target===root){const popups=root.querySelectorAll('.wf-reader,.wf-picker'),popup=popups[popups.length-1];if(popup){event.preventDefault();requestDismiss(popup);return;}}
       root.querySelectorAll('.wf-menu').forEach(menu=>{if(!menu.parentElement.contains(event.target))dismiss(menu);});
     });
-    root.addEventListener('keydown',e=>{const popups=root.querySelectorAll('.wf-reader,.wf-picker,.wf-menu'),popup=popups[popups.length-1];if(e.key==='Escape'){e.preventDefault();if(popup){e.stopPropagation();requestDismiss(popup);}else if(!desktop&&state.phoneScreen==='detail')phoneBack();else close();}if(e.key==='Tab'){const scope=popup||root;const focusable=[...scope.querySelectorAll('button:not(:disabled),input:not(:disabled),textarea:not(:disabled),summary,a[href],.wf-sheet-scroll[tabindex="0"]')].filter(n=>n.offsetParent!==null);const first=focusable[0],last=focusable.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last?.focus();}else if(!e.shiftKey&&document.activeElement===last||!scope.contains(document.activeElement)){e.preventDefault();first?.focus();}}});
+    root.addEventListener('keydown',event=>{
+      const topPopup=()=>[...root.querySelectorAll('.wf-reader,.wf-picker,.wf-menu')].at(-1);
+      const popup=topPopup();
+      if(event.key==='Escape'){
+        event.preventDefault();
+        if(popup){event.stopPropagation();requestDismiss(popup);}
+        else if(!desktop&&state.phoneScreen==='detail')phoneBack();
+        else close();
+        return;
+      }
+      if(event.key!=='Tab')return;
+      // A listbox is part of the form, not a nested modal. Leave it from
+      // the trigger's position, even if choices are still loading.
+      const leavingMenu=popup?.classList.contains('wf-menu');
+      if(leavingMenu)dismiss(popup);
+      const scope=topPopup()||root;
+      const focusable=[...scope.querySelectorAll('button,input,textarea,select,summary,a[href],[tabindex]')]
+        .filter(n=>n.tabIndex>=0&&!n.matches(':disabled')&&!n.closest('[inert]')&&n.getClientRects().length);
+      if(!focusable.length)return;
+      const direction=event.shiftKey?-1:1,index=focusable.indexOf(document.activeElement);
+      const outside=!scope.contains(document.activeElement);
+      if(leavingMenu||outside||index===(event.shiftKey?0:focusable.length-1)){
+        event.preventDefault();
+        const next=index<0?(event.shiftKey?focusable.length-1:0):(index+direction+focusable.length)%focusable.length;
+        focusable[next].focus();
+      }
+    });
     if (desktop && window.__TAURI_INTERNALS__.transformCallback) {
       const handler = window.__TAURI_INTERNALS__.transformCallback(workflowEvent);
       Promise.all(['workflow:event', 'workflow:title-changed'].map(event =>

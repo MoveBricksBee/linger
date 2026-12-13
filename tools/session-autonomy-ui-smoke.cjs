@@ -12,6 +12,11 @@ fs.mkdirSync(output, { recursive: true });
 const operations = new Map();
 const requests = [];
 const goals = new Map();
+const scheduleRows = new Map();
+const scheduleReceipts = new Map();
+let loseScheduleReceipt = false;
+let staleScheduleSnapshot;
+
 const goalScopes = new Map();
 let loseEnrollment = false;
 let dropEnrollment = false;
@@ -24,7 +29,7 @@ const terminal = g => ['completed', 'cancelled'].includes(g.phase);
 const cursor = session => session?.startsWith('cursor-');
 const scoped = session => ({ available: true, accountScope: cursor(session) ? 'cursor-local' : account,
   accountStatus: account ? 'identified' : 'signed_out', executionClient: cursor(session) ? 'cursor' : 'chatgpt',
-  goals: [...goals.values()].filter(goal => (goalScopes.get(goal.sessionId) === account || cursor(goal.sessionId)) && (!session || session === goal.sessionId)), schedules: [] });
+  goals: [...goals.values()].filter(goal => (goalScopes.get(goal.sessionId) === account || cursor(goal.sessionId)) && (!session || session === goal.sessionId)), schedules: (staleScheduleSnapshot?.session === session ? staleScheduleSnapshot.rows : scheduleRows.get(session) || []).filter(row => row.enabled !== false) });
 function view(session, requirement) {
   return { sessionId: session, revision: 1, goal: { id: 'goal-' + session, mode: 'unattended',
     account_id: cursor(session) ? 'cursor-local' : 'fixture-workspace',
@@ -53,6 +58,21 @@ function mock(r) {
     }
     operations.set(r.operationId, { id:old.goal.id, scope:r.accountScope });
     return { ...scoped(r.sessionId), registrationGoalId: old.goal.id };
+  }
+  if (r.action === 'control_schedule') {
+    if (scheduleReceipts.has(r.operationId)) {
+      staleScheduleSnapshot = null;
+      return scheduleReceipts.get(r.operationId);
+    }
+    const entry = [...scheduleRows.entries()].find(([, rows]) => rows.some(row => row.id === r.scheduleId));
+    const [session, rows] = entry;
+    const schedule = rows.find(row => row.id === r.scheduleId);
+    if (schedule.revision !== r.expectedRevision) throw Error('autonomy_schedule_revision_conflict');
+    if (loseScheduleReceipt) staleScheduleSnapshot = { session, rows: rows.map(row => ({ ...row })) };
+    schedule.enabled = false; schedule.revision++;
+    const receipt = { schedules: rows.map(row => ({ ...row })) };
+    scheduleReceipts.set(r.operationId, receipt);
+    return receipt;
   }
   const v = [...goals.values()].find(item => item.goal.id === r.goalId);
   if (!v || v.goal.control_revision !== r.expectedRevision) throw Error('autonomy_revision_conflict');
@@ -97,6 +117,11 @@ const server = http.createServer(async (req, res) => {
         return res.end(JSON.stringify({ code:'autonomy_registration_rejected', error }));
       }
       let result = JSON.stringify(mock(r));
+      if (r.action === 'control_schedule' && loseScheduleReceipt) {
+        loseScheduleReceipt = false;
+        res.writeHead(504);
+        return res.end('schedule response lost');
+      }
       if (r.action === 'status' && holdNextStatus && req.headers['x-fixture-client'] === 'phone') {
         await new Promise(resolve => { const held = holdNextStatus; holdNextStatus = null; held(resolve); });
       }
@@ -482,6 +507,55 @@ async function contrast(page) {
     await desktop.click('.chat-automation-primary');
     await desktop.waitForFunction(() => !document.querySelector('#chat-automation').open);
     assert.equal(requests.findLast(r => r.action === 'enroll').previousGoalId, cursorGoal.goal.id);
+    await desktop.evaluate(() => selectSession('detached-draft'));
+    account = 'browser-fixture';
+    await desktop.evaluate(() => lingerSessionAutonomy.refresh());
+    await openForm(desktop);
+    await setField(desktop, '.lsa-form textarea', '重挂表单后保留草稿');
+    await desktop.evaluate(() => document.querySelector('.lsa-panel').remove());
+    await desktop.waitForFunction(() => document.querySelector('#chat-automation .lsa-form textarea')?.value === '重挂表单后保留草稿');
+
+    const schedules = [
+      { id: 'first', revision: 1, title: 'LongSchedule'.repeat(32) },
+      { id: 'second', revision: 1, title: '第二个定时任务' },
+    ];
+    scheduleRows.set('scheduled-only', schedules);
+    await phone.evaluate(() => selectSession('scheduled-only'));
+    await check(phone, '.lsa-state', '已启用定时任务');
+    await phone.click('.lsa-disclosure');
+    await phone.waitForSelector('.lsa-detail', { visible: true });
+    await phone.evaluate(() => document.querySelector('.lsa-disclosure').scrollIntoView());
+    const layout = await phone.$eval('.lsa-detail-content', el => ({ visible: el.clientWidth, scroll: el.scrollWidth, width: innerWidth }));
+    assert.equal(layout.width, 320);
+    assert.equal(layout.scroll, layout.visible, 'A long schedule title must not create horizontal scrolling');
+    await phone.focus('[data-control="disable_schedule:second"]');
+    schedules[1].title = '刷新后的第二个定时任务';
+    await phone.evaluate(() => lingerSessionAutonomy.refresh());
+    await check(phone, '.lsa-legacy', '刷新后的第二个定时任务');
+    assert.equal(await phone.evaluate(() => document.activeElement.dataset.control), 'disable_schedule:second');
+    await phone.keyboard.press('Escape');
+    assert.equal(await phone.$eval('.lsa-disclosure', el => el.getAttribute('aria-expanded')), 'false');
+    assert.equal(await phone.evaluate(() => document.activeElement.className), 'lsa-disclosure');
+    await phone.keyboard.press('Enter');
+    await phone.evaluate(() => {
+      const header = document.querySelector('#chat-screen > .topbar');
+      header.replaceWith(header.cloneNode(true));
+    });
+    await phone.waitForFunction(() => document.querySelector('#chat-screen > .topbar + .lsa-progress')?.dataset.expanded === 'true');
+    assert.equal(await phone.$eval('.lsa-detail', el => el.inert), false);
+    loseScheduleReceipt = true;
+    await phone.waitForFunction(() => !document.querySelector('[data-control="disable_schedule:second"]')?.disabled);
+    await phone.click('[data-control="disable_schedule:second"]');
+    await check(phone, '.lsa-error', '停用尚未确认');
+    await phone.waitForFunction(() => document.querySelector('[data-control="disable_schedule:second"]:not(:disabled)'));
+    const heldScheduleStatus = new Promise(resolve => { holdNextStatus = resolve; });
+    await phone.click('[data-control="disable_schedule:second"]');
+    await phone.waitForFunction(() => !document.querySelector('[data-control="disable_schedule:second"]'));
+    const disables = requests.filter(r => r.action === 'control_schedule' && r.scheduleId === 'second');
+    assert.equal(disables.length, 2);
+    assert.equal(disables[0].operationId, disables[1].operationId, 'Uncertain disable must retry the same operation ID');
+    assert.equal(await phone.$eval('.lsa-legacy', el => el.querySelectorAll('.lsa-schedule').length), 1);
+    (await heldScheduleStatus)();
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({ ok: true, clients: 3, minWidth: 320, simulatedKeyboardHeight: 410,
       minContrast: Number(minContrast.toFixed(2)), modelCalls: 0, screenshots: output }));

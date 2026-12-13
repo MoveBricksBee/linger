@@ -1,6 +1,7 @@
 // Real phone assets: creation modes, history handoff, touch and keyboard behavior.
 // --creation-only covers creation/workflow interactions without notification routing.
 // --notification-only exercises the shipped Service Worker and chooser handoff.
+// --workflow-details-load covers late failure after leaving a workflow conversation.
 'use strict';
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
@@ -10,6 +11,7 @@ const { spawn } = require('node:child_process');
 const runtime = require('./decision-test-runtime.cjs');
 const creationOnly = process.argv.includes('--creation-only');
 const notificationOnly = process.argv.includes('--notification-only');
+const workflowDetailsLoadOnly = process.argv.includes('--workflow-details-load');
 const workflowRepairDraftOnly = process.argv.includes('--workflow-repair-draft');
 const outputArg = process.argv.slice(2).find(arg => !arg.startsWith('--'));
 const out = outputArg && path.resolve(outputArg);
@@ -44,8 +46,13 @@ if (out) fs.mkdirSync(out, { recursive: true });
     let replies = 0;
     const repairReplies = [];
     let rejectRepairReply = false;
+    const workflowScripts = [];
     page.on('request', request => {
       const route = new URL(request.url()).pathname;
+      if (workflowDetailsLoadOnly && route === '/workflows.js') {
+        workflowScripts.push(request);
+        return;
+      }
       if (route === '/api/reply') {
         replies++;
         if (workflowRepairDraftOnly) {
@@ -60,6 +67,12 @@ if (out) fs.mkdirSync(out, { recursive: true });
         }
       }
       if (route === '/api/workflows') {
+        const payload = JSON.parse(request.postData() || '{}');
+        if (workflowDetailsLoadOnly && payload.action === 'conversation') {
+          return request.respond({ contentType: 'application/json', body: JSON.stringify({
+            runId: payload.runId, revision: 1, messages: [],
+          }) });
+        }
         return request.respond({ contentType: 'application/json', body: JSON.stringify({
           templates: [], runs: [], catalog: { templates: [], executionEnabled: true },
         }) });
@@ -263,6 +276,52 @@ if (out) fs.mkdirSync(out, { recursive: true });
     assert.equal(await page.evaluate(() => typeof window.lingerWorkflows), 'undefined', 'List startup leaves workflow assets idle');
     assert.equal(await page.$$('.search-row #workflow-launch').then(items => items.length), 0);
     assert.equal(await page.$$('#workflow-launch').then(items => items.length), 1);
+    if (workflowDetailsLoadOnly) {
+      await page.evaluate(() => {
+        const original = window.lingerInteractions.notify;
+        window.__workflowLoadMessages = [];
+        window.lingerInteractions.notify = (...args) => {
+          if (args[0] === '加载工作流失败，请重试') window.__workflowLoadMessages.push(args[1]);
+          return original(...args);
+        };
+      });
+      const now = Date.now();
+      await fetch(origin + '/mock/workflow-runs', { method: 'POST', body: JSON.stringify([{
+        id: 'load-test-run', title: 'Fixture workflow', listEngine: 'cursor', status: 'needs_input',
+        createdAt: now, updatedAt: now, revision: 1, sessionIds: [],
+      }]) });
+      const runRow = '[data-workflow-run="load-test-run"]';
+      const details = '#workflow-conversation-screen:not([hidden]) .sl-conversation-details';
+      const openConversation = async () => {
+        await page.waitForSelector(runRow, { visible: true });
+        await tap(runRow);
+        await page.waitForSelector(details, { visible: true });
+      };
+      const fail = async () => {
+        for (let n = 0; n < 80 && !workflowScripts.length; n++) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        assert.equal(workflowScripts.length, 1, 'One shared workflow script load');
+        await workflowScripts.shift().abort('failed');
+        await page.waitForFunction(() => !document.querySelector('script[src^="/workflows.js"]'));
+      };
+      await openConversation();
+      await tap(details);
+      await tap('#workflow-conversation-screen .sl-conversation-back');
+      await page.waitForFunction(() => !history.state?.workflowChat);
+      await openConversation();
+      await fail();
+      assert.deepEqual(await page.evaluate(() => window.__workflowLoadMessages), [],
+        'A failed request from the previous visit cannot interrupt a reopened workflow');
+      await tap(details);
+      await fail();
+      assert.deepEqual(await page.evaluate(() => window.__workflowLoadMessages), ['error'],
+        'Failure during the current visit remains actionable');
+      await page.waitForSelector(details + ':not([aria-disabled])');
+      assert.deepEqual(errors, []);
+      console.log('Mobile workflow detail loading passed: superseded failure ignored, current failure shown, retry unlocked.');
+      return;
+    }
     if (workflowRepairDraftOnly) {
       await page.evaluate(() => lingerOpenListSession('s1'));
       await page.waitForSelector('#input', { visible: true });

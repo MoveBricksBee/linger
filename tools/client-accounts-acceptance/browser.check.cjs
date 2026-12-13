@@ -188,3 +188,106 @@ test('desktop discovery adds each current account once and confirms before addin
     await discovery.close();
   }
 });
+
+
+test('selecting the Grok Bot account refreshes the native login marker', async () => {
+  const discovery = await openFixture({ discoverCurrent: true });
+  try {
+    const { desktop } = discovery;
+    await choose(desktop, 'Grok Bot');
+    const loggedIn = () => desktop.evaluate(() => [...document.querySelectorAll('.linger-account-identity')]
+      .find(row => [...row.querySelectorAll('span')].some(label => label.textContent === '当前登录'))
+      ?.querySelector('strong').textContent ?? null);
+    await desktop.waitForFunction(() => document.querySelector('.linger-account-detection').textContent.includes('已添加'));
+    assert.equal(await loggedIn(), 'grok-bot fixture D');
+    await click(desktop, '[data-account-id=B]');
+    assert.equal(await current(desktop), 'grok-bot fixture B');
+    assert.equal(await loggedIn(), 'grok-bot fixture B');
+
+    discovery.reject.add('grok-bot');
+    await click(desktop, '[data-account-id=C]');
+    discovery.reject.delete('grok-bot');
+    assert.equal(await current(desktop), 'grok-bot fixture B');
+    assert.equal(await loggedIn(), null, 'a failed switch does not prove the native login stayed unchanged');
+
+    // Restore a verified marker before simulating a switch from the phone.
+    await desktop.evaluate(() => [...document.querySelectorAll('button')]
+      .find(button => button.textContent.trim() === '重新检测').click());
+    await desktop.waitForFunction(() => document.querySelector('.linger-account-detection').textContent.includes('已登记'));
+    assert.equal(await loggedIn(), 'grok-bot fixture D');
+
+    await choose(discovery.phone, 'Grok Bot');
+    await click(discovery.phone, '[data-account-id=C]');
+    await click(desktop, '.linger-account-refresh');
+    assert.equal(await current(desktop), 'grok-bot fixture C');
+    assert.equal(await loggedIn(), null, 'a registry refresh is not fresh native login proof');
+
+    await choose(desktop, 'Claude Code');
+    await desktop.waitForFunction(() => document.querySelector('.linger-account-detection').textContent.includes('已添加'));
+    assert.equal(await loggedIn(), 'claude fixture D');
+    await click(desktop, '[data-account-id=B]');
+    assert.equal(await current(desktop), 'claude fixture B');
+    assert.equal(await loggedIn(), 'claude fixture D', 'other clients keep their independently detected native login');
+  } finally {
+    await discovery.close();
+  }
+});
+
+// Exercise the real account picker and rows inside a scrollable drawer/sheet.
+test('narrow account rows retain readable identity and stable keyboard focus', async t => {
+  const layout = await openFixture({ layoutFixture: true });
+  try {
+    const { desktop, phone, states } = layout;
+    const trigger = '.linger-account-picker-trigger';
+    const longName = 'a'.repeat(100) + '@example.invalid';
+    await t.test('desktop drawer scroll dismisses the focused picker', async () => {
+      await desktop.bringToFront();
+      await desktop.focus(trigger);
+      await desktop.keyboard.press('ArrowDown');
+      assert.equal(await desktop.$eval(trigger, node => node.ariaExpanded), 'true');
+      assert.equal(await desktop.evaluate(() => document.activeElement.getAttribute('role')), 'menuitemradio');
+      await desktop.$eval('.fixture-account-scroll', node => { node.scrollTop += 30; });
+      await desktop.waitForFunction(selector => document.querySelector(selector).ariaExpanded === 'false', { timeout: 1400 }, trigger);
+      assert.equal(await desktop.evaluate(selector => document.activeElement.matches(selector), trigger), true);
+    });
+    // Cleanup independently of the preceding assertion to exercise each defect.
+    await desktop.keyboard.press('Escape');
+    await t.test('long desktop accounts do not collapse into a thin vertical column', async () => {
+      const chatgpt = states.get('chatgpt');
+      chatgpt.accounts[1].label = longName;
+      chatgpt.revision++;
+      await desktop.waitForFunction(label => [...document.querySelectorAll('.linger-account-identity strong')]
+        .some(node => node.textContent === label), {}, longName);
+      const width = await desktop.$eval('.linger-account-row-actions', actions => {
+        const identity = actions.parentElement.querySelector('.linger-account-identity');
+        return Math.round(identity.getBoundingClientRect().width);
+      });
+      assert.ok(width >= 110, 'identity column only ' + width + 'px wide');
+      await phone.setViewport({ width: 320, height: 680, isMobile: true, hasTouch: true });
+      await phone.waitForFunction(label => [...document.querySelectorAll('.linger-account-identity strong')]
+        .some(node => node.textContent === label), {}, longName);
+      assert.equal(await phone.$eval('.fixture-account-scroll', el => el.scrollWidth > el.clientWidth), false);
+      await phone.bringToFront();
+      await phone.focus(trigger);
+      await phone.keyboard.press('ArrowDown');
+      await phone.keyboard.press('End');
+      assert.match(await phone.evaluate(() => document.activeElement.textContent), /Grok Bot/);
+      await phone.keyboard.press('Escape');
+      assert.equal(await phone.evaluate(selector => document.activeElement.matches(selector), trigger), true);
+    });
+    await t.test('background updates preserve keyboard focus on the same remove action', async () => {
+      await desktop.bringToFront();
+      const selector = '.linger-account-remove';
+      await desktop.focus(selector);
+      const original = await desktop.$eval(selector, node => node.getAttribute('aria-label'));
+      const chatgpt = states.get('chatgpt');
+      chatgpt.note = '同一账号列表状态更新';
+      chatgpt.revision++;
+      await desktop.waitForFunction(() => document.querySelector('[role=status]').textContent === '同一账号列表状态更新');
+      const currentLabel = await desktop.evaluate(() => document.activeElement.getAttribute('aria-label'));
+      assert.equal(currentLabel, original);
+    });
+  } finally {
+    await layout.close();
+  }
+});

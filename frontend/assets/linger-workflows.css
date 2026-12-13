@@ -235,7 +235,8 @@
 .wf-overlay .wf-library-intro p { margin: 0; }
 .wf-overlay .wf-library-intro h2:only-child { margin-bottom: 0; }
 .wf-overlay .wf-picker,.wf-overlay .wf-reader { background: var(--wf-paper); color: var(--wf-ink); }
-.wf-overlay .wf-menu { background: var(--wf-raised); border: 1px solid var(--wf-line); }
+.wf-overlay .wf-menu { box-sizing: border-box; min-width: 0; width: 100%; background: var(--wf-raised); border: 1px solid var(--wf-line); }
+.wf-overlay .wf-option { white-space: normal; overflow-wrap: anywhere; }
 .wf-overlay .wf-template-picker { inset: 50% auto auto 50%; transform: translate(-50%,-50%); box-sizing: border-box; width: min(960px,calc(100% - 64px)); max-height: calc(100% - 64px); display: flex; flex-direction: column; gap: 0; padding: 26px; border: 1px solid var(--wf-line); border-radius: 18px; }
 .wf-overlay .wf-template-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex: none; }
 .wf-overlay .wf-template-heading h2 { font-size: 20px; line-height: 28px; font-weight: 500; margin: 0; letter-spacing: normal; }

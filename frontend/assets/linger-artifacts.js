@@ -33,32 +33,37 @@
       return /^[a-f0-9]{64}$/.test(id) ? { id, name: decodeURIComponent(name || 'output.bin') } : null;
     } catch { return null; }
   }
-  async function load(ref, timeoutMs = 0) {
-    if (files.has(ref.id)) return files.get(ref.id);
+  const loadTimeoutMs = 30_000;
+  async function load(ref) {
+    if (files.has(ref.id)) return files.get(ref.id).promise;
+    const controller = new AbortController();
     const promise = (async () => {
-      const controller = new AbortController();
-      let timer;
+      const timer = setTimeout(() => controller.abort(new Error('产物加载超时，请重试。')), loadTimeoutMs);
       let value;
       try {
-        const read = window.lingerReadArtifact
+        const abort = new Promise((_, reject) => {
+          controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true });
+        });
+        const read = Promise.resolve().then(() => window.lingerReadArtifact
           ? window.lingerReadArtifact(ref.id, { signal: controller.signal })
-          : window.__TAURI_INTERNALS__.invoke('read_artifact', { id: ref.id });
-        value = timeoutMs ? await Promise.race([read, new Promise((_, reject) => {
-          timer = setTimeout(() => { reject(new Error('图片加载超时')); controller.abort(); }, timeoutMs);
-        })]) : await read;
+          : window.__TAURI_INTERNALS__.invoke('read_artifact', { id: ref.id }));
+        value = await Promise.race([read, abort]);
       } finally { clearTimeout(timer); }
       const raw = atob(value.data), bytes = new Uint8Array(raw.length);
       for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
       const blob = new Blob([bytes], { type: value.mime });
       return { ...value, data: undefined, bytes, blob, url: URL.createObjectURL(blob) };
     })();
-    files.set(ref.id, promise);
-    try { return await promise; } catch (error) { if (files.get(ref.id) === promise) files.delete(ref.id); throw error; }
+    files.set(ref.id, { promise, controller });
+    try { return await promise; } catch (error) {
+      if (files.get(ref.id)?.promise === promise) files.delete(ref.id);
+      throw error;
+    }
   }
   async function loadImage(ref) {
     if (imageFiles.has(ref.id)) return imageFiles.get(ref.id);
     const promise = (async () => {
-      const file = await load(ref, 30000);
+      const file = await load(ref);
       const image = new Image(); image.decoding = 'async';
       await new Promise((resolve, reject) => {
         const timer = setTimeout(() => finish(new Error('图片解码超时')), 10000);
@@ -78,7 +83,7 @@
       if (imageFiles.get(ref.id) === promise) {
         imageFiles.delete(ref.id);
         const failed = files.get(ref.id); files.delete(ref.id);
-        failed?.then(file => URL.revokeObjectURL(file.url)).catch(() => {});
+        failed?.promise.then(file => URL.revokeObjectURL(file.url)).catch(() => {});
       }
       throw error;
     }
@@ -410,7 +415,14 @@
         else body.append(node('pre', '', text));
         if (file.bytes.length > bytes.length) body.append(node('p', 'linger-artifact-note', '预览已截断，完整内容请下载'));
       }
-    } catch (error) { body.append(node('p', 'linger-artifact-error', '无法预览：' + error.message)); }
+    } catch (error) {
+      if (!dialog.open) return;
+      const alert = node('p', 'linger-artifact-error', '无法预览：' + error.message);
+      alert.setAttribute('role', 'status');
+      const retry = node('button', 'linger-artifact-retry', '重试'); retry.type = 'button';
+      retry.onclick = () => { dialog.onclose = () => dialog.remove(); dialog.close(); void preview(ref, trigger); };
+      body.replaceChildren(alert, retry);
+    }
   }
   let dismissPathHint;
   window.addEventListener('scroll', event => {
@@ -538,7 +550,10 @@
   observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['href'] }); scan(document);
   function resetFiles() {
     imageGeneration++;
-    for (const promise of files.values()) promise.then(f => URL.revokeObjectURL(f.url)).catch(() => {});
+    for (const { promise, controller } of files.values()) {
+      controller.abort(new Error('产物预览已关闭'));
+      promise.then(f => URL.revokeObjectURL(f.url)).catch(() => {});
+    }
     files.clear(); imageFiles.clear(); pendingImages.clear(); imageObserver?.disconnect();
   }
   window.addEventListener('pagehide', event => { if (!event.persisted) resetFiles(); });

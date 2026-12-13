@@ -254,12 +254,17 @@
     for(const device of devices||[]){
       const button=document.createElement('button');button.type='button';button.textContent=(device.name||device.id)+' · '+(device.online?'在线':'离线')+(ctx.identity.deviceId===device.id?' · 当前':'');button.disabled=!device.online;
       button.onclick=async()=>{
-        dialog.querySelectorAll('button').forEach(node=>node.disabled=true);
-        try{await transition((meta,accounts)=>{const row=accounts.find(a=>a.id===id);if(!row||meta.activeAccountId!==id)throw Error('account_context_stopped');row.selectedDeviceId=device.id;},false,revision);dialog.close();dialog.remove();panel?.close();}
-        catch(error){hint.textContent=message(error);dialog.querySelectorAll('button').forEach(node=>node.disabled=false);}
+        const disabled = [...dialog.querySelectorAll('button')].map(node => [node, node.disabled]);
+        disabled.forEach(([node]) => { node.disabled = true; });
+        try{await transition((meta,accounts)=>{const row=accounts.find(a=>a.id===id);if(!row||meta.activeAccountId!==id)throw Error('account_context_stopped');row.selectedDeviceId=device.id;},false,revision);dialog.close();panel?.close();}
+        catch(error){
+          hint.textContent=message(error);
+          disabled.forEach(([node, wasDisabled]) => { node.disabled = wasDisabled; });
+        }
       };dialog.append(button);
     }
-    const close=document.createElement('button');close.type='button';close.textContent='关闭';close.onclick=()=>{dialog.close();dialog.remove();};dialog.append(close);
+    const close=document.createElement('button');close.type='button';close.textContent='关闭';close.onclick=()=>dialog.close();dialog.append(close);
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
     document.body.append(dialog);dialog.showModal();
   }
   async function saveLogin(payload, held = false, expectedRevision = null) {
@@ -1199,6 +1204,26 @@
     return !!gate && !gate.hidden && (gate.contains(document.activeElement) && document.activeElement.matches('input, textarea')
       || [...gate.querySelectorAll('input')].some(input => input.value));
   }
+  function showPairingError(ctx, error, retry = false, preserveMessage = false) {
+    const gate = ctx.root.querySelector('#pair-screen');
+    if (!gate) return;
+    const hint = gate.querySelector('#account-err');
+    if (hint && !preserveMessage) hint.textContent = retry
+      ? (ctx.credentialsVerified ? '账号密码已验证。' : '') + message(error).replace(/^[a-z_]+:\s*/, '')
+      : message(error);
+    let picker = gate.querySelector('[data-choose-device]');
+    if (!Array.isArray(error.devices)) { picker?.remove(); return; }
+    if (!picker) {
+      picker = document.createElement('button');
+      picker.type = 'button';
+      picker.dataset.chooseDevice = '';
+      picker.textContent = '选择执行电脑';
+      gate.append(picker);
+    }
+    picker.onclick = () => {
+      if (current === ctx && !ctx.stopped) openDevices(error.devices).catch(failure => report(message(failure)));
+    };
+  }
   function scheduleConnectionRetry(ctx) {
     clearTimeout(retryTimer); retryTimer = 0;
     if (!ctx || ctx.stopped || !ctx.identity.token || loginActive) return;
@@ -1214,9 +1239,8 @@
         if (ctx !== current || ctx.stopped || operationBusy || panel?.open || loginActive || gateHasInput(ctx)) return;
         await reconcile(true);
       } catch (error) {
-        if (ctx === current && !ctx.stopped && !operationBusy && !loginActive && !gateHasInput(ctx)) {
-          const hint = ctx.root.querySelector('#account-err');
-          if (hint) hint.textContent = (ctx.credentialsVerified ? '账号密码已验证。' : '') + message(error).replace(/^[a-z_]+:\s*/, '');
+        if (ctx === current && !ctx.stopped && !operationBusy && !loginActive) {
+          showPairingError(ctx, error, true, gateHasInput(ctx));
         }
       } finally { if (ctx === current && !ctx.stopped) scheduleConnectionRetry(ctx); }
     }, 8000);
@@ -1276,27 +1300,29 @@
     if (ticket !== buildEpoch) { built.stop(); return; }
     built.accountAlerts = alerts;
     current = built;
-    await store.put('meta', { id: 'connection', revision: targetSnapshot.meta.revision, scope: current.scope, userId: account?.userId || metadata.userId || 'direct', workspaceId: metadata.workspaceId || null });
+    const ownsBuild = () => ticket === buildEpoch && current === built && !built.stopped;
+    await store.put('meta', { id: 'connection', revision: targetSnapshot.meta.revision, scope: built.scope, userId: account?.userId || metadata.userId || 'direct', workspaceId: metadata.workspaceId || null });
+    if (!ownsBuild()) return;
     window.lingerMobileApi = (...args) => current?.api(...args);
     if (targetSnapshot.remote?.accountId && targetSnapshot.remote.accountId === account?.id && targetSnapshot.remote.result?.token !== token) {
-      current.frozen = true;
+      built.frozen = true;
       error = Error('账号操作结果待核验，请打开账号列表恢复');
     }
     if (!token || error) {
       root.querySelectorAll('.screen').forEach(screen => { screen.hidden = screen.id !== 'pair-screen'; });
       startAccountGate(id => root.querySelector('#' + CSS.escape(id)));
       if (error) {
-        root.querySelector('#account-err').textContent = message(error);
-        if(Array.isArray(error.devices)&&!root.querySelector('[data-choose-device]')){const pick=document.createElement('button');pick.type='button';pick.dataset.chooseDevice='';pick.textContent='选择执行电脑';pick.onclick=()=>openDevices(error.devices).catch(failure=>report(message(failure)));root.querySelector('#pair-screen').append(pick);}
-        if (!message(error).startsWith('desktop_upgrade_required') && !message(error).startsWith('credential_invalid:')) scheduleConnectionRetry(current);
+        showPairingError(built, error);
+        if (!message(error).startsWith('desktop_upgrade_required') && !message(error).startsWith('credential_invalid:')) scheduleConnectionRetry(built);
       }
     } else {
-      await startApp(current);
+      await startApp(built);
+      if (!ownsBuild()) return;
     }
     syncClientAccounts();
     render();
     if (accountListOpen()) refreshAccountSummaries();
-    setTimeout(() => resumeNotification().catch(error => report(message(error))), 0);
+    setTimeout(() => { if (ownsBuild()) resumeNotification().catch(error => report(message(error))); }, 0);
   }
   function showDraftRecovery(ctx, error) {
     if (document.querySelector('.account-recovery')) return;

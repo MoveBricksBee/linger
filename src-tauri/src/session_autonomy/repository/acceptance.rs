@@ -73,7 +73,7 @@ impl Repository {
             let old:Binding=decode(tx.query_row("SELECT body FROM bindings WHERE goal=?1",[id],|r|r.get(0)).map_err(sql)?)?;
             if old.workspace!=binding.workspace || old.session_id!=binding.session_id || old.permissions!=binding.permissions || old.model_options!=binding.model_options || old.artifacts!=binding.artifacts || old.shared_resources!=binding.shared_resources || old.original_transport!=binding.original_transport || binding.outputs!=plan.outputs || binding.checks.len()!=plan.checks.len(){return Err("autonomy_acceptance_binding_changed".into());}
             for (draft,frozen) in plan.checks.iter().zip(&binding.checks){
-                let executable_hash=file_hash(Path::new(&frozen.argv[0]))?;
+                let executable_hash=executable_hash(Path::new(&frozen.argv[0]))?;
                 if draft.name!=frozen.name || draft.argv[1..]!=frozen.argv[1..] || draft.timeout_ms!=frozen.timeout_ms || draft.protected_inputs!=frozen.protected_inputs.iter().map(|p|p.relative_path.clone()).collect::<Vec<_>>() || frozen.executable_sha256.as_deref()!=Some(executable_hash.as_str()) {return Err("autonomy_acceptance_checks_changed".into());}
                 for input in &frozen.protected_inputs{if hash_workspace_file(Path::new(&binding.workspace),&input.relative_path)?!=input.sha256{return Err("autonomy_acceptance_verifier_changed".into());}}
             }

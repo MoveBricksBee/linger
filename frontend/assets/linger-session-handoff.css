@@ -64,8 +64,9 @@
 }
 .lsh-overlay[hidden] { display: none !important; }
 .lsh-dialog {
-  width: min(680px, 96vw);
-  max-height: min(88vh, 840px);
+  width: min(680px, 100%);
+  min-width: 0;
+  max-height: min(88dvh, 840px);
   display: flex;
   flex-direction: column;
   border-radius: 14px;
@@ -79,7 +80,7 @@
 .lsh-dialog *, .lsh-dialog *::before, .lsh-dialog *::after { box-sizing: border-box; }
 .lsh-dialog--mobile {
   width: 100%;
-  max-height: 92dvh;
+  max-height: min(92dvh, calc(100dvh - env(safe-area-inset-top, 0px)));
   border-radius: 16px 16px 0 0;
   align-self: flex-end;
 }
@@ -155,7 +156,11 @@
 
 .lsh-body {
   flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
   padding: 14px 18px 18px;
   display: flex;
   flex-direction: column;
@@ -652,4 +657,29 @@
   border: 1px dashed var(--linger-ui-border-subtle, var(--line, rgba(128, 128, 128, 0.28)));
   font-size: 12px;
   color: var(--linger-ui-text-secondary, var(--muted, #64748b));
+}
+
+
+/* The footer stays within the sheet; only the content scrolls. */
+.lsh-footer {
+  flex: none;
+  flex-wrap: wrap;
+}
+.lsh-dialog--mobile .lsh-footer {
+  padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+}
+.lsh-close {
+  flex: none;
+}
+.lsh-dialog :focus-visible {
+  outline: 2px solid var(--linger-ui-accent, var(--accent, #2563eb));
+  outline-offset: -2px;
+}
+.lsh-dir-card,
+.lsh-dir-card__actions,
+.lsh-target__reason {
+  flex-wrap: wrap;
+}
+.lsh-advanced-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
 }

@@ -127,23 +127,18 @@ fn close_source_default(store: &Store, wait: &WaitState, record: &HandoffRecord)
         }
         if !base.is_empty() && base != record.source_id {
             if tgt_title != base {
-                let _ = store.op_rename(&record.target_id, base.to_string());
+                store.op_rename(&record.target_id, base.to_string())?;
             }
             let marked = format!("{base}（已转移）");
             if trimmed != marked {
-                let _ = store.op_rename(&record.source_id, marked);
+                store.op_rename(&record.source_id, marked)?;
             }
         }
     }
 
-    // 2. 决策 2：像现在一样关掉源会话挂起的等待（若存在），不强杀正在运行的原生回合。
-    if !wait.pending_request_ids(&record.source_id).is_empty() {
-        wait.clear_session(&record.source_id, true);
-    }
-
-    // 3. 记录转移标记，并停用源会话的旧固定自动回复，避免后续继续往源会话自动投递。
+    // 2. 记录转移标记，并停用源会话的旧固定自动回复，避免后续继续往源会话自动投递。
     let now = crate::store::now_ms();
-    let _ = store.mutate_sessions(|sessions| {
+    store.mutate_sessions(|sessions| {
         if let Some(src) = sessions
             .sessions
             .iter_mut()
@@ -172,8 +167,8 @@ fn close_source_default(store: &Store, wait: &WaitState, record: &HandoffRecord)
                     .insert("handoffCreatedByHandoff".into(), json!(true));
             }
         }
-    });
-    let _ = store.mutate_settings(|settings| {
+    })?;
+    store.mutate_settings(|settings| {
         if let Some(busy_auto) = settings.extra.get_mut("busyAuto").and_then(Value::as_object_mut) {
             if let Some(sessions) = busy_auto.get_mut("sessions").and_then(Value::as_object_mut) {
                 if let Some(entry) = sessions.get_mut(&record.source_id).and_then(Value::as_object_mut) {
@@ -181,7 +176,11 @@ fn close_source_default(store: &Store, wait: &WaitState, record: &HandoffRecord)
                 }
             }
         }
-    });
+    })?;
+    // 3. 持久化成功后才清理源等待，不强杀正在运行的原生回合。
+    if !wait.pending_request_ids(&record.source_id).is_empty() {
+        wait.clear_session(&record.source_id, true);
+    }
     crate::bridge::request_state_push();
     Ok(())
 }
@@ -572,7 +571,49 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn open(directory: &Path) -> Self {
-        let repo = Repository::open(&directory.join("session_handoff.db"));
+        let repo = Repository::open(&directory.join("session_handoff.db")).and_then(|mut repo| {
+            // These phases are uncertain only when reopening persisted work.
+            // A normal tick can see them while this process still owns the call.
+            for mut record in repo.list_active()? {
+                let revision = record.revision;
+                let event = match record.phase {
+                    HandoffPhase::Prepared | HandoffPhase::Exporting => {
+                        if record.phase == HandoffPhase::Exporting
+                            && record.mode == HandoffMode::ContextFileSummarize
+                        {
+                            record.error = Some("重启前可能已发送摘要请求，请核对源会话，不会自动重发".into());
+                            record.status_message = record.error.clone().unwrap_or_default();
+                            if record.summary_path.is_some() {
+                                record.phase = HandoffPhase::SummaryNeedsConfirm;
+                            } else {
+                                record.phase = HandoffPhase::Failed;
+                            }
+                            "restart_summary_unknown"
+                        } else {
+                            record.phase = HandoffPhase::Failed;
+                            record.error = Some("重启前未完成转移准备，请重新发起".into());
+                            record.status_message = record.error.clone().unwrap_or_default();
+                            "restart_prepare_interrupted"
+                        }
+                    }
+                    HandoffPhase::Delivering => {
+                        record.phase = HandoffPhase::DeliveryUnknown;
+                        record.status_message = "重启后发现未确认的投递，请先核对目标会话".into();
+                        "restart_delivery_unknown"
+                    }
+                    HandoffPhase::CreatingTarget => {
+                        record.phase = HandoffPhase::Failed;
+                        record.target_create_failed = record.target_id.trim().is_empty();
+                        record.error = Some("重启前正在创建目标会话，请核对目标客户端".into());
+                        record.status_message = "重启后发现未完成的目标会话创建，请先核对".into();
+                        "restart_creating_target"
+                    }
+                    _ => continue,
+                };
+                repo.update(revision, &mut record, Some(event), "")?;
+            }
+            Ok(repo)
+        });
         Self {
             repo: Mutex::new(repo),
             directory: directory.to_owned(),
@@ -1276,8 +1317,12 @@ impl Runtime {
                             return Err(err);
                         }
                     };
+                let revision = record.revision;
                 record.summary_path = Some(summary_path.clone());
                 record.summary_placeholder_sha256 = Some(placeholder_sha);
+                // Retain the exact summary file before a request can reach the
+                // source. Restart can then offer verification without replay.
+                record = self.with_repo(|repo| repo.update(revision, &mut record, Some("summary_prepared"), ""))?;
                 let prompt = build_summary_prompt(
                     &source_caps,
                     source_caps.summary_via_file.then_some(summary_path.as_str()),
@@ -1593,8 +1638,12 @@ impl Runtime {
         record = latest;
         if !matches!(
             record.phase,
-            HandoffPhase::WaitingTarget | HandoffPhase::SummaryReady | HandoffPhase::Delivering
+            HandoffPhase::WaitingTarget | HandoffPhase::SummaryReady
         ) {
+            return Ok(record);
+        }
+        // Summary metadata may be committed before prompt construction.
+        if record.phase == HandoffPhase::SummaryReady && record.chunks.is_empty() {
             return Ok(record);
         }
         let Some(prompt) = record.current_chunk().map(str::to_string) else {
@@ -1678,18 +1727,32 @@ impl Runtime {
             repo.update(rev, &mut record, Some("delivered"), "")
         })?;
 
-        if let Some(backend) = self.backend() {
-            if let Err(err) = backend.close_source(store, wait, &record) {
-                eprintln!("[handoff] close_source warning id={}: {err}", record.id);
-            }
-        }
+        let close_result = self
+            .backend()
+            .ok_or_else(|| "投递后端尚未初始化".to_string())
+            .and_then(|backend| backend.close_source(store, wait, &record));
         let rev = record.revision;
-        record.source_closed = true;
         record.phase = HandoffPhase::Completed;
-        record.status_message = format!("已完成转移至「{}」", record.target_title);
-        record = self.with_repo(|repo| {
-            repo.update(rev, &mut record, Some("completed"), "")
-        })?;
+        // The destination already received its data. Never replay delivery or
+        // repeatedly close the source merely because local cleanup failed.
+        let event = match close_result {
+            Ok(()) => {
+                record.source_closed = true;
+                record.status_message = format!("已完成转移至「{}」", record.target_title);
+                "completed"
+            }
+            Err(err) => {
+                eprintln!("[handoff] close_source warning id={}: {err}", record.id);
+                record.source_closed = false;
+                record.error = Some("源会话收尾未确认，请检查源会话的等待与自动回复状态".into());
+                record.status_message = format!(
+                    "已投递至「{}」，但源会话未完成收尾，请检查旧会话设置；无需重发",
+                    record.target_title
+                );
+                "completed_source_close_failed"
+            }
+        };
+        record = self.with_repo(|repo| repo.update(rev, &mut record, Some(event), ""))?;
         if let Some(backend) = self.backend() {
             backend.emit_changed(&record);
         }
@@ -1943,8 +2006,15 @@ impl Runtime {
         // 显式人工确认操作
         if let Some(action) = confirm_action.map(str::trim).filter(|s| !s.is_empty()) {
             // 幂等回放先于阶段校验，确保已完成的重复操作直接返回原结果。
+            let operation_kind = match action {
+                "confirm_summary_ready" => "confirm_summary_ready",
+                "mark_delivered" => "manual_mark_delivered",
+                "retry_send" => "manual_retry_send",
+                "retry_create_target" => "retry_create_target",
+                other => return Err(format!("不支持的核对操作：{other}")),
+            };
             if let Some(op) = operation_id.map(str::trim).filter(|s| !s.is_empty()) {
-                if let Some(existing) = self.with_repo(|repo| repo.get_by_operation(op))? {
+                if let Some(existing) = self.with_repo(|repo| repo.replay_action(op, handoff_id, operation_kind))? {
                     return Ok(ReconcileOutcome {
                         handoff: existing,
                         status: "replayed".into(),
@@ -2002,6 +2072,7 @@ impl Runtime {
                             store.read(|d| {
                                 let src = d.sessions.sessions.iter().find(|s| s.id == record.source_id)?;
                                 src.messages
+                                    .get(record.source_baseline_messages..)?
                                     .iter()
                                     .rev()
                                     .find(|m| m.role == "assistant" && !m.body.trim().is_empty())
@@ -2062,6 +2133,7 @@ impl Runtime {
                             })?;
                             self.attempt_deliver(store, wait, adv)?
                         } else {
+                            let _guard = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
                             self.finalize_delivered(store, wait, next)?
                         }
                     } else {
@@ -2232,6 +2304,7 @@ impl Runtime {
                     })?;
                     self.attempt_deliver(store, wait, adv)?
                 } else {
+                    let _guard = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
                     self.finalize_delivered(store, wait, record)?
                 };
                 Ok(ReconcileOutcome {
@@ -2449,31 +2522,18 @@ impl Runtime {
                         let _ = self.attempt_deliver(store, wait, record);
                     }
                 }
-                HandoffPhase::CreatingTarget => {
-                    // 进程在创建目标会话中途崩溃/重启，结果不可知：转为失败并允许用户核对后重试，避免死循环重复建会话。
-                    let mut rec = record;
-                    let rev = rec.revision;
-                    rec.phase = HandoffPhase::Failed;
-                    rec.target_create_failed = true;
-                    rec.error = Some("重启前正在创建目标会话，请核对目标客户端后重试".into());
-                    rec.status_message = "应用重启前创建目标会话尚未落定，请核对后重试".into();
-                    let _ = self.with_repo(|repo| {
-                        repo.update(rev, &mut rec, Some("restart_creating_target"), "")
-                    });
-                }
-                HandoffPhase::Delivering => {
-                    // 若进程在 Delivering 中途崩溃/重启，结果不可知：转为 DeliveryUnknown 等待核对，绝不自动重发！
-                    let mut rec = record;
-                    let rev = rec.revision;
-                    rec.phase = HandoffPhase::DeliveryUnknown;
-                    rec.status_message = "应用重启前投递尚未落定，请核对目标会话后继续".into();
-                    let _ = self.with_repo(|repo| {
-                        repo.update(rev, &mut rec, Some("restart_delivery_unknown"), "")
-                    });
-                }
                 HandoffPhase::Delivered => {
-                    let _ = self.finalize_delivered(store, wait, record);
+                    // The foreground dispatcher may still be closing the source.
+                    // A stale snapshot may also predate the Completed commit.
+                    if let Ok(_guard) = self.dispatch_lock.try_lock() {
+                        if let Ok(Some(latest)) = self.with_repo(|repo| repo.get(&record.id)) {
+                            if latest.phase == HandoffPhase::Delivered {
+                                let _ = self.finalize_delivered(store, wait, latest);
+                            }
+                        }
+                    }
                 }
+                HandoffPhase::CreatingTarget | HandoffPhase::Delivering => {}
                 HandoffPhase::DeliveryUnknown
                 | HandoffPhase::SummaryNeedsConfirm
                 | HandoffPhase::Prepared
@@ -2517,36 +2577,6 @@ pub fn attach(app: AppHandle) {
     if APP.set(app.clone()).is_err() {
         return;
     }
-    // 启动恢复：先将崩溃前停留在 Delivering / CreatingTarget 的任务收敛，绝不自动重发或重复建会话。
-    let _ = runtime.with_repo(|repo| {
-        for mut record in repo.list_active()? {
-            if record.phase == HandoffPhase::Delivering {
-                let rev = record.revision;
-                record.phase = HandoffPhase::DeliveryUnknown;
-                record.status_message = "重启后发现未确认的投递，请先核对目标会话".into();
-                let _ = repo.update(
-                    rev,
-                    &mut record,
-                    Some("restart_delivery_unknown"),
-                    "",
-                );
-            } else if record.phase == HandoffPhase::CreatingTarget {
-                let rev = record.revision;
-                record.phase = HandoffPhase::Failed;
-                record.target_create_failed = true;
-                record.error = Some("重启前正在创建目标会话，请核对目标客户端后重试".into());
-                record.status_message = "重启后发现未完成的目标会话创建，请核对后重试".into();
-                let _ = repo.update(
-                    rev,
-                    &mut record,
-                    Some("restart_creating_target"),
-                    "",
-                );
-            }
-        }
-        Ok(())
-    });
-
     let worker_runtime = runtime.clone();
     let _ = std::thread::Builder::new()
         .name("session-handoff".into())

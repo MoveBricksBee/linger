@@ -44,6 +44,10 @@
   let eventListening = false;
   let legacyMigrated = false;
   let currentSessionId = '';
+  let modalOpener = null;
+  let statusTicket = 0;
+  const pendingHandoffActions = new Set();
+  const focusableControls = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
   const announcedCompleted = new Set();
 
   const make = (tag, cls, text) => {
@@ -236,13 +240,21 @@
     const addBtn = (label, extraCls, onClick) => {
       const btn = make('button', cls + (extraCls ? ' ' + extraCls : ''), label);
       btn.type = 'button';
+      btn.disabled = pendingHandoffActions.has(handoff.id);
       btn.addEventListener('click', async e => {
         e.stopPropagation();
-        btn.disabled = true;
+        if (pendingHandoffActions.has(handoff.id)) return;
+        pendingHandoffActions.add(handoff.id);
+        const repaint = () => {
+          renderBanner();
+          if (openState) renderModal();
+        };
+        repaint();
         try {
           await onClick();
         } finally {
-          btn.disabled = false;
+          pendingHandoffActions.delete(handoff.id);
+          repaint();
         }
       });
       container.append(btn);
@@ -290,7 +302,9 @@
         upsertHandoff(updated);
         handleCompletionTransition(updated);
       }
-      showToast(res?.detail || '已更新转移状态', updated?.phase === 'completed' ? 'success' : 'info');
+      if (!completedWithSourceWarning(updated)) {
+        showToast(res?.detail || '已更新转移状态', updated?.phase === 'completed' ? 'success' : 'info');
+      }
       await refreshStatus();
     } catch (err) {
       showToast('核对失败：' + (err?.message || String(err)), 'error');
@@ -323,22 +337,35 @@
     if (openState) renderModal();
   }
 
+  function completedWithSourceWarning(handoff) {
+    return handoff?.phase === 'completed' && handoff.sourceClosed === false && Boolean(handoff.error);
+  }
+
   function handleCompletionTransition(handoff, autoSwitch = false) {
     if (!handoff || handoff.phase !== 'completed') return;
     if (announcedCompleted.has(handoff.id)) return;
     announcedCompleted.add(handoff.id);
-    showToast('会话已成功转移至「' + handoff.targetTitle + '」', 'success');
+    if (completedWithSourceWarning(handoff)) {
+      showToast(handoff.statusMessage || '已投递，但源会话未完成收尾；无需重发', 'warning');
+    } else {
+      showToast('会话已成功转移至「' + handoff.targetTitle + '」', 'success');
+    }
     if (autoSwitch && handoff.sourceId === currentSessionId) {
       jumpToTarget(handoff);
     }
   }
 
   async function refreshStatus() {
+    const ticket = ++statusTicket;
     try {
       const res = await callBackend({ op: 'status', limit: 30 });
+      if (ticket !== statusTicket) return;
       if (Array.isArray(res?.handoffs)) {
         const prevMap = new Map(activeHandoffs.map(h => [h.id, h]));
-        activeHandoffs = res.handoffs;
+        activeHandoffs = res.handoffs.map(h => {
+          const previous = prevMap.get(h.id);
+          return previous && previous.revision > h.revision ? previous : h;
+        });
         for (const h of activeHandoffs) {
           const prev = prevMap.get(h.id);
           if (prev && !isTerminalPhase(prev.phase) && h.phase === 'completed') {
@@ -397,19 +424,42 @@
       if (e.target === overlay) closeModal();
     });
     dialog = make('div', 'lsh-dialog' + (isDesktop() ? '' : ' lsh-dialog--mobile'));
+    dialog.tabIndex = -1;
     dialog.setAttribute('role', 'dialog');
     dialog.setAttribute('aria-modal', 'true');
     dialog.setAttribute('aria-label', '跨客户端会话转移恢复');
     overlay.append(dialog);
     document.body.append(overlay);
     document.addEventListener('keydown', e => {
-      if (e.key === 'Escape' && openState) closeModal();
+      if (!openState || e.defaultPrevented) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeModal();
+      } else if (e.key === 'Tab') {
+        const controls = [...(dialog.querySelectorAll?.(focusableControls) || [])]
+          .filter(el => el.tabIndex >= 0 && el.getClientRects().length);
+        const first = controls[0];
+        const last = controls.at(-1);
+        const active = document.activeElement;
+        if (!first || !controls.includes(active) || e.shiftKey && active === first || !e.shiftKey && active === last) {
+          e.preventDefault();
+          (e.shiftKey ? last || dialog : first || dialog).focus({ preventScroll: true });
+        }
+      }
     });
   }
 
   function closeModal() {
     openState = null;
     if (overlay) overlay.hidden = true;
+    const opener = modalOpener;
+    modalOpener = null;
+    if (opener?.isConnected && opener.getClientRects?.().length) {
+      opener.focus({ preventScroll: true });
+    } else if (!isDesktop()) {
+      document.querySelector?.('.chat-more-entry')?.focus?.({ preventScroll: true });
+    }
     schedulePolling();
   }
 
@@ -489,12 +539,14 @@
 
   async function ensureModelCatalog() {
     if (!openState || !openState.advancedOpen || openState.targetMode !== 'create_new') return;
-    const spec = openState.targetCreate;
+    const state = openState;
+    const spec = state.targetCreate;
     if (!spec?.engine || spec.engine === 'grok-bot') return;
     const key = [spec.engine, spec.transport || '', spec.workspace || ''].join('|');
     if (openState.modelCatalogKey === key && openState.modelCatalog) return;
     openState.modelCatalogKey = key;
-    openState.modelCatalog = { loading: true, error: '', models: [], modes: [], efforts: [] };
+    const loading = { loading: true, error: '', models: [], modes: [], efforts: [] };
+    state.modelCatalog = loading;
     renderModal();
     try {
       const raw = await callBackend({
@@ -503,11 +555,11 @@
         transport: spec.transport || undefined,
         workspace: spec.workspace || undefined,
       });
-      if (!openState || openState.modelCatalogKey !== key) return;
+      if (openState !== state || state.modelCatalog !== loading) return;
       openState.modelCatalog = normalizeComposeCatalog(raw);
       renderModal();
     } catch (err) {
-      if (!openState || openState.modelCatalogKey !== key) return;
+      if (openState !== state || state.modelCatalog !== loading) return;
       openState.modelCatalog = {
         loading: false,
         error: err?.message || String(err),
@@ -521,7 +573,8 @@
 
   async function loadPreview() {
     if (!openState) return;
-    const ticket = ++openState.ticket;
+    const state = openState;
+    const ticket = ++state.ticket;
     openState.loading = true;
     openState.error = '';
     renderModal();
@@ -536,7 +589,7 @@
         exportDir: openState.exportDir || undefined,
       };
       const preview = await callBackend(payload);
-      if (!openState || openState.ticket !== ticket) return;
+      if (openState !== state || state.ticket !== ticket) return;
       openState.preview = preview;
       openState.mode = preview.selectedMode || openState.mode;
       openState.targetMode = preview.targetMode || openState.targetMode || 'existing';
@@ -555,7 +608,7 @@
         ensureModelCatalog();
       }
     } catch (err) {
-      if (!openState || openState.ticket !== ticket) return;
+      if (openState !== state || state.ticket !== ticket) return;
       openState.loading = false;
       openState.error = err?.message || String(err);
       renderModal();
@@ -573,14 +626,15 @@
 
   async function pickFixedExportDir() {
     if (!isDesktop()) return;
+    const state = openState;
     try {
-      const picked = await nativePickFolder(openState?.preview?.exportDir || null);
-      if (!picked) return;
+      const picked = await nativePickFolder(state?.preview?.exportDir || null);
+      if (!picked || openState !== state) return;
       if (desktopHooks?.saveExportDir) {
         await desktopHooks.saveExportDir(picked);
       }
-      if (openState) {
-        openState.exportDir = picked;
+      if (openState === state && state) {
+        state.exportDir = picked;
         await loadPreview();
       }
       showToast('已保存固定上下文导出目录', 'success');
@@ -592,10 +646,11 @@
 
   async function clearFixedExportDir() {
     if (!desktopHooks?.saveExportDir) return;
+    const state = openState;
     try {
       await desktopHooks.saveExportDir(undefined);
-      if (openState) {
-        openState.exportDir = '';
+      if (openState === state && state) {
+        state.exportDir = '';
         await loadPreview();
       }
       showToast('已清除固定目录，转移时将再选位置', 'success');
@@ -606,14 +661,15 @@
 
   async function pickTargetWorkspaceDir() {
     if (!isDesktop() || !openState) return;
+    const state = openState;
     try {
-      const startDir = openState.targetCreate?.workspace || openState.preview?.defaultWorkspace || null;
+      const startDir = state.targetCreate?.workspace || openState.preview?.defaultWorkspace || null;
       const picked = await window.__TAURI_INTERNALS__.invoke('pick_folder', {
         title: '选择自动新建目标会话的项目目录',
         startDir,
       });
-      if (!picked || !openState) return;
-      openState.targetCreate = {
+      if (!picked || openState !== state) return;
+      state.targetCreate = {
         ...(openState.targetCreate || {}),
         workspace: picked,
       };
@@ -627,60 +683,49 @@
   }
 
   async function handleStartTransfer() {
-    if (!openState?.preview) return;
-    const isCreateNew = openState.targetMode === 'create_new';
-    if (!isCreateNew && !openState.targetId) return;
-    if (isCreateNew && (!openState.preview.selectedCreateAvailable || !openState.targetCreate?.engine)) return;
-    let exportDir = openState.exportDir || openState.preview.exportDir || '';
-    if (isDesktop() && !exportDir) {
-      try {
-        exportDir = await nativePickFolder(null);
-      } catch (err) {
-        const msg = err?.message || String(err);
-        if (!/cancel/i.test(msg)) showToast('选择目录失败：' + msg, 'error');
-        return;
-      }
-      if (!exportDir) return;
-    }
-
-    openState.submitting = true;
-    openState.error = '';
+    const state = openState;
+    if (!state?.preview || state.loading || state.submitting) return;
+    const isCreateNew = state.targetMode === 'create_new';
+    if (!isCreateNew && !state.targetId) return;
+    if (isCreateNew && (!state.preview.selectedCreateAvailable || !state.targetCreate?.engine)) return;
+    const payload = {
+      op: 'start',
+      operationId: genOpId('handoff-start'),
+      sourceId: state.sourceId,
+      targetMode: isCreateNew ? 'create_new' : 'existing',
+      targetId: isCreateNew ? undefined : state.targetId,
+      targetCreate: isCreateNew ? buildCreateSpecPayload(state) : undefined,
+      mode: state.mode,
+    };
+    state.submitting = true;
+    state.error = '';
     renderModal();
     try {
-      const payload = {
-        op: 'start',
-        operationId: genOpId('handoff-start'),
-        sourceId: openState.sourceId,
-        targetMode: isCreateNew ? 'create_new' : 'existing',
-        targetId: isCreateNew ? undefined : openState.targetId,
-        targetCreate: isCreateNew ? buildCreateSpecPayload(openState) : undefined,
-        mode: openState.mode,
-        exportDir: exportDir || undefined,
-      };
-      const res = await callBackend(payload);
+      let exportDir = state.exportDir || state.preview.exportDir || '';
+      if (isDesktop() && !exportDir) {
+        exportDir = await nativePickFolder(null);
+        if (!exportDir || openState !== state) return;
+      }
+      const res = await callBackend({ ...payload, exportDir: exportDir || undefined });
       const handoff = res?.handoff;
-      if (handoff) {
-        upsertHandoff(handoff);
-        if (handoff.phase === 'completed') {
-          closeModal();
-          handleCompletionTransition(handoff, true);
-          return;
-        }
-        showToast(handoff.statusMessage || '转移任务已创建', 'success');
-        if (openState) {
-          openState.submitting = false;
-          openState.tab = 'history';
-          renderModal();
-        }
-        schedulePolling();
+      if (!handoff) throw new Error('未收到转移任务状态，请先到转移记录核对');
+      upsertHandoff(handoff);
+      if (handoff.phase === 'completed') {
+        const current = openState === state;
+        if (current) closeModal();
+        handleCompletionTransition(handoff, current);
+        return;
       }
+      showToast(handoff.statusMessage || '转移任务已创建', 'success');
+      if (openState === state) state.tab = 'history';
+      schedulePolling();
     } catch (err) {
-      if (openState) {
-        openState.submitting = false;
-        openState.error = err?.message || String(err);
-        renderModal();
-      }
-      showToast('转移失败：' + (err?.message || String(err)), 'error');
+      const message = err?.message || String(err);
+      if (openState === state) state.error = message;
+      if (!/cancel/i.test(message)) showToast('转移失败：' + message, 'error');
+    } finally {
+      state.submitting = false;
+      if (openState === state) renderModal();
     }
   }
 
@@ -697,6 +742,11 @@
   function renderModal() {
     if (!overlay || !dialog || !openState) return;
     overlay.hidden = false;
+    const focused = document.activeElement;
+    const keepFocus = dialog.contains?.(focused);
+    const targetFocus = focused?.dataset?.targetId;
+    const bodyScroll = dialog.querySelector?.('.lsh-body')?.scrollTop || 0;
+    const groupScroll = dialog.querySelector?.('.lsh-groups')?.scrollTop || 0;
     const state = openState;
     const preview = state.preview;
 
@@ -784,6 +834,17 @@
       closeFoot.addEventListener('click', closeModal);
       footer.append(closeFoot);
       dialog.replaceChildren(header, tabs, body, footer);
+    body.scrollTop = bodyScroll;
+    const groups = body.querySelector?.('.lsh-groups');
+    if (groups) groups.scrollTop = groupScroll;
+    if (keepFocus) {
+      const candidates = [...(dialog.querySelectorAll?.(focusableControls) || [])].filter(el => el.tabIndex >= 0);
+      const replacement = targetFocus
+        ? candidates.find(el => el.dataset.targetId === targetFocus)
+        : candidates.find(el => el.tagName === focused.tagName && el.className === focused.className &&
+            el.dataset.role === focused.dataset.role && el.textContent === focused.textContent);
+      (focused === dialog ? dialog : replacement || closeBtn).focus?.({ preventScroll: true });
+    }
       return;
     }
 
@@ -924,6 +985,7 @@
               );
               row.dataset.targetId = target.id;
               row.dataset.engine = target.engine;
+              row.tabIndex = target.available ? 0 : -1;
               row.setAttribute('role', 'radio');
               row.setAttribute('aria-checked', state.targetId === target.id ? 'true' : 'false');
               row.setAttribute('aria-disabled', target.available ? 'false' : 'true');
@@ -977,11 +1039,17 @@
 
               row.append(radio, info);
               if (target.available) {
-                row.addEventListener('click', () => {
-                  if (state.targetId !== target.id) {
+                const selectTarget = () => {
+                  if (openState === state && !state.submitting && state.targetId !== target.id) {
                     state.targetId = target.id;
                     loadPreview();
                   }
+                };
+                row.addEventListener('click', selectTarget);
+                row.addEventListener('keydown', e => {
+                  if (e.target !== row || ![' ', 'Enter'].includes(e.key)) return;
+                  e.preventDefault();
+                  selectTarget();
                 });
               }
               gEl.append(row);
@@ -1373,6 +1441,17 @@
     footer.append(cancelBtn, confirmBtn);
 
     dialog.replaceChildren(header, tabs, body, footer);
+    body.scrollTop = bodyScroll;
+    const groups = body.querySelector?.('.lsh-groups');
+    if (groups) groups.scrollTop = groupScroll;
+    if (keepFocus) {
+      const candidates = [...(dialog.querySelectorAll?.(focusableControls) || [])].filter(el => el.tabIndex >= 0);
+      const replacement = targetFocus
+        ? candidates.find(el => el.dataset.targetId === targetFocus)
+        : candidates.find(el => el.tagName === focused.tagName && el.className === focused.className &&
+            el.dataset.role === focused.dataset.role && el.textContent === focused.textContent);
+      (focused === dialog ? dialog : replacement || closeBtn).focus?.({ preventScroll: true });
+    }
   }
 
   async function openForSession(sourceId) {
@@ -1382,6 +1461,7 @@
     }
     currentSessionId = sourceId;
     ensureModalDom();
+    if (!openState) modalOpener = document.activeElement;
     if (isDesktop()) {
       ensureDesktopListener();
       migrateLegacyOutbox();
@@ -1404,6 +1484,7 @@
       ticket: 0,
     };
     renderModal();
+    dialog.focus?.({ preventScroll: true });
     await Promise.all([loadPreview(), refreshStatus()]);
   }
 

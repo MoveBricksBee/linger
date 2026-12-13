@@ -1618,8 +1618,64 @@ async function checkButtonFeedback(browser,origin){
   }finally{await phone?.close();await desktop.close();}
 }
 
+async function checkChoiceKeyboardLayout(browser,origin){
+  const desktop=await browser.newPage();let phone;
+  desktop.setDefaultTimeout(10000);
+  const sessionButton='[data-step-id="plan"] [data-wf-focus="choice:会话"]';
+  try{
+    await desktop.setViewport({width:760,height:640});
+    await desktop.goto(origin+'/desktop');await desktop.$eval('#workflow-launch',button=>button.click());await desktop.waitForSelector(sessionButton);
+    await desktop.evaluate(()=>{
+      const original=__TAURI_INTERNALS__.invoke;
+      __TAURI_INTERNALS__.invoke=(command,args)=>command==='workflow_sessions'
+        ?new Promise(resolve=>window.__completeWorkflowChoices=resolve):original(command,args);
+    });
+    await desktop.focus(sessionButton);await desktop.keyboard.press('Enter');
+    await desktop.waitForSelector('.wf-menu [role="status"]');
+    await desktop.keyboard.press('Tab');
+    assert.equal(await desktop.$('.wf-menu'),null,'Tab dismisses a loading list and moves on');
+    assert.notEqual(await desktop.evaluate(()=>document.activeElement.dataset.wfFocus),'choice:会话');
+    await desktop.evaluate(()=>__completeWorkflowChoices([]));
+    await desktop.focus(sessionButton);await desktop.keyboard.press('Enter');
+    await desktop.waitForSelector('.wf-menu [role="status"]');
+    await desktop.evaluate(()=>__completeWorkflowChoices([
+      {id:'chatgpt-long',title:'会话'+('a'.repeat(320)),platform:'chatgpt',workspace:'C:/project',messages:[]}
+    ]));
+    await desktop.waitForFunction(()=>document.querySelectorAll('.wf-menu [role="option"]').length===2);
+    assert.ok(await desktop.$eval('.wf-menu',n=>n.scrollWidth<=n.clientWidth+1),'long options wrap on a narrow desktop');
+    await desktop.screenshot({path:path.join(out,'workflow-keyboard-desktop-760.png')});
+    await desktop.keyboard.press('ArrowDown');
+    assert.match(await desktop.evaluate(()=>document.activeElement.textContent),/^会话a+/);
+    await desktop.keyboard.press('Tab');
+    assert.equal(await desktop.$('.wf-menu'),null,'Tab exits a populated list from its last option');
+    assert.notEqual(await desktop.evaluate(()=>document.activeElement.dataset.wfFocus),'choice:会话');
+    assert.ok(await desktop.evaluate(()=>document.querySelector('.wf-panel').contains(document.activeElement)),'Tab stays in the main workflow dialog');
+
+    phone=await browser.newPage();phone.setDefaultTimeout(10000);
+    await phone.setViewport({width:320,height:568,isMobile:true,hasTouch:true});
+    await phone.goto(origin+'/phone?k=fixture-token');await phone.click('#workflow-launch');
+    await phone.waitForSelector('.wf-phone-list .wf-nav-item');await phone.click('.wf-phone-list .wf-nav-item');
+    await phone.$eval(sessionButton,button=>{
+      const fold=button.closest('.wf-step-fold');
+      if(fold&&!fold.open)fold.querySelector('summary').click();
+    });
+    await phone.focus(sessionButton);await phone.keyboard.press('Enter');
+    await phone.waitForSelector('.wf-menu [role="option"]');
+    await phone.screenshot({path:path.join(out,'workflow-keyboard-phone-320.png')});
+    await phone.keyboard.down('Shift');await phone.keyboard.press('Tab');await phone.keyboard.up('Shift');
+    assert.equal(await phone.$('.wf-menu'),null,'Shift+Tab exits the phone list backwards');
+    assert.equal(await phone.$eval(sessionButton,n=>n.getAttribute('aria-expanded')),'false');
+    assert.ok(await phone.evaluate(()=>document.querySelector('.wf-panel').contains(document.activeElement)));
+  }finally{await desktop.close();await phone?.close();}
+}
+
 (async()=>{await new Promise(r=>server.listen(0,'127.0.0.1',r));const origin='http://127.0.0.1:'+server.address().port;const browser=await puppeteer.launch({executablePath:process.env.CHROME_PATH||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',headless:'new',windowsHide:true,args:['--no-first-run','--disable-gpu']});
  try{
+  if(process.argv.includes('--keyboard-layout')){
+    await checkChoiceKeyboardLayout(browser,origin);
+    console.log('Workflow picker keyboard and narrow layout passed on desktop and phone.');
+    return;
+  }
   if(process.argv.includes('--button-feedback')){
     await checkButtonFeedback(browser,origin);
     console.log('Workflow button feedback passed on desktop and phone: save, start, cancellable loading, delete, retry and reduced motion.');

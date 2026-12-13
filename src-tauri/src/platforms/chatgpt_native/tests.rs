@@ -86,8 +86,8 @@ fn client_account_binding_is_immutable_on_seed_and_private_on_phone() {
     let (root, store) = fixture_store("account-binding");
     let cwd = root.to_str().unwrap();
     let bound = json!({"id":"profile-a","userId":"user-a","accountId":"workspace-a","generation":2,"revision":5});
-    let result = create_draft(&store, cwd,"","",None,DraftTransport::Silent(Some(bound.clone()))).unwrap();
-    let id = result["sessionId"].as_str().unwrap();
+    let id = "chatgpt-binding-fixture";
+    seed_session_configured(&store,id,cwd,"","",true,("","",""),DraftTransport::Silent(Some(bound.clone()))).unwrap();
     let other = json!({"id":"profile-b","userId":"user-b","accountId":"workspace-b","generation":3,"revision":6});
     seed_session_configured(&store,id,cwd,"","",true,("","",""),DraftTransport::Silent(Some(other))).unwrap();
     let review = create_workflow_review_session(&store, cwd).unwrap();

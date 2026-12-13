@@ -104,6 +104,21 @@ impl Repository {
             let existing: HandoffRecord = decode(existing_raw)?;
             return Ok((existing, false));
         }
+        // A preflight outside this transaction cannot reserve either endpoint
+        // against concurrently started transfers with different operation IDs.
+        let occupied: bool = tx.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM handoffs
+                WHERE phase NOT IN ('completed', 'failed', 'cancelled')
+                  AND (source_id = ?1 OR target_id = ?1
+                       OR (?2 <> '' AND (source_id = ?2 OR target_id = ?2)))
+            )",
+            params![record.source_id, record.target_id],
+            |row| row.get(0),
+        ).map_err(sql_err)?;
+        if occupied {
+            return Err("源或目标会话已有进行中的转移任务".into());
+        }
         let body = encode(record)?;
         tx.execute(
             "INSERT INTO handoffs (id, operation_id, source_id, target_id, phase, revision, updated_at, body)
@@ -160,6 +175,21 @@ impl Repository {
         match handoff_id {
             Some(id) => self.get(&id),
             None => Ok(None),
+        }
+    }
+
+    pub fn replay_action(
+        &self, operation_id: &str, handoff_id: &str, kind: &str,
+    ) -> Result<Option<HandoffRecord>> {
+        let seen: Option<(String, String)> = self.db.query_row(
+            "SELECT handoff_id, kind FROM operations WHERE operation_id = ?1",
+            [operation_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(sql_err)?;
+        match seen {
+            None => Ok(None),
+            Some((id, action)) if id == handoff_id && action == kind => self.get(handoff_id),
+            Some(_) => Err("handoff_operation_conflict".into()),
         }
     }
 
@@ -300,16 +330,19 @@ impl Repository {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_err)?;
-        if let Some(op_id) = operation_id.filter(|s| !s.trim().is_empty()) {
-            let seen: Option<String> = tx
+        if let Some(op_id) = operation_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let seen: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT handoff_id FROM operations WHERE operation_id = ?1",
+                    "SELECT handoff_id, kind FROM operations WHERE operation_id = ?1",
                     [op_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(sql_err)?;
-            if let Some(existing_handoff_id) = seen {
+            if let Some((existing_handoff_id, previous_kind)) = seen {
+                if existing_handoff_id != handoff_id || previous_kind != kind {
+                    return Err("handoff_operation_conflict".into());
+                }
                 let raw: String = tx
                     .query_row(
                         "SELECT body FROM handoffs WHERE id = ?1",
@@ -361,7 +394,7 @@ impl Repository {
             ],
         )
         .map_err(sql_err)?;
-        if let Some(op_id) = operation_id.filter(|s| !s.trim().is_empty()) {
+        if let Some(op_id) = operation_id.map(str::trim).filter(|s| !s.is_empty()) {
             tx.execute(
                 "INSERT INTO operations (operation_id, handoff_id, kind, created_at)
                  VALUES (?1, ?2, ?3, ?4)",

@@ -29,12 +29,13 @@ pub fn stop_session(
 /// `ids` 空 = 停全部进行中；非空只停其中属于进行中的（空闲勾选被跳过）。
 /// 一条失败继续下一条，最后推一帧。
 pub fn stop_sessions(wait: &WaitState, bridge: &LingerBridge, ids: Vec<String>) -> Value {
-    stop_sessions_for_turns(wait, bridge, ids, None)
+    stop_sessions_for_turns(wait, bridge, ids, None, |_| Ok(()))
 }
 
 pub(crate) fn stop_sessions_for_turns(
     wait: &WaitState, bridge: &LingerBridge, ids: Vec<String>,
     turns: Option<&serde_json::Map<String, Value>>,
+    mut guard: impl FnMut(&str) -> Result<(), String>,
 ) -> Value {
     let mut active = wait.busy_session_ids();
     active.extend(crate::platforms::chatgpt_native::stoppable_ids());
@@ -54,7 +55,7 @@ pub(crate) fn stop_sessions_for_turns(
     let mut failed = Vec::new();
     for session_id in &targets {
         let turn = turns.and_then(|turns| turns.get(session_id)).and_then(Value::as_str);
-        match stop_session_for_turn(wait, bridge, session_id, turn) {
+        match guard(session_id).and_then(|()| stop_session_for_turn(wait, bridge, session_id, turn)) {
             Ok(result) => stopped.push(json!({
                 "sessionId": session_id,
                 "result": result,
@@ -396,6 +397,33 @@ mod tests {
         assert_eq!(out["stopped"].as_array().map(|v| v.len()), Some(2));
         assert_eq!(out["failed"].as_array().map(|v| v.len()), Some(0));
         assert_eq!(wait.snapshot(None)["queueLength"], 0);
+    }
+
+    #[test]
+    fn user_batch_stop_guard_preserves_protected_waits_in_all_and_selected_modes() {
+        let managed = "mcp-81-1";
+        let ordinary = "mcp-81-2";
+        for ids in [Vec::new(), vec![managed.into(), ordinary.into()]] {
+            let wait = WaitState::default();
+            wait.enqueue(request("guarded-wait", managed, None), None, None);
+            wait.enqueue(request("allowed-wait", ordinary, None), None, None);
+            let result = stop_sessions_for_turns(
+                &wait, &LingerBridge::default(), ids, None, |id| {
+                    if id == managed {
+                        Err("stop_the_managing_goal_first".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(result["stopped"].as_array().unwrap().len(), 1);
+            assert_eq!(result["stopped"][0]["sessionId"], ordinary);
+            assert_eq!(result["failed"].as_array().unwrap().len(), 1);
+            assert_eq!(result["failed"][0]["sessionId"], managed);
+            assert_eq!(result["failed"][0]["error"], "stop_the_managing_goal_first");
+            assert_eq!(wait.pending_request_ids(managed), ["guarded-wait"]);
+            assert!(wait.pending_request_ids(ordinary).is_empty());
+        }
     }
 
     #[test]

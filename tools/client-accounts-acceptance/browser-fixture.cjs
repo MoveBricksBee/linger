@@ -43,7 +43,7 @@ async function launchBrowser() {
   });
 }
 
-async function openFixture({ automaticClaude = false, discoverCurrent = false } = {}) {
+async function openFixture({ automaticClaude = false, discoverCurrent = false, layoutFixture = false } = {}) {
   const states = new Map(clients.map(([id]) => [id, fixtureAccounts(id, id === 'chatgpt' || (id === 'claude' && automaticClaude))]));
   const requests = [];
   const reject = new Set();
@@ -58,7 +58,9 @@ async function openFixture({ automaticClaude = false, discoverCurrent = false } 
         return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(`<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/linger-client-accounts.css"><title>Linger account acceptance</title>
-<main class="linger-client-accounts-page"></main><script src="/linger-client-accounts.js"></script>
+${layoutFixture ? '<style>.fixture-account-scroll{height:290px;width:min(100%,260px);overflow:auto;} .fixture-account-scroll main{padding:0 6px;}</style><div class="fixture-account-scroll ' + (desktop ? 'linger-ui-drawer__body' : 'account-sheet-body') + '">' : ''}
+<main class="linger-client-accounts-page"></main>${layoutFixture ? '</div>' : ''}<script src="/linger-client-accounts.js"></script>
+${layoutFixture ? '<script>const fixtureTimer = window.setTimeout; window.setTimeout = (fn, delay, ...args) => fixtureTimer(fn, delay === 12000 ? 300 : delay, ...args);</script>' : ''}
 <script>
 window.lingerClientAccounts.mountManagement(document.querySelector('main'), async command => {
   const response = await fetch('/accounts?surface=${desktop ? 'desktop' : 'phone'}', {

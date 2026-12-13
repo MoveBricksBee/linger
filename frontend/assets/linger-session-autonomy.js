@@ -61,6 +61,7 @@
       autonomy_session_has_goal: '这个会话已有目标。草稿已保留，请先查看当前要求。',
       autonomy_previous_goal_changed: '原目标已变化。请核对当前状态，再明确创建下一个目标。',
       autonomy_revision_conflict: '另一端已更新任务。草稿已保留，请核对最新状态后重试。',
+      autonomy_schedule_revision_conflict: '定时任务已在另一端更新，请核对最新状态。',
       autonomy_evidence_stale: '验收版本已变化，请查看最新结果。',
       autonomy_goal_account_changed: '请切回原账号后操作。',
       autonomy_registration_scope_changed: '执行账号已变化，请切回确认登记时的账号。',
@@ -78,7 +79,7 @@
   }
   const definite = error => {
     const text = message(error);
-    return /^(autonomy_(invalid_|requirement_too_long|session_has_goal|previous_goal_changed|revision_conflict|evidence_stale|goal_account_changed|terminal|stopping|budget_exhausted|operation_conflict|decision_required|manual_turn_active|preparation_|repair_reason_required|delivery_not_unresolved|recheck_not_quiescent)|请重新登录原账号|会话不存在|项目目录不存在|会话缺少权威项目归属|暂无法确认账号|当前会话未绑定项目|会话未绑定项目|首版托管仅支持)/.test(text);
+    return /^(autonomy_(invalid_|requirement_too_long|session_has_goal|previous_goal_changed|revision_conflict|schedule_revision_conflict|evidence_stale|goal_account_changed|terminal|stopping|budget_exhausted|operation_conflict|decision_required|manual_turn_active|preparation_|repair_reason_required|delivery_not_unresolved|recheck_not_quiescent)|请重新登录原账号|会话不存在|项目目录不存在|会话缺少权威项目归属|暂无法确认账号|当前会话未绑定项目|会话未绑定项目|首版托管仅支持)/.test(text);
   };
   const byteError = text => {
     const excess = utf8.encode(text).length - limit;
@@ -138,9 +139,16 @@
 
   function mount() {
     const header = document.querySelector(desktop ? '.linger-ui-main__header' : '#chat-screen > .topbar');
-    if (!header || madeFor === header && row?.isConnected) return;
+    if (!header) return;
+    if (row && panel) {
+      // The shell can replace its header or detach the sheet independently.
+      // Reuse each component so the open state and draft survive a remount.
+      if (madeFor !== header || !row.isConnected) header.after(row);
+      if (!panel.isConnected) row.after(panel);
+      madeFor = header;
+      return;
+    }
     madeFor = header;
-    row?.remove(); panel?.remove();
     row = node('section', 'lsa-progress');
     row.hidden = true;
     const disclosure = node('button', 'lsa-disclosure');
@@ -153,6 +161,12 @@
     const arrow = node('span', 'lsa-chevron'); arrow.setAttribute('aria-hidden', 'true');
     disclosure.append(icon, label, brief, arrow);
     disclosure.addEventListener('click', () => showExpanded(!expanded));
+    row.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && expanded) {
+        event.stopPropagation();
+        showExpanded(false, true);
+      }
+    });
     reader = node('span', 'lsa-live'); reader.setAttribute('role', 'status'); reader.setAttribute('aria-atomic', 'true');
     body = node('div', 'lsa-detail'); body.id = 'linger-goal-detail'; body.inert = true;
     const clip = node('div', 'lsa-detail-clip');
@@ -179,7 +193,7 @@
     controls = node('div', 'lsa-controls');
     actionError = node('p', 'lsa-error'); actionError.setAttribute('role', 'status');
     legacy = node('div', 'lsa-legacy');
-    details.append(goalText, fullGoal, steps, planStep, summary, controls, actionError, legacy);
+    details.append(goalText, fullGoal, steps, planStep, summary, controls, legacy, actionError);
     clip.append(details); body.append(clip); row.append(disclosure, reader, body); header.after(row);
 
     panel = node('section', 'lsa-panel'); panel.id = 'linger-session-autonomy'; panel.hidden = !opened;
@@ -296,7 +310,8 @@
       m.manualPrep, editor, view?.unresolvedDeliveries, view?.result, busy, freshness, schedules]);
     if (signature === controlKey) return;
     controlKey = signature;
-    const focused = controls.contains(document.activeElement) ? document.activeElement : null;
+    const focused = controls.contains(document.activeElement) || legacy.contains(document.activeElement)
+      ? document.activeElement : null;
     const focusKey = focused?.dataset.control || focused?.dataset.field;
     const selection = focused?.matches('textarea') ? [focused.selectionStart, focused.selectionEnd] : null;
     controls.replaceChildren(); legacy.replaceChildren();
@@ -307,14 +322,22 @@
       parent.append(btn);
       return btn;
     };
+    const restoreControlFocus = () => {
+      if (!focusKey) return;
+      const match = [...controls.querySelectorAll('[data-control], [data-field]'), ...legacy.querySelectorAll('[data-control]')]
+        .find(el => (el.dataset.control || el.dataset.field) === focusKey && !el.disabled);
+      if (match) {
+        match.focus({ preventScroll: true });
+        if (selection && match.matches('textarea')) match.setSelectionRange(...selection);
+      } else row.querySelector('.lsa-disclosure').focus({ preventScroll: true });
+    };
     for (const schedule of schedules) {
       const item = node('div', 'lsa-schedule');
       item.append(node('span', '', schedule.title + (schedule.nextRunAtMs != null ? ' · ' + new Date(schedule.nextRunAtMs).toLocaleString() : '')));
-      action('停用定时任务', () => mutate({ action: 'control_schedule', operationId: operationId(), scheduleId: schedule.id,
-        expectedRevision: schedule.revision, enabled: false, archived: false }), 'disable_schedule', true, item);
+      action('停用定时任务', () => disableSchedule(schedule), 'disable_schedule:' + schedule.id, true, item);
       legacy.append(item);
     }
-    if (!g) return;
+    if (!g) { restoreControlFocus(); return; }
     const change = (title, actionValue, write = true) => action(title, () => sendControl(view, actionValue), actionValue.action, write);
     const editing = name => {
       editor = name;
@@ -421,14 +444,7 @@
         action('停止任务', () => editing('stop'), 'stop_prompt', true);
       }
     }
-    if (focusKey) {
-      const match = [...controls.querySelectorAll('[data-control], [data-field]')]
-        .find(el => (el.dataset.control || el.dataset.field) === focusKey && !el.disabled);
-      if (match) {
-        match.focus({ preventScroll: true });
-        if (selection && match.matches('textarea')) match.setSelectionRange(...selection);
-      } else row.querySelector('.lsa-disclosure').focus({ preventScroll: true });
-    }
+    restoreControlFocus();
   }
   function decisionTarget(view, kind) {
     if (!view) return null;
@@ -710,6 +726,21 @@
     remember(opKey, { signature: JSON.stringify(request), payload });
     mutate(payload, { opKey, draft: decisionDraft(view, kind), latest: latestDraft(view, kind) });
   }
+  function disableSchedule(schedule) {
+    if (busy || !connected || freshness !== 'current' || !identity) return;
+    const stored = schedules.find(value => value.id === schedule.id && value.revision === schedule.revision);
+    if (!stored) return;
+    const opKey = key('schedule.disable.' + JSON.stringify([schedule.id, schedule.revision]));
+    const id = read(opKey) || operationId();
+    if (!remember(opKey, id)) {
+      setText(actionError, '当前浏览器无法保存定时任务操作，未发送停用请求。');
+      return;
+    }
+    return mutate({
+      action: 'control_schedule', operationId: id, scheduleId: schedule.id,
+      expectedRevision: schedule.revision, enabled: false, archived: false,
+    }, { opKey, schedule });
+  }
   async function mutate(payload, saved) {
     if (busy || !connected || freshness !== 'current') return;
     const ticket = sessionTicket, account = identity;
@@ -718,16 +749,27 @@
     try {
       const data = await timedRequest(payload);
       if (!alive()) return;
-      if (saved) {
-        remember(saved.opKey, null); remember(saved.draft, null);
-        if (read(saved.latest) === saved.draft) remember(saved.latest, null);
+      if (saved?.schedule) {
+        const receipt = data?.schedules?.find?.(value => value.id === saved.schedule.id);
+        const revision = Number(receipt?.revision);
+        if (receipt?.enabled !== false || !Number.isSafeInteger(revision) || revision <= Number(saved.schedule.revision)) {
+          throw Error('schedule_disable_not_confirmed');
+        }
+        // This reply lists all schedules for the account, not just the shown
+        // session. Apply only the acknowledged change to our current scope.
+        schedules = schedules.filter(value => value.id !== receipt.id || Number(value.revision) > revision);
       }
-      editor = ''; editorTarget = null;
+      if (saved) {
+        remember(saved.opKey, null);
+        if (saved.draft) remember(saved.draft, null);
+        if (saved.latest && read(saved.latest) === saved.draft) remember(saved.latest, null);
+      }
+      if (!saved?.schedule) { editor = ''; editorTarget = null; }
       if (data?.available) project(data);
     } catch (error) {
       if (!alive()) return;
       if (definite(error) && saved) remember(saved.opKey, null);
-      setText(actionError, definite(error) ? errorText(error) : '操作尚未确认。草稿已保留，可重试核对。');
+      setText(actionError, definite(error) ? errorText(error) : saved?.schedule ? '停用尚未确认，可重试核对。' : '操作尚未确认。草稿已保留，可重试核对。');
     } finally {
       if (alive()) {
         busy = false;
@@ -760,7 +802,7 @@
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   setInterval(() => { if (!document.hidden) refresh(); }, 3000);
   new MutationObserver(() => {
-    if ((desktop || owner) && (!row?.isConnected || !panel?.isConnected)) mount();
+    if ((desktop || owner) && (!madeFor?.isConnected || !row?.isConnected || !panel?.isConnected)) mount();
   }).observe(document.documentElement, { childList: true, subtree: true });
   window.lingerSessionAutonomy = { open, close, refresh, bindPhone, setContext, setConnected,
     reveal: () => !read(key('registration')) && !!current && !terminal(current.goal) && showExpanded(true, true) };

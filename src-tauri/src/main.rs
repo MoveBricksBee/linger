@@ -127,7 +127,14 @@ fn main() {
             eprintln!("[store] data dir: {}", data_dir.display());
             // identifier 迁至 com.linger.app 之后，老用户的
             // 会话与设置都还在旧目录里。任何人读 data_dir 之前先把它们搬过来。
-            migrate::adopt_legacy_data_dir(&data_dir);
+            // Do not start with an empty profile when adoption fails. Startup
+            // would write records into it and turn a retryable error into a skip.
+            migrate::adopt_legacy_data_dir(&data_dir).map_err(|error| {
+                std::io::Error::new(error.kind(), format!(
+                    "Could not migrate Linger's existing profile to {}. Original data was kept; retry after resolving: {error}",
+                    data_dir.display()
+                ))
+            })?;
             // 同 profile 已经有实例在跑就把它叫到前面、自己退出。必须排在所有初始化
             // 之前：两个实例共用一份 sessions.json，各持内存副本、每次整文件覆写，
             // 谁后写谁赢——多活一秒就多一次互相覆盖的机会。

@@ -1725,7 +1725,7 @@ fn verify(app: &AppHandle, g: &Goal, b: &Binding, s: &mut ExecutionState) -> Res
             let mut argv=draft.argv.clone();argv[0]=executable.to_string_lossy().into_owned();
             let protected_inputs=draft.protected_inputs.iter().map(|path|Ok(ArtifactRef{label:path.clone(),relative_path:path.clone(),sha256:hash_workspace_file(Path::new(&b.workspace),path)?})).collect::<Result<Vec<_>>>()?;
             let node_guard=Some(prepare_node_guard(&state,draft,&executable)?);
-            prepared.checks.push(CheckSpec{name:draft.name.clone(),argv,executable_sha256:Some(file_hash(&executable)?),timeout_ms:draft.timeout_ms,protected_inputs,node_guard});
+            prepared.checks.push(CheckSpec{name:draft.name.clone(),argv,executable_sha256:Some(executable_hash(&executable)?),timeout_ms:draft.timeout_ms,protected_inputs,node_guard});
         }
         prepared.validate()?;
         Ok(report.report_id)

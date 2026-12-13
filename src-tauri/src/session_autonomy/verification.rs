@@ -72,7 +72,7 @@ pub fn verify_checks_with_hooks<G>(
     for check in &binding.checks {
         if !Path::new(&check.argv[0]).is_absolute()
             || check.executable_sha256.as_deref()
-                != Some(file_hash(Path::new(&check.argv[0]))?.as_str())
+                != Some(executable_hash(Path::new(&check.argv[0]))?.as_str())
         {
             return Ok(VerificationOutcome::NeedsInput {
                 reason: "check_executable_unpinned_or_changed".into(),

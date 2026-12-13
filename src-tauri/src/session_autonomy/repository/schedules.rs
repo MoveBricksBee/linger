@@ -22,6 +22,15 @@ impl Repository {
         Ok(values)
     }
     pub fn save_schedule(&mut self,operation:&str,expected:u64,draft:&ScheduledGoal)->Result<ScheduledGoal>{
+        self.save_schedule_with_artifacts(operation, expected, draft, || Ok(Vec::new()))
+    }
+
+    /// Capture new input only when the edit can actually be accepted. A replay
+    /// returns its original immutable snapshot, never the current conversation.
+    pub fn save_schedule_with_artifacts(
+        &mut self, operation: &str, expected: u64, draft: &ScheduledGoal,
+        capture: impl FnOnce() -> Result<Vec<ArtifactRef>>,
+    ) -> Result<ScheduledGoal> {
         valid(operation)?;draft.validate()?;let hash=fingerprint(&encode(&json!(["save-schedule",expected,draft.id,draft.title,draft.requirement,draft.account_id,draft.user_id,draft.thread_id,draft.binding.session_id,draft.binding.workspace,draft.enabled,draft.archived,draft.next_run_at_ms,draft.interval_ms,draft.event_enabled]))?);
         self.transaction(|tx|{
             verify_session_owner(tx, &draft.binding.session_id, draft.owner())?;
@@ -32,6 +41,8 @@ impl Repository {
             if old.revision!=expected{return Err("autonomy_schedule_revision_conflict".into());}
             if old.revision!=0&&(old.owner()!=draft.owner()||old.thread_id!=draft.thread_id||old.binding.session_id!=draft.binding.session_id||old.binding.workspace!=draft.binding.workspace){return Err("autonomy_schedule_identity_changed".into());}
             let mut next=draft.clone();next.revision=expected.checked_add(1).ok_or("autonomy_revision_limit")?;
+            next.binding.artifacts.extend(capture()?);
+            next.binding.validate()?;
             next.run_count=if expected==0{0}else{old.run_count};next.missed_runs=if expected==0{0}else{old.missed_runs};next.last_goal_id=if expected==0{None}else{old.last_goal_id};next.pending_events=if expected==0{vec![]}else{old.pending_events};next.state=if next.archived{"archived"}else if next.enabled{"scheduled"}else{"disabled"}.into();
             save(tx,&next)?;tx.execute("INSERT INTO operations(id,fingerprint,result) VALUES(?1,?2,?3)",params![operation,hash,encode(&next)?]).map_err(sql)?;Ok(next)
         })

@@ -2419,6 +2419,28 @@ impl Store {
         })
     }
 
+    pub(crate) fn op_clear_deleted_exact(
+        &self,
+        expected: &std::collections::BTreeMap<String, u64>,
+        account: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        if expected.is_empty() {
+            return Err("缺少已确认的回收站条目".into());
+        }
+        let cleared = self.commit_session_metadata(
+            |sessions| expected.iter().all(|(id, generation)|
+                sessions.recycle_generation(id) == *generation
+                    && sessions.deleted_sessions.iter().any(|row| {
+                        row.session.id == *id
+                            && crate::session_list::visible(&row.session, account)
+                    })
+            ).then(|| expected.keys().cloned().collect::<std::collections::BTreeSet<_>>()),
+            |sessions, ids| sessions.deleted_sessions.retain(|row| !ids.contains(&row.session.id)),
+        )?.ok_or("回收站已变化或账号已切换，请刷新后重新确认")?;
+        Ok(cleared.into_iter().collect())
+    }
+
+    #[cfg(test)]
     pub fn op_clear_deleted(&self) -> Result<(), String> {
         let account = crate::platforms::grok_bot::read_current_account_id();
         self.mutate_sessions(|s| s.deleted_sessions.retain(|row| {
@@ -3114,6 +3136,45 @@ mod tests {
     }
 
     /// 预建判「该不该建」要连回收站一起看：刚被用户删掉的会话不能因为对面还在滚就被造回来。
+    #[test]
+    fn scoped_trash_clear_never_removes_new_generation_or_new_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path().to_path_buf());
+        store.op_upsert_empty_session("first").unwrap();
+        store.op_recycle_sessions(&["first".into()]).unwrap();
+        let original = store.read(|d| d.sessions.recycle_generation("first"));
+        let first = std::collections::BTreeMap::from([("first".to_owned(), original)]);
+        store.op_upsert_empty_session("new").unwrap();
+        store.op_recycle_sessions(&["new".into()]).unwrap();
+        assert_eq!(store.op_clear_deleted_exact(&first, None).unwrap(), vec!["first".to_owned()]);
+        assert!(store.read(|d| d.sessions.deleted_sessions.iter().any(|row| row.session.id == "new")));
+
+        let stale = store.read(|d| d.sessions.recycle_generation("new"));
+        store.op_restore_session_exact("new").unwrap();
+        store.op_recycle_sessions(&["new".into()]).unwrap();
+        let stale = std::collections::BTreeMap::from([("new".to_owned(), stale)]);
+        assert!(store.op_clear_deleted_exact(&stale, None).is_err());
+        assert!(store.read(|d| d.sessions.deleted_sessions.iter().any(|row| row.session.id == "new")));
+    }
+
+    #[test]
+    fn scoped_trash_clear_rechecks_current_bot_account_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path().to_path_buf());
+        let bot = "grokbot-review-fixture";
+        store.op_upsert_empty_session(bot).unwrap();
+        store.mutate_sessions(|sessions| {
+            sessions.sessions.iter_mut().find(|row| row.id == bot).unwrap().extra
+                .insert("botAccountId".into(), serde_json::json!("fixture-a"));
+        }).unwrap();
+        store.op_recycle_sessions(&[bot.into()]).unwrap();
+        let generation = store.read(|d| d.sessions.recycle_generation(bot));
+        let expected = std::collections::BTreeMap::from([(bot.to_owned(), generation)]);
+        assert!(store.op_clear_deleted_exact(&expected, Some("fixture-b")).is_err());
+        assert!(store.read(|d| d.sessions.deleted_sessions.iter().any(|row| row.session.id == bot)));
+        assert_eq!(store.op_clear_deleted_exact(&expected, Some("fixture-a")).unwrap(), vec![bot.to_owned()]);
+    }
+
     #[test]
     fn knows_session_sees_live_and_recycled_sessions() {
         let dir = temp_dir("knows-session");
