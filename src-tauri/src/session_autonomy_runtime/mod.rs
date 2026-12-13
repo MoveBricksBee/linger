@@ -489,7 +489,9 @@ pub fn request(app: &AppHandle, body: Value) -> Result<Value> {
             return state.with_repo(|r| Ok(json!({"schedules":visible_schedules(r, chatgpt_owner(&identity))?})));
         }
         Request::SaveSchedule{operation_id,schedule_id,expected_revision,session_id,title,requirement,enabled,next_run_at_ms,interval_ms,event_enabled}=>{
-            let draft=schedules::draft(app,schedule_id,session_id,title,requirement,enabled,next_run_at_ms,interval_ms,event_enabled)?;
+            let (draft, messages) = schedules::draft(
+                app, schedule_id, session_id, title, requirement, enabled, next_run_at_ms, interval_ms, event_enabled,
+            )?;
             let _boundary = dispatch_boundary()?;
             let identity = crate::quota::chatgpt_execution_identity();
             let owner = chatgpt_owner(&identity);
@@ -497,7 +499,9 @@ pub fn request(app: &AppHandle, body: Value) -> Result<Value> {
                 return Err("autonomy_goal_account_changed".into());
             }
             return state.with_repo(|r| {
-                r.save_schedule(&operation_id, expected_revision, &draft)?;
+                r.save_schedule_with_artifacts(&operation_id, expected_revision, &draft, || {
+                    Ok(vec![schedules::capture_history(&state.directory, &draft, &messages)?])
+                })?;
                 Ok(json!({"schedules": visible_schedules(r, owner)?}))
             });
         },
@@ -781,7 +785,7 @@ pub fn request(app: &AppHandle, body: Value) -> Result<Value> {
                     node_guard:None,
                     name: draft.name,
                     argv,
-                    executable_sha256: Some(file_hash(&executable)?),
+                    executable_sha256: Some(executable_hash(&executable)?),
                     timeout_ms: draft.timeout_ms,
                     protected_inputs: protected,
                 });

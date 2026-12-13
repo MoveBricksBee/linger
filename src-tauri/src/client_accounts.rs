@@ -343,14 +343,24 @@ fn write_registry(root: &Path, client: Client, state: &impl Serialize) -> Result
 
 fn commit<G>(
     root: &Path,
+    state: Registry,
+    check: &impl Fn() -> Result<G, String>,
+) -> Result<Registry, String> {
+    commit_with(root, state, check, || Ok(()))
+}
+
+fn commit_with<G>(
+    root: &Path,
     mut state: Registry,
     check: &impl Fn() -> Result<G, String>,
+    before_write: impl FnOnce() -> Result<(), String>,
 ) -> Result<Registry, String> {
     let _authorization = check()?;
     let _guard = repository_lock(root, Client::Codex)?;
     if load(root)?.revision != state.revision {
         return Err(STALE.into());
     }
+    before_write()?;
     if state.note != ALL_EXHAUSTED {
         state.exhausted_id = None;
         state.retry_at = None;
@@ -646,10 +656,6 @@ fn handle_codex<G>(
             if state.active(desktop_login()).is_some_and(|p| p.id == id) {
                 return Err("请先选用其他默认账号".into());
             }
-            if has_bound_session(store, |session| session.extra.get("chatgptClientAccountBinding")
-                .and_then(|value| value["id"].as_str()) == Some(id)) {
-                return Err("已有静默会话绑定此账号，无法移除".into());
-            }
             let index = state.accounts.iter().position(|p| p.id == id).ok_or("找不到目标账号")?;
             state.ignored_current.insert(codex_digest(&state.accounts.remove(index)));
             state.note = "已从 Linger 移除此账号配置".into();
@@ -661,8 +667,26 @@ fn handle_codex<G>(
         _ => return Err("此设备不支持该账号操作".into()),
     }
     let login = desktop_login();
-    let state = commit(root, state, check)?;
+    let state = commit_with(root, state, check, || {
+        if action == "remove" && has_bound_session(store, |session| {
+            session.extra.get("chatgptClientAccountBinding")
+                .and_then(|value| value["id"].as_str()) == Some(id)
+        }) {
+            return Err("已有静默会话绑定此账号，无法移除".into());
+        }
+        Ok(())
+    })?;
     Ok(state.view(login))
+}
+
+/// Serialize publishing a new bound draft with account removal. Native probes
+/// must finish before acquiring this guard; the callback only persists the row.
+pub(crate) fn with_chatgpt_binding<T>(
+    store: &Store, bound: &Value, persist: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _guard = repository_lock(store.dir(), Client::Codex)?;
+    chatgpt_profile_directory(store, bound)?;
+    persist()
 }
 
 fn matches_binding(p: &Profile, bound: &Value) -> bool {
@@ -917,6 +941,49 @@ mod tests {
             state.bound("", Some(&desktop)).unwrap().unwrap()["id"],
             b_id
         );
+    }
+
+    #[test]
+    fn codex_account_removal_and_draft_publication_are_serialized() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path().into());
+        let mut state = Registry::default();
+        register(&mut state, dir.path().into(), &usage("user-a", "workspace-a", 0)).unwrap();
+        let same = state.accounts[0].clone();
+        let bound = json!({"id":same.id,"userId":same.user_id,"accountId":same.account_id});
+        let state = commit(store.dir(), state, &|| Ok(())).unwrap();
+        let remove = || json!({"action":"remove","revision":state.revision,"id":same.id});
+
+        // Publish while the remover is past its initial read but before its
+        // locked transaction. Removal must recheck the live binding.
+        let calls = std::cell::Cell::new(0);
+        let result = handle_codex(&store, &remove(), true, &|| {
+            let attempt = calls.replace(calls.get() + 1);
+            if attempt == 1 {
+                with_chatgpt_binding(&store, &bound, || {
+                    store.op_seed_empty_session("bound-draft", |row| {
+                        row.extra.insert("chatgptClientAccountBinding".into(), bound.clone());
+                    })
+                })?;
+            }
+            Ok(())
+        });
+        assert!(result.unwrap_err().contains("已有静默会话"));
+        assert!(chatgpt_profile_directory(&store, &bound).is_ok());
+
+        // Once removal wins first, a previously selected profile cannot
+        // seed an orphan draft and its save callback must not run.
+        let other = tempfile::tempdir().unwrap();
+        let store = Store::load(other.path().into());
+        let mut state = Registry::default();
+        register(&mut state, other.path().into(), &usage("user-b", "workspace-b", 0)).unwrap();
+        let target = state.accounts[0].clone();
+        let bound = json!({"id":target.id,"userId":target.user_id,"accountId":target.account_id});
+        let state = commit(store.dir(), state, &|| Ok(())).unwrap();
+        handle_codex(&store, &json!({"action":"remove","revision":state.revision,"id":target.id}), true, &|| Ok(())).unwrap();
+        assert!(with_chatgpt_binding(&store, &bound, || -> Result<(), String> {
+            panic!("removed account must not publish a draft")
+        }).is_err());
     }
 
     #[test]

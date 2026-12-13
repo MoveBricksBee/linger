@@ -320,7 +320,9 @@ function samplePreview(overrides = {}) {
           targetMode: isCreate ? 'create_new' : 'existing',
           targetCreated: isCreate,
           phase: 'completed',
-          statusMessage: '已完成转移至「ChatGPT 目标」',
+          sourceClosed: isCreate,
+          error: isCreate ? null : '源会话收尾未确认',
+          statusMessage: isCreate ? '已完成转移至「源任务」' : '已投递至「ChatGPT 目标」，但源会话未完成收尾；无需重发',
         };
         handoffList = [done];
         return { ok: true, created: true, handoff: done };
@@ -384,6 +386,8 @@ function samplePreview(overrides = {}) {
   await startBtn.click();
   await new Promise(r => setTimeout(r, 15));
   assert.deepEqual(jumped, [{ id: 'chatgpt-1', engine: 'chatgpt' }], 'completed transfer must switch client and session');
+  assert.equal(toasts.at(-1).kind, 'warning', 'source cleanup failure must not show a success toast');
+  assert.match(toasts.at(-1).msg, /源会话未完成收尾.*无需重发/);
 
   // 1b. Desktop auto-create target flow: switch to 自动新建会话, pick ChatGPT silent + workspace + model, start & jump
   await api.open('cursor-src-1');
@@ -427,6 +431,7 @@ function samplePreview(overrides = {}) {
 
   // 2. Mobile test: bindMenu + /api/session-handoff request + delivery_unknown banner reconcile
   const mobileCalls = [];
+  const mobileToasts = [];
   const mobileEnv = makeSandbox({ desktop: false });
   const mobileApi = mobileEnv.window.lingerSessionHandoff;
   mobileApi.bindPhone({
@@ -463,7 +468,9 @@ function samplePreview(overrides = {}) {
             targetTitle: '目标',
             targetEngine: 'cursor',
             phase: 'completed',
-            statusMessage: '已完成转移',
+            sourceClosed: false,
+            error: '源会话收尾未确认',
+            statusMessage: '已投递，但源会话未完成收尾；无需重发',
           },
         };
       }
@@ -471,7 +478,7 @@ function samplePreview(overrides = {}) {
     },
     context: () => ({ sessionId: 'chatgpt-1' }),
     openTarget: () => {},
-    toast: () => {},
+    toast: (msg, kind) => mobileToasts.push({ msg, kind: kind?.kind }),
   });
   mobileApi.setActiveSession('chatgpt-1');
   await mobileApi.refresh();
@@ -482,6 +489,9 @@ function samplePreview(overrides = {}) {
   assert.ok(recBtn, 'delivery_unknown banner must offer reconcile button');
   await recBtn.click();
   assert.ok(mobileCalls.some(c => c.op === 'reconcile' && c.handoffId === 'h-unk'));
+
+  assert.deepEqual(mobileToasts, [{ msg: '已投递，但源会话未完成收尾；无需重发', kind: 'warning' }],
+    'manual reconcile must not overwrite the source cleanup warning with a success toast');
 
   // Mobile ⋯ menu entry
   const menu = new FakeElement('div');

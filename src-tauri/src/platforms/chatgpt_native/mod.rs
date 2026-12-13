@@ -289,11 +289,17 @@ fn create_draft(store: &Store, cwd: &str, model: &str, effort: &str, params: Opt
         _ => None,
     };
     let options = validate_options(store, profile, model, effort, params)?;
+    let binding = profile.cloned();
     let id = super::chatgpt_desktop::draft_linger_id(std::process::id(), crate::store::now_ms());
-    super::chatgpt_desktop::seed_session_configured(
+    let persist = || super::chatgpt_desktop::seed_session_configured(
         store, &id, cwd, "", "", true, (&options.0, &options.1, &options.2),
         transport,
-    )?;
+    );
+    if let Some(binding) = binding {
+        crate::client_accounts::with_chatgpt_binding(store, &binding, persist)?;
+    } else {
+        persist()?;
+    }
     crate::bridge::request_state_push();
     Ok(json!({"ok":true,"sessionId":id,"engine":"chatgpt","transport":"silent","chatgptTransport":"silent","threadId":"","draft":true}))
 }

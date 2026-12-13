@@ -394,19 +394,16 @@ fn stop_before_recycle(store: &Store, wait: &WaitState, id: &str) -> Result<(), 
     // Grok ACP keeps generating after a store-only delete. Stop first so
     // 清空所有 / 清理离线 / 删除所选 actually halt that client's process.
     if crate::platforms::is_grok_id(id) {
-        let _ = crate::platforms::grok::stop_grok(&crate::platforms::grok::runtime_for_id(id), wait, id);
+        crate::platforms::grok::stop_grok(&crate::platforms::grok::runtime_for_id(id), wait, id)?;
     }
     if let Some(runtime) = crate::platforms::acp_cli::runtime_for_id(id) {
-        let result = crate::platforms::acp_cli::stop_session(&runtime, wait, id);
-        if runtime.spec().engine == crate::platforms::kiro_ide::PLATFORM {
-            result?;
-        }
+        crate::platforms::acp_cli::stop_session(&runtime, wait, id)?;
     }
     if crate::platforms::is_chatgpt_id(id) {
         if crate::platforms::chatgpt_native::is_silent(store, id) {
             crate::platforms::chatgpt_native::stop(store, wait, id)?;
         } else {
-            let _ = crate::platforms::chatgpt_desktop::stop(wait, id);
+            crate::platforms::chatgpt_desktop::stop(wait, id)?;
         }
     }
     if session_is_antigravity(store, id) {
@@ -1991,7 +1988,9 @@ pub(crate) fn stop_sessions_and_close(
     turns: Option<&serde_json::Map<String, Value>>,
 ) -> Result<Value, String> {
     let revision = store.read(|data| data.sessions.active_revision);
-    let result = crate::autochat::session_stop::stop_sessions_for_turns(wait, bridge, session_ids, turns);
+    let result = crate::autochat::session_stop::stop_sessions_for_turns(
+        wait, bridge, session_ids, turns, crate::session_autonomy_runtime::guard_user_stop,
+    );
     let busy = wait.busy_session_ids();
     let stopped: Vec<&str> = result["stopped"]
         .as_array()
@@ -3286,8 +3285,11 @@ pub fn list_deleted_sessions(store: State<Store>) -> Result<Value, String> {
         "list_deleted_sessions",
         &format!("n={}", d.sessions.deleted_sessions.len()),
     );
-    let mut deleted = d.sessions.deleted_sessions;
     let account = crate::platforms::grok_bot::cached_signed_in_account();
+    let generations = d.sessions.visible_recycle_versions(account.as_deref()).into_iter()
+        .map(|(id, version)| (id.to_owned(), version))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut deleted = d.sessions.deleted_sessions;
     deleted.retain(|row| crate::session_list::visible(&row.session, account.as_deref()));
     for row in &mut deleted {
         row.session.extra.remove(crate::client_accounts::claude::SESSION_ACCOUNT);
@@ -3299,15 +3301,25 @@ pub fn list_deleted_sessions(store: State<Store>) -> Result<Value, String> {
             row.session.extra.remove("chatgptNativeRolloutPath");
         }
     }
-    serde_json::to_value(deleted).map_err(|e| e.to_string())
+    let rows = deleted.iter().map(|row| {
+        let mut value = serde_json::to_value(row).map_err(|e| e.to_string())?;
+        value["recycleGeneration"] = json!(generations.get(&row.session.id).copied().unwrap_or(0));
+        Ok(value)
+    }).collect::<Result<Vec<_>, String>>()?;
+    Ok(json!(rows))
 }
 
 #[tauri::command(async)]
-pub fn clear_deleted_sessions(store: State<Store>) -> Result<Value, String> {
-    log_cmd("clear_deleted_sessions", "");
-    store.op_clear_deleted()?;
+pub fn clear_deleted_sessions(
+    expected: std::collections::BTreeMap<String, u64>,
+    store: State<Store>,
+) -> Result<Value, String> {
+    log_cmd("clear_deleted_sessions", &format!("n={}", expected.len()));
+    let _boundary = crate::session_list::removal_boundary()?;
+    let account = crate::platforms::grok_bot::read_current_account_id();
+    let ids = store.op_clear_deleted_exact(&expected, account.as_deref())?;
     request_state_push();
-    Ok(Value::Null)
+    Ok(json!({"clearedIds": ids}))
 }
 
 #[tauri::command(async)]
@@ -3345,6 +3357,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("linger-cmd-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         (Store::load(dir.clone()), dir)
+    }
+
+    #[test]
+    fn scoped_recycle_preserves_session_when_native_stop_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path().to_path_buf());
+        let wait = WaitState::default();
+        for id in ["grok-fixture", "claude-fixture", "kiro-fixture", "chatgpt-fixture"] {
+            store.op_upsert_empty_session(id).unwrap();
+            let ids = [id.to_owned()];
+            let result = recycle_sessions_with(&store, &wait, Some(&ids), None, false,
+                || None, |_| Err("fixture cancellation disconnected".into()));
+            assert_eq!(result.err().as_deref(), Some("fixture cancellation disconnected"));
+            assert!(store.read(|d| d.sessions.sessions.iter().any(|row| row.id == id)));
+            assert!(!store.session_recycling(id));
+        }
+        assert!(store.read(|d| d.sessions.deleted_sessions.is_empty()));
     }
 
     #[test]

@@ -12,18 +12,39 @@ pub struct WorkspaceSnapshot {
     pub files: BTreeMap<String, String>,
     pub hash: String,
 }
+const MAX_INPUT_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
+
 pub fn file_hash(path: &Path) -> Result<String> {
+    bounded_file_hash(path, MAX_INPUT_BYTES, "autonomy_input_too_large")
+}
+
+/// Tool binaries (including distribution builds of Node) can be much larger
+/// than a workspace input. Keep a separate limit without relaxing artifact caps.
+pub fn executable_hash(path: &Path) -> Result<String> {
+    bounded_file_hash(path, MAX_EXECUTABLE_BYTES, "autonomy_executable_too_large")
+}
+
+fn bounded_file_hash(path: &Path, limit: u64, oversized: &str) -> Result<String> {
     let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
-    let size = file.metadata().map_err(|e| e.to_string())?.len();
-    if size > 128 * 1024 * 1024 {
-        return Err("autonomy_input_too_large".into());
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if metadata.len() > limit {
+        return Err(oversized.into());
+    }
+    if !metadata.is_file() {
+        return Err("autonomy_hash_not_regular_file".into());
     }
     let mut digest = Sha256::new();
     let mut buf = [0u8; 65536];
+    let mut size = 0u64;
     loop {
         let n = file.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
+        }
+        size += n as u64;
+        if size > limit {
+            return Err(oversized.into());
         }
         digest.update(&buf[..n]);
     }

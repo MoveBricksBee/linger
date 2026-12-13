@@ -118,6 +118,7 @@ struct FakeBackend {
     outcomes: Mutex<VecDeque<DeliveryOutcome>>,
     reconciles: Mutex<VecDeque<ReconcileCheck>>,
     closed: Mutex<Vec<String>>,
+    close_error: Mutex<Option<String>>,
     created_specs: Mutex<Vec<TargetCreateSpec>>,
     create_outcomes: Mutex<VecDeque<Result<CreatedTarget>>>,
     next_created_seq: Mutex<usize>,
@@ -130,6 +131,7 @@ impl FakeBackend {
             outcomes: Mutex::new(outcomes.into()),
             reconciles: Mutex::new(VecDeque::new()),
             closed: Mutex::new(Vec::new()),
+            close_error: Mutex::new(None),
             created_specs: Mutex::new(Vec::new()),
             create_outcomes: Mutex::new(VecDeque::new()),
             next_created_seq: Mutex::new(1),
@@ -199,6 +201,9 @@ impl DeliveryBackend for FakeBackend {
 
     fn close_source(&self, store: &Store, wait: &WaitState, record: &HandoffRecord) -> Result<()> {
         self.closed.lock().unwrap().push(record.source_id.clone());
+        if let Some(err) = self.close_error.lock().unwrap().clone() {
+            return Err(err);
+        }
         // 复用真实改名与关闭等待语义
         let titles = store.read(|d| {
             (
@@ -482,6 +487,112 @@ fn p1_cross_client_transfer_idempotency_source_wait_close_and_rename() {
 }
 
 #[test]
+fn p1_source_close_failure_persists_warning_without_resending_or_retrying() {
+    let env = TestEnv::new();
+    let source = "chatgpt-src";
+    let target = "antigravity-tgt";
+    env.add_session(source, "源任务", Some("chatgpt"), None, json!({}), &[("user", "hello")]);
+    env.add_session(target, "目标", Some("antigravity"), Some(&env.workspace_a), json!({}), &[]);
+    let db = env.root.join("handoff-close-failure");
+    let runtime = Runtime::open(&db);
+    let backend = FakeBackend::new(vec![DeliveryOutcome::Accepted]);
+    *backend.close_error.lock().unwrap() = Some("fixture store write failure".into());
+    runtime.set_backend(backend.clone());
+
+    let (record, _) = runtime.start_with(
+        &env.store, &env.wait, "op-close-failure", source, target,
+        HandoffMode::ContextFile, None, false, None, false, None, false,
+    ).unwrap();
+    assert_eq!(record.phase, HandoffPhase::Completed);
+    assert!(!record.source_closed);
+    assert!(record.status_message.contains("无需重发"));
+    assert!(record.error.is_some());
+    runtime.tick_with(&env.store, &env.wait);
+    drop(runtime);
+    let reopened = Runtime::open(&db);
+    reopened.set_backend(backend.clone());
+    reopened.tick_with(&env.store, &env.wait);
+    let saved = reopened.with_repo(|repo| repo.get(&record.id)).unwrap().unwrap();
+    assert!(!saved.source_closed);
+    assert_eq!(saved.error, record.error);
+    assert_eq!(backend.sends().len(), 1);
+    assert_eq!(backend.closed.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn audit_handoff_reserves_endpoints_and_scopes_operation_replay() {
+    let env = TestEnv::new();
+    let db = env.root.join("audit-reserve");
+    let runtime = Runtime::open(&db);
+    let source = "chatgpt-src";
+    let target = "antigravity-tgt";
+    env.add_session(source, "源", Some("chatgpt"), None, json!({}), &[("user", "context")]);
+    env.add_session(target, "目标", Some("antigravity"), Some(&env.workspace_a), json!({}), &[]);
+    let backend = FakeBackend::new(vec![DeliveryOutcome::TargetBusyOrOffline("wait".into())]);
+    runtime.set_backend(backend.clone());
+    let (record, _) = runtime.start_with(&env.store, &env.wait, "audit-start", source, target,
+        HandoffMode::ContextFile, None, false, None, false, None, false).unwrap();
+
+    // Exercise the true persistence boundary (a concurrent caller has already
+    // passed the UI/runtime preflight). Separate DB handles model each caller.
+    let mut other = record.clone();
+    other.id = "other".into();
+    other.operation_id = "audit-other".into();
+    other.source_id = "unrelated-source".into();
+    let mut peer = super::repository::Repository::open(&db.join("session_handoff.db")).unwrap();
+    assert!(peer.create_idempotent(&other, "same target").is_err());
+    other.source_id = record.source_id.clone();
+    other.target_id = "unrelated-target".into();
+    assert!(peer.create_idempotent(&other, "same source").is_err());
+    other.source_id = "unrelated-source".into();
+    assert!(peer.create_idempotent(&other, "distinct endpoints").unwrap().1);
+    let closed = runtime.cancel_with(&record.id, Some("audit-cancel"), Some(record.revision), false).unwrap();
+    assert_eq!(closed.phase, HandoffPhase::Cancelled);
+    assert_eq!(runtime.cancel_with(&record.id, Some("audit-cancel"), None, false).unwrap().id, record.id);
+    assert_eq!(runtime.cancel_with(&other.id, Some("audit-cancel"), None, false).unwrap_err(),
+        "handoff_operation_conflict");
+    assert_eq!(runtime.reconcile_with(&env.store, &env.wait, &record.id,
+        Some("audit-cancel"), None, Some("mark_delivered")).unwrap_err(), "handoff_operation_conflict");
+    assert_eq!(backend.sends().len(), 1);
+}
+
+#[test]
+fn audit_handoff_restart_recovers_prepared_and_uncertain_summary_without_replay() {
+    let env = TestEnv::new();
+    let db = env.root.join("audit-restart");
+    let runtime = Runtime::open(&db);
+    let source = "chatgpt-src";
+    let target = "antigravity-tgt";
+    env.add_session(source, "源", Some("chatgpt"), None, json!({}), &[("user", "context")]);
+    env.add_session(target, "目标", Some("antigravity"), Some(&env.workspace_a), json!({}), &[]);
+    let backend = FakeBackend::new(vec![DeliveryOutcome::Accepted]);
+    runtime.set_backend(backend.clone());
+    let (mut summary, _) = runtime.start_with(&env.store, &env.wait, "audit-summary", source, target,
+        HandoffMode::ContextFileSummarize, None, false, None, false, None, false).unwrap();
+    assert!(summary.summary_path.is_some());
+    let revision = summary.revision;
+    summary.phase = HandoffPhase::Exporting;
+    runtime.with_repo(|repo| repo.update(revision, &mut summary, Some("fixture_crash"), "")).unwrap();
+    let mut prepared = summary.clone();
+    prepared.id = "prepared".into();
+    prepared.operation_id = "audit-prepared".into();
+    prepared.source_id = "unrelated-source".into();
+    prepared.target_id = "unrelated-target".into();
+    prepared.phase = HandoffPhase::Prepared;
+    runtime.with_repo(|repo| repo.create_idempotent(&prepared, "fixture prepared")).unwrap();
+    drop(runtime);
+    let reopened = Runtime::open(&db);
+    reopened.set_backend(backend.clone());
+    reopened.tick_with(&env.store, &env.wait);
+    let summary = reopened.with_repo(|repo| repo.get(&summary.id)).unwrap().unwrap();
+    let prepared = reopened.with_repo(|repo| repo.get(&prepared.id)).unwrap().unwrap();
+    assert_eq!(summary.phase, HandoffPhase::SummaryNeedsConfirm);
+    assert!(summary.summary_path.is_some());
+    assert_eq!(prepared.phase, HandoffPhase::Failed);
+    assert_eq!(backend.sends().len(), 1, "startup never replays the uncertain summary");
+}
+
+#[test]
 fn p1_delivery_unknown_never_auto_resends_across_restart_and_reconciles_safely() {
     let env = TestEnv::new();
     env.add_session("chatgpt-src", "源任务", Some("chatgpt"), None, json!({}), &[("user", "hello")]);
@@ -511,7 +622,21 @@ fn p1_delivery_unknown_never_auto_resends_across_restart_and_reconciles_safely()
     assert_eq!(rec.phase, HandoffPhase::DeliveryUnknown);
     assert_eq!(backend.sends().len(), 1);
 
-    // 模拟重启：重新打开 SQLite 数据库，tick 多次绝不能自动重发！
+    // A live tick must not overwrite the revision of an in-flight delivery.
+    let mut in_flight = rec.clone();
+    in_flight.phase = HandoffPhase::Delivering;
+    let in_flight = runtime.with_repo(|repo|
+        repo.update(rec.revision, &mut in_flight, Some("fixture_in_flight"), "")
+    ).unwrap();
+    runtime.tick_with(&env.store, &env.wait);
+    let live = runtime.with_repo(|repo| repo.get(&rec.id)).unwrap().unwrap();
+    assert_eq!(live.phase, HandoffPhase::Delivering);
+    assert_eq!(live.revision, in_flight.revision);
+    assert_eq!(backend.sends().len(), 1);
+
+    // Reopening really is a restart: convert the abandoned call to unknown
+    // without sending any data to the target again.
+    drop(runtime);
     let reopened = Runtime::open(&db_dir);
     let backend2 = FakeBackend::new(vec![]);
     reopened.set_backend(backend2.clone());
@@ -834,6 +959,19 @@ fn p3_summary_mode_without_file_access_and_timeout_manual_confirm() {
     let waiting_confirm = runtime.with_repo(|r| r.get(&rec.id)).unwrap().unwrap();
     assert_eq!(waiting_confirm.phase, HandoffPhase::SummaryNeedsConfirm);
 
+    // An old assistant exchange is not the summary the user is confirming.
+    let err = runtime.reconcile_with(
+        &env.store,
+        &env.wait,
+        &rec.id,
+        Some("op-confirm-sum"),
+        Some(waiting_confirm.revision),
+        Some("confirm_summary_ready"),
+    ).unwrap_err();
+    assert!(err.contains("尚未检测到有效摘要"), "{err}");
+    assert_eq!(backend.sends().len(), 1);
+    assert_eq!(runtime.with_repo(|r| r.get(&rec.id)).unwrap().unwrap().revision, waiting_confirm.revision);
+
     // 助手返回摘要后，用户点「我已确认写完」
     let _ = env.store.op_append_message(
         "chatgpt-noworkspace",
@@ -937,12 +1075,38 @@ fn p1_reconcile_not_sent_and_cancel_guard_on_delivery_unknown() {
     assert_eq!(outcome.handoff.phase, HandoffPhase::Completed);
     assert_eq!(backend.sends().len(), 2);
 
-    // 幂等重放 confirm_action 不会在完成后报错
-    let replay = runtime
+    // 发起转移和人工确认不是同一个操作，即使关联同一个转移任务。
+    let error = runtime
         .reconcile_with(&env.store, &env.wait, &rec.id, Some("op-rec-ns-1"), None, Some("mark_delivered"))
-        .unwrap();
-    assert_eq!(replay.status, "replayed");
+        .unwrap_err();
+    assert_eq!(error, "handoff_operation_conflict");
     assert_eq!(backend.sends().len(), 2);
+}
+
+#[test]
+fn p1_manual_delivery_confirmation_replays_its_own_operation_after_completion() {
+    let env = TestEnv::new();
+    env.add_session("kiro-src", "Kiro 源", Some("kiro"), Some(&env.workspace_a), json!({}), &[("user", "task")]);
+    env.add_session("grokbot-tgt", "Bot 目标", Some("grok-bot"), Some(&env.workspace_a), json!({"botAgentId": "ag-1"}), &[]);
+    let backend = FakeBackend::new(vec![DeliveryOutcome::Unknown("bridge_timeout".into())]);
+    let runtime = Runtime::open(&env.root.join("handoff-rec-manual-replay"));
+    runtime.set_backend(backend.clone());
+    let (record, _) = runtime.start_with(
+        &env.store, &env.wait, "op-manual-start", "kiro-src", "grokbot-tgt",
+        HandoffMode::ContextFile, None, false, None, false, None, false,
+    ).unwrap();
+    assert_eq!(record.phase, HandoffPhase::DeliveryUnknown);
+    let confirm = || runtime.reconcile_with(
+        &env.store, &env.wait, &record.id, Some("op-manual-confirm"),
+        Some(record.revision), Some("mark_delivered"),
+    );
+    let first = confirm().unwrap();
+    assert_eq!(first.status, "confirmed_sent");
+    assert_eq!(first.handoff.phase, HandoffPhase::Completed);
+    let replay = confirm().unwrap();
+    assert_eq!(replay.status, "replayed");
+    assert_eq!(replay.handoff.revision, first.handoff.revision);
+    assert_eq!(backend.sends().len(), 1, "receipt replay must not resend");
 }
 
 #[test]
@@ -1276,7 +1440,7 @@ fn p0_create_target_failure_preserves_source_and_recovers_crash() {
     assert_eq!(src_title, "原任务标题");
     assert_eq!(backend.sends().len(), 0);
 
-    // 模拟崩溃前停留在 CreatingTarget → tick_with 收敛为 Failed(target_create_failed=true) 且绝不重复建会话
+    // 普通轮询不能更改活动创建。只有实际重新打开数据库才进行崩溃恢复。
     let mut stuck = runtime
         .with_repo(|repo| repo.get_by_operation("op-create-fail-1"))
         .unwrap()
@@ -1288,7 +1452,13 @@ fn p0_create_target_failure_preserves_source_and_recovers_crash() {
         .with_repo(|repo| repo.update(rev, &mut stuck, Some("sim_crash"), ""))
         .unwrap();
     runtime.tick_with(&env.store, &env.wait);
-    let recovered = runtime.with_repo(|repo| repo.get(&stuck.id)).unwrap().unwrap();
+    let live = runtime.with_repo(|repo| repo.get(&stuck.id)).unwrap().unwrap();
+    assert_eq!(live.phase, HandoffPhase::CreatingTarget);
+    assert_eq!(live.revision, stuck.revision);
+    drop(runtime);
+    let reopened = Runtime::open(&env.root.join("handoff-create-fail"));
+    reopened.set_backend(backend.clone());
+    let recovered = reopened.with_repo(|repo| repo.get(&stuck.id)).unwrap().unwrap();
     assert_eq!(recovered.phase, HandoffPhase::Failed);
     assert!(recovered.target_create_failed);
     assert_eq!(backend.created_specs().len(), 1);

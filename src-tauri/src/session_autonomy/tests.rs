@@ -116,6 +116,38 @@ fn local_recycle_allows_parked_legacy_goals_after_delivery_and_claims_settle() {
 }
 
 #[test]
+fn schedule_history_is_captured_once_after_validation_and_revision_checks() {
+    let f = Fixture::new();
+    let mut repo = f.repo();
+    let draft = scheduled_fixture(&f, "scheduled-history", Some(10_000), None, false);
+    let mut invalid = draft.clone();
+    invalid.interval_ms = Some(1);
+    let forbidden = || panic!("invalid, stale or replayed requests must not capture history");
+    assert!(repo.save_schedule_with_artifacts("save-invalid", 0, &invalid, forbidden).is_err());
+    assert!(repo.save_schedule_with_artifacts("save-stale", 1, &draft, forbidden).is_err());
+    assert!(repo.schedules().unwrap().is_empty());
+
+    // A failed local capture cannot partially register the schedule or consume
+    // the request ID. Retrying once capture is available is safe.
+    assert!(repo.save_schedule_with_artifacts("save", 0, &draft, || Err("fixture_file_error".into())).is_err());
+    assert!(repo.schedules().unwrap().is_empty());
+    let input = f.0.join("schedule-input.json");
+    std::fs::write(&input, b"original input").unwrap();
+    let saved = repo.save_schedule_with_artifacts("save", 0, &draft, || {
+        Ok(vec![capture_artifact(&f.0, &input, "original input")?])
+    }).unwrap();
+    assert_eq!(saved.binding.artifacts.len(), 1);
+    verify_artifacts(&f.0, &saved.binding.artifacts).unwrap();
+    std::fs::write(&input, b"changed conversation").unwrap();
+    assert_eq!(repo.save_schedule_with_artifacts("save", 0, &draft, forbidden).unwrap(), saved);
+    assert!(repo.save_schedule_with_artifacts("edit-stale", 0, &draft, forbidden).is_err());
+    let mut switched = draft.clone();
+    switched.thread_id = "other-thread".into();
+    assert!(repo.save_schedule_with_artifacts("edit-switched", 1, &switched, forbidden).is_err());
+    assert_eq!(repo.schedules().unwrap(), vec![saved]);
+}
+
+#[test]
 fn schedule_time_restart_and_busy_session_never_duplicate_a_goal(){
     let f=Fixture::new();let mut r=f.repo();let draft=scheduled_fixture(&f,"periodic",Some(10_000),Some(60_000),false);
     let saved=r.save_schedule("save",0,&draft).unwrap();assert_eq!(r.save_schedule("save",0,&draft).unwrap(),saved);
@@ -1368,7 +1400,7 @@ fn verification_fixture(script: &str) -> (Fixture, Binding, PathBuf) {
                 "-Command".into(),
                 script.into(),
             ],
-            executable_sha256: Some(file_hash(&exe).unwrap()),
+            executable_sha256: Some(executable_hash(&exe).unwrap()),
             timeout_ms: 5000,
             protected_inputs: vec![ArtifactRef {
                 label: "contract".into(),

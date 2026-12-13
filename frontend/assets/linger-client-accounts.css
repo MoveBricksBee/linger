@@ -163,6 +163,7 @@
 .linger-account-content {
   max-width: 720px;
   margin-inline: auto;
+  container: linger-accounts / inline-size;
 }
 
 .linger-account-page-head { margin-bottom: 20px; }
@@ -391,6 +392,19 @@
 .linger-account-list .linger-account-select { white-space: nowrap; }
 .linger-account-row-actions { display: flex; align-items: center; gap: 4px; }
 .linger-account-row-actions .linger-account-remove { color: var(--accounts-muted); white-space: nowrap; }
+
+/* A drawer can be narrow even on a wide desktop. Do not reserve most of
+   the row for the two buttons at the expense of the account identity. */
+@container linger-accounts (max-width: 320px) {
+  .linger-account-list > li:has(> .linger-account-row-actions) {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 6px 10px;
+  }
+  .linger-account-row-actions {
+    grid-column: 2 / -1;
+    flex-wrap: wrap;
+  }
+}
 .linger-account-select .linger-account-icon { width: 15px; height: 15px; }
 .linger-account-list > .linger-account-empty {
   grid-template-columns: auto minmax(0, 1fr);

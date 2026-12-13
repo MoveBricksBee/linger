@@ -1,23 +1,56 @@
 use super::*;
-pub(super) fn draft(app:&AppHandle,id:String,session:String,title:String,requirement:String,enabled:bool,next:Option<i64>,interval:Option<i64>,events:bool)->Result<ScheduledGoal>{
-    let store=app.state::<Store>();
-    let row=store.read(|d|d.sessions.sessions.iter().find(|s|s.id==session).cloned()).ok_or("会话不存在")?;
-    if !crate::commands::session_is_chatgpt(&store,&session)||!row.workspace_is_authoritative(){return Err("定时执行需要已绑定项目的 ChatGPT 会话".into());}
-    let workspace=Path::new(row.workspace.as_deref().ok_or("会话未绑定项目")?).canonicalize().map_err(|_|"项目目录不存在")?;
-    let thread=row.extra.get("chatgptThreadId").and_then(Value::as_str).filter(|s|!s.is_empty()).ok_or("已有会话尚无原生线程ID")?.to_owned();
+pub(super) fn draft(
+    app: &AppHandle, id: String, session: String, title: String, requirement: String,
+    enabled: bool, next: Option<i64>, interval: Option<i64>, events: bool,
+) -> Result<(ScheduledGoal, Vec<crate::store::Message>)> {
+    let store = app.state::<Store>();
+    let row = store.read(|d| d.sessions.sessions.iter().find(|s| s.id == session).cloned())
+        .ok_or("会话不存在")?;
+    if !crate::commands::session_is_chatgpt(&store, &session) || !row.workspace_is_authoritative() {
+        return Err("定时执行需要已绑定项目的 ChatGPT 会话".into());
+    }
+    let workspace = Path::new(row.workspace.as_deref().ok_or("会话未绑定项目")?)
+        .canonicalize().map_err(|_| "项目目录不存在")?;
+    let thread = row.extra.get("chatgptThreadId").and_then(Value::as_str)
+        .filter(|s| !s.is_empty()).ok_or("已有会话尚无原生线程ID")?.to_owned();
     let quota = crate::quota::chatgpt_execution_identity();
     let owner = chatgpt_owner(&quota).ok_or("无法确认任务账号")?;
-    let state = runtime(app);
-    verify_session_owner(&state, &row, owner)?;
-    Goal::new(&id,owner.account_id,&thread,&requirement)?;
-    let directory=state.directory.join("session-autonomy-inputs");std::fs::create_dir_all(&directory).map_err(|e|e.to_string())?;
-    let input=directory.join(format!("{}.json",crate::store::gen_id("schedule-history")));
-    let bytes=serde_json::to_vec(&json!({"sessionId":session,"threadId":thread,"requirement":requirement,"messages":row.messages})).map_err(|e|e.to_string())?;
-    if bytes.len()>64*1024*1024{return Err("历史与附件超过64MiB".into());}
-    std::fs::write(&input,bytes).map_err(|e|e.to_string())?;
-    let artifact=capture_artifact(&state.directory,&input,"定时任务原需求与会话输入.json");let _=std::fs::remove_file(&input);let artifact=artifact?;
-    let binding=Binding{session_id:session,workspace:workspace.to_string_lossy().into_owned(),permissions:Value::Null,model_options:Value::Null,original_transport:row.extra.get("chatgptTransport").and_then(Value::as_str).unwrap_or("desktop").into(),shared_resources:vec![],outputs:vec![],checks:vec![],artifacts:vec![artifact]};
-    let value=ScheduledGoal{id,revision:0,title,requirement,account_id:owner.account_id.into(),user_id:owner.user_id.map(str::to_owned),thread_id:thread,binding,enabled,archived:false,next_run_at_ms:next,interval_ms:interval,event_enabled:events,pending_events:vec![],run_count:0,missed_runs:0,last_goal_id:None,state:"scheduled".into()};value.validate()?;Ok(value)
+    verify_session_owner(&runtime(app), &row, owner)?;
+    let binding = Binding {
+        session_id: session, workspace: workspace.to_string_lossy().into_owned(),
+        permissions: Value::Null, model_options: Value::Null,
+        original_transport: row.extra.get("chatgptTransport").and_then(Value::as_str)
+            .unwrap_or("desktop").into(),
+        shared_resources: vec![], outputs: vec![], checks: vec![], artifacts: vec![],
+    };
+    let value = ScheduledGoal {
+        id, revision: 0, title, requirement, account_id: owner.account_id.into(),
+        user_id: owner.user_id.map(str::to_owned), thread_id: thread, binding,
+        enabled, archived: false, next_run_at_ms: next, interval_ms: interval,
+        event_enabled: events, pending_events: vec![], run_count: 0, missed_runs: 0,
+        last_goal_id: None, state: "scheduled".into(),
+    };
+    value.validate()?;
+    Ok((value, row.messages))
+}
+
+pub(super) fn capture_history(
+    root: &Path, draft: &ScheduledGoal, messages: &[crate::store::Message],
+) -> Result<ArtifactRef> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec(&json!({
+        "sessionId": draft.binding.session_id, "threadId": draft.thread_id,
+        "requirement": draft.requirement, "messages": messages,
+    })).map_err(|e| e.to_string())?;
+    if bytes.len() > 64 * 1024 * 1024 {
+        return Err("历史与附件超过64MiB".into());
+    }
+    let directory = root.join("session-autonomy-inputs");
+    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    let mut input = tempfile::Builder::new().prefix("schedule-history-").tempfile_in(&directory)
+        .map_err(|e| e.to_string())?;
+    input.write_all(&bytes).map_err(|e| e.to_string())?;
+    capture_artifact(root, input.path(), "定时任务原需求与会话输入.json")
 }
 
 pub(super) fn binding_is_current(store: &Store, schedule: &ScheduledGoal) -> bool {

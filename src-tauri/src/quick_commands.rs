@@ -672,15 +672,19 @@ impl QuickCommands {
                     updated_at,
                     commands,
                 } => {
+                    // The remote base moved even if a newer edit is already
+                    // waiting locally. Keep that edit dirty, but remember the
+                    // confirmed timestamp so reconnect doesn't conflict with
+                    // our own earlier save.
+                    g.last_synced_at = updated_at;
+                    g.transport_fails = 0;
                     if g.writes == writes {
                         g.commands = commands;
                         g.dirty = false;
                         g.hold = false;
-                        g.last_synced_at = updated_at;
-                        g.transport_fails = 0;
                         g.error.clear();
-                        g.save();
                     }
+                    g.save();
                     g.dirty && !g.hold && !g.auth_stopped && g.phase == Phase::Ready
                 }
                 RelayResult::Status(400) => {
@@ -1510,6 +1514,29 @@ mod tests {
         assert_eq!(qc.lock().last_synced_at, 80);
         assert_ne!(qc.lock().last_synced_at, 50);
         assert_eq!(qc.lock().commands[0].text, "第二版");
+    }
+
+    #[test]
+    fn older_put_advances_remote_base_without_overwriting_newer_edit_on_reconnect() {
+        let (qc, relay) = open("stale-put-reconnect", saved(4, "服务器"));
+        relay.push_put(RelayResult::Deferred);
+        relay.push_put(RelayResult::Transport);
+        relay.push_put(RelayResult::Transport);
+        write_cache(&qc, true, 4, "第一版");
+        qc.apply_account("a@b.co", "initial-token");
+        qc.replace_commands(&json!([{ "id": "c_new", "text": "第二版" }]));
+        qc.deliver(saved(50, "第一版"));
+        assert!(qc.lock().dirty);
+        assert_eq!(qc.lock().last_synced_at, 50);
+        assert_eq!(qc.lock().commands[0].text, "第二版");
+
+        relay.push_get(saved(50, "第一版"));
+        relay.push_put(RelayResult::Saved { updated_at: 80, commands: vec![] });
+        qc.apply_account("a@b.co", "fresh-token");
+        assert_eq!(qc.lock().phase, Phase::Ready);
+        assert_eq!(qc.lock().commands[0].text, "第二版");
+        assert_eq!(qc.lock().last_synced_at, 80);
+        assert!(!qc.lock().dirty);
     }
 
     #[test]

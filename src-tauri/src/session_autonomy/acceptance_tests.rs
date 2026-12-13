@@ -15,7 +15,7 @@ pub(super) fn guarded_fixture(directory: &std::path::Path, script: &str) -> Bind
         model_options: serde_json::Value::Null, original_transport: String::new(), shared_resources: vec![],
         outputs: vec![], artifacts: vec![], checks: vec![CheckSpec {
             name: "behavior".into(), argv: vec![node.to_string_lossy().into_owned(), "check.cjs".into()],
-            executable_sha256: Some(file_hash(&node).unwrap()), timeout_ms: 10_000,
+            executable_sha256: Some(executable_hash(&node).unwrap()), timeout_ms: 10_000,
             protected_inputs: vec![ArtifactRef { label: "check".into(), relative_path: "check.cjs".into(), sha256: file_hash(&test_file).unwrap() }],
             node_guard: Some(NodeTestGuard { runner_path: runner.to_string_lossy().into_owned(), runner_sha256: file_hash(&runner).unwrap(), test_file: "check.cjs".into() }),
         }],

@@ -71,6 +71,7 @@
 .lsa-detail-clip { min-height: 0; overflow: hidden; }
 .lsa-detail-content {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   max-height: min(calc(var(--lsa-viewport, 100dvh) * .36), 350px);
   overflow: auto;
@@ -153,7 +154,9 @@
 }
 .lsa-capability-note { margin: 0 0 10px; color: var(--lsa-muted); font-size: 13px; }
 .lsa-delivery { max-height: 136px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 8px; background: var(--lsa-soft); border-radius: 7px; font: inherit; }
-.lsa-schedule { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
+.lsa-schedule { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; min-width: 0; }
+.lsa-schedule + .lsa-schedule { margin-block-start: 8px; }
+.lsa-schedule > span { flex: 1 1 12em; min-width: 0; overflow-wrap: anywhere; }
 .lsa-todo { flex: none; color: var(--linger-ui-warning-text, var(--warn, #985014)); font-size: 11px; white-space: nowrap; }
 .lsa-result-highlight { outline: 2px solid var(--linger-ui-accent, var(--accent, #3259aa)); outline-offset: -2px; }
 @media (max-width: 600px) {

@@ -84,7 +84,7 @@
     const picker = element("div", null, "linger-account-picker");
     const trigger = button(null, () => open ? closeMenu(true) : openMenu(selected), "linger-account-picker-trigger");
     const menu = element("div", null, "linger-account-picker-menu");
-    const scrollArea = surface.closest(".account-sheet-body") || surface;
+    const scrollArea = surface.closest(".account-sheet-body, .linger-ui-drawer__body") || surface;
     let open = false;
     let selected = 0;
     let listeners;
@@ -548,6 +548,16 @@
         detectStatus.textContent = "账号列表已变化，请重新检测。";
       }
       const changedSelection = animateSelection && snapshot?.activeId !== result.activeId;
+      if (detectButton && clientId === "grok-bot") {
+        // Grok Bot's select changes the native login; other clients only
+        // change the default for future sessions. A passive list can show a
+        // selection made elsewhere, but is not a fresh native identity check.
+        if (animateSelection) detectedId = result.activeId;
+        else if (snapshot && snapshot.activeId !== result.activeId) {
+          detectedId = null;
+          if (!detecting) detectStatus.textContent = "默认账号已变化，请重新检测当前登录。";
+        }
+      }
       snapshot = result;
       updateOperations();
       const active = result.accounts.find(account => account.id === result.activeId);
@@ -590,6 +600,7 @@
           const actions = element("div", null, "linger-account-row-actions");
           const remove = button("移除", () => run({ action: "remove", id: account.id }), "linger-account-remove");
           remove.setAttribute("aria-label", "移除账号登记 " + label);
+          remove.dataset.removeAccountId = account.id;
           actions.append(action, remove);
           row.append(icon("user"), name, actions);
         } else {
@@ -602,9 +613,14 @@
         empty.prepend(icon("user"));
         rows.push(empty);
       }
-      const focusedId = list.contains(document.activeElement) ? document.activeElement.dataset.accountId : null;
+      const focus = list.contains(document.activeElement) ? document.activeElement : null;
+      const focusKey = focus?.dataset.removeAccountId != null ? "data-remove-account-id" : "data-account-id";
+      const focusedId = focus?.getAttribute(focusKey);
       list.replaceChildren(...rows);
-      if (focusedId) list.querySelector('[data-account-id="' + CSS.escape(focusedId) + '"]')?.focus({ preventScroll: true });
+      if (focusedId != null) {
+        const replacement = list.querySelector('[' + focusKey + '="' + CSS.escape(focusedId) + '"]');
+        (replacement || list.querySelector(".is-current") || retry).focus({ preventScroll: true });
+      }
       count.textContent = result.accounts.length + " 个";
       automatic.checked = result.automatic === true;
       const waitingForAccount = automatic.checked && !active;
@@ -769,6 +785,9 @@
         }
         if (write) {
           draft = null;
+          // An interrupted Grok Bot select may already have reached the native
+          // app. A recovery list alone cannot validate the old login badge.
+          if (detectButton && clientId === "grok-bot" && action === "select") detectedId = null;
           const connectionFailed = connectionErrors.has(message);
           if (desktop && action === "login" && connectionFailed) {
             // The host may already be running the login. Keep polling if the

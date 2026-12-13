@@ -469,6 +469,32 @@ pub(super) fn handle<G>(
     handle_with(store, client, request, desktop, check, adapter(client))
 }
 
+// A verified native switch and a durable registry write are separate effects.
+fn select_grok_bot_with(
+    state: &mut Registry,
+    id: &str,
+    observe: impl FnOnce(&Profile) -> Result<Identity, String>,
+    save: impl FnOnce(&mut Registry) -> Result<(), String>,
+    read_back: impl FnOnce() -> Result<Registry, String>,
+) -> Result<(), String> {
+    let profile = state.profile(id)?.clone();
+    let next_revision = current::next_revision(state.revision)?;
+    state.select(Client::GrokBot, id)?;
+    verify_identity(Client::GrokBot, &profile, observe(&profile)?)?;
+    // Do not switch back blindly: the write can fail after replacing the file,
+    // and the native app could already be using the verified target account.
+    save(state).map_err(|error| {
+        let recorded = match read_back() {
+            Ok(latest) if latest.revision == next_revision && latest.active_id.as_deref() == Some(id) =>
+                "已读回新的默认账号，但写入持久性未确认",
+            Ok(latest) if latest.revision < next_revision && latest.active_id.as_deref() != Some(id) =>
+                "已登记的默认账号仍未更新",
+            _ => "无法确认已登记的默认账号",
+        };
+        format!("Grok Bot 原生端已确认切换，但账号记录保存失败：{recorded}。请刷新并重新检测后再操作。{error}")
+    })
+}
+
 fn handle_with<G>(
     store: &Store,
     client: Client,
@@ -509,10 +535,13 @@ fn handle_with<G>(
             if current.revision != state.revision {
                 return Err(STALE.into());
             }
-            let profile = current.profile(id)?;
-            verify_identity(client, profile, (adapter.observe)(store, profile)?)?;
-            current.select(client, id)?;
-            current.save(root, client)?;
+            select_grok_bot_with(
+                &mut current,
+                id,
+                |profile| (adapter.observe)(store, profile),
+                |state| state.save(root, client),
+                || read_registry(root, client),
+            )?;
             Ok(current.view(client, Some(adapter)))
         });
     }
@@ -595,6 +624,45 @@ fn handle_with<G>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grok_bot_native_switch_reports_registry_write_split_after_readback() {
+        let fixture = |active: &str, revision| Registry {
+            revision, active_id: Some(active.into()),
+            accounts: ["a", "b"].map(|id| Profile {
+                id: id.into(), directory: None,
+                identity: Identity { key: id.into(), label: id.into() },
+            }).to_vec(),
+            ..Registry::default()
+        };
+        for (observed_disk, text) in [
+            (Ok(fixture("a", 7)), "默认账号仍未更新"),
+            (Ok(fixture("b", 8)), "写入持久性未确认"),
+            (Err("read failure".into()), "无法确认已登记的默认账号"),
+        ] {
+            let mut registry = fixture("a", 7);
+            let observed = std::cell::Cell::new(0);
+            let error = select_grok_bot_with(
+                &mut registry, "b",
+                |profile| {
+                    observed.set(observed.get() + 1);
+                    assert_eq!(profile.id, "b");
+                    Ok(profile.identity.clone())
+                },
+                |_| Err("fixture write failure".into()),
+                || observed_disk,
+            ).unwrap_err();
+            assert_eq!(observed.get(), 1, "no unsafe retry or native rollback");
+            assert!(error.contains("原生端已确认切换"));
+            assert!(error.contains(text), "{error}");
+        }
+        let mut overflow = fixture("a", u64::MAX);
+        assert!(select_grok_bot_with(
+            &mut overflow, "b",
+            |_| panic!("invalid revision must not change the native account"),
+            |_| unreachable!(), || unreachable!(),
+        ).is_err());
+    }
 
     #[test]
     fn client_account_current_registry_requires_fresh_identity_and_honors_removal() {

@@ -304,6 +304,7 @@ pub(super) fn stop(app: &AppHandle, a: &StepAttempt) -> Result<Value> {
     {
         return Err("Cursor 当前轮次与待停止的步骤不一致".into());
     }
+    let scope = wait.stop_scope(session);
     let bridge = app.state::<LingerBridge>();
     let (client, _) = cursor_status(
         &bridge,
@@ -316,8 +317,17 @@ pub(super) fn stop(app: &AppHandle, a: &StepAttempt) -> Result<Value> {
         json!({"composerId":session}),
         Some(Duration::from_secs(5)),
     )?;
-    wait.abort_session_waits(session);
-    wait.end_replying(session);
+    complete_cursor_stop(&wait, session, &scope, result)
+}
+
+fn complete_cursor_stop(
+    wait: &WaitState, session: &str, scope: &crate::wait::StopScope, result: Value,
+) -> Result<Value> {
+    if result["ok"] != true {
+        return Err("Cursor 未确认中止，已保留等待状态".into());
+    }
+    wait.abort_scoped_waits(session, scope)
+        .ok_or("Cursor 中止期间会话已变化，已保留新回合状态")?;
     Ok(result)
 }
 
@@ -404,5 +414,41 @@ pub(super) fn watch(app: &AppHandle, run: &WorkflowRun, a: &StepAttempt) -> Resu
                 Some((!snapshot.working, exchange(&a.prompt, user, answer)))
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wait::WaitRequest;
+
+    fn enqueue(wait: &WaitState, session: &str, request: &str) {
+        wait.enqueue(WaitRequest {
+            request_id: request.into(), session_id: session.into(),
+            composer_id: Some(session.into()), message: "fixture".into(), prompt: "fixture".into(),
+            title: None, followups: vec![], images: vec![], deadline_ms: 0, progress_total_ms: 0,
+            mcp_client: None, grok_session_id: None, tool_call_id: None,
+            execution_report: None, decision: None,
+        }, None, None);
+    }
+
+    #[test]
+    fn cursor_workflow_stop_requires_confirmation_and_preserves_new_waits() {
+        let wait = WaitState::default();
+        let session = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let other = "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee";
+        enqueue(&wait, session, "old");
+        enqueue(&wait, other, "other");
+        let original = wait.stop_scope(session);
+        assert!(complete_cursor_stop(&wait, session, &original, json!({"ok":false})).is_err());
+        assert!(complete_cursor_stop(&wait, session, &original, Value::Null).is_err());
+        assert_eq!(wait.pending_request_ids(session), ["old"]);
+        enqueue(&wait, session, "new");
+        assert!(complete_cursor_stop(&wait, session, &original, json!({"ok":true})).is_err());
+        assert!(wait.pending_request_ids(session).contains(&"new".into()));
+        let current = wait.stop_scope(session);
+        assert!(complete_cursor_stop(&wait, session, &current, json!({"ok":true})).is_ok());
+        assert!(wait.pending_request_ids(session).is_empty());
+        assert_eq!(wait.pending_request_ids(other), ["other"]);
     }
 }
