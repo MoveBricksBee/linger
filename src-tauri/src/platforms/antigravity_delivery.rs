@@ -472,7 +472,13 @@ pub(crate) fn recover_workflow_mcp(
     wait.retire_consumed_wait(session, request);
     // Use the attempt's original send timestamp when reconstructing history.
     let turn = turn.clone();
-    delivery.commit_acceptance(crate::wait::markdown_body_with_images(prompt, &[]), Some(turn), None, None)?;
+    delivery.commit_acceptance(
+        crate::wait::markdown_body_with_images(prompt, &[]),
+        Some(prompt),
+        Some(turn),
+        None,
+        None,
+    )?;
     Ok(true)
 }
 
@@ -607,12 +613,13 @@ impl<'a> Delivery<'a> {
         let Stage::Mcp { turn, .. } = &self.entry.stage else {
             return Err(UNKNOWN.into());
         };
-        self.commit_acceptance(body, turn.clone(), None, Some(history))
+        self.commit_acceptance(body, None, turn.clone(), None, Some(history))
     }
 
     fn commit_acceptance(
         &mut self,
         body: String,
+        title_text: Option<&str>,
         native_turn: Option<AcceptedTurn>,
         missing_display: Option<ImageDisplay>,
         history: Option<&HistoryAnchor>,
@@ -714,13 +721,15 @@ impl<'a> Delivery<'a> {
                             .insert("sessionFixedReplyUsed".into(), json!(true));
                     }
                     if let Some(index) = *index {
-                        let mut message = message.clone();
+                        let mut inserted = message.clone();
                         if legacy_native && original_start.is_none() {
                             if let Some(later) = row.messages.get(index) {
-                                message.ts = later.ts.saturating_sub(1);
+                                inserted.ts = later.ts.saturating_sub(1);
                             }
                         }
-                        row.messages.insert(index, message);
+                        row.messages.insert(index, inserted);
+                        let opening = title_text.unwrap_or(message.body.as_str());
+                        store::apply_opening_title_from_send(row, opening);
                     }
                     if cap > 0 && row.messages.len() > cap {
                         row.messages.drain(..row.messages.len() - cap);
@@ -773,6 +782,7 @@ impl<'a> Delivery<'a> {
         ) {
             return Ok(false);
         }
+        let title_override = attempt.display.as_ref().map(|display| display.text.clone());
         let (body, missing_display) = match attempt.display {
             Some(display) => {
                 let body = images
@@ -800,6 +810,7 @@ impl<'a> Delivery<'a> {
         };
         self.commit_acceptance(
             body,
+            title_override.as_deref(),
             Some(AcceptedTurn { thread, cursor, account: Some(attempt.account),
                 stop_token: Some(attempt.token), page_input: attempt.input_witness.and_then(|witness| witness.input),
                 log_input: Some(identity), verified_mcp_input: false, continued_after: None }),
@@ -1094,7 +1105,7 @@ mod tests {
         store.op_append_message(SESSION, "user".into(), "new manual input".into(), false).unwrap();
         let path = root.join("native.log");
         std::fs::write(&path, b"{\"type\":\"USER_INPUT\",\"content\":\"workflow input\"}\n").unwrap();
-        delivery.commit_acceptance("workflow input".into(), Some(AcceptedTurn {
+        delivery.commit_acceptance("workflow input".into(), None, Some(AcceptedTurn {
             thread: "native-thread".into(), cursor: transcript::checkpoint(&path).unwrap(),
             account: Some("native-account".into()), stop_token: None, page_input: None,
             log_input: None, verified_mcp_input: false, continued_after: None,
@@ -1128,6 +1139,7 @@ mod tests {
         attempt
             .commit_acceptance(
                 "图片已发送，预览待恢复".into(),
+                Some(""),
                 None,
                 Some(old_display),
                 Some(&history),
@@ -1209,6 +1221,56 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("continue"));
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn commit_acceptance_updates_provisional_opening_title_and_skips_image_placeholder() {
+        let root = std::env::temp_dir().join(store::gen_id(&format!(
+            "antigravity-title-{}-",
+            std::process::id()
+        )));
+        std::fs::create_dir(&root).unwrap();
+        let store = Store::load(root.clone());
+
+        store.op_upsert_empty_session(SESSION).unwrap();
+        store.op_set_provisional_title(SESSION, "linger".into()).unwrap();
+        let mut delivery = Delivery::new(&store, SESSION, "open-1", "修复侧栏会话标题", &[]).unwrap();
+        delivery
+            .commit_acceptance(
+                "修复侧栏会话标题".into(),
+                None,
+                None,
+                None,
+                Some(&HistoryAnchor::capture(&store, SESSION)),
+            )
+            .unwrap();
+        store.read(|data| {
+            let row = data.sessions.sessions.iter().find(|s| s.id == SESSION).unwrap();
+            assert_eq!(row.title, "修复侧栏会话标题");
+            assert!(row.title_provisional);
+        });
+
+        let image_only = "antigravity-draft-image-only";
+        store.op_upsert_empty_session(image_only).unwrap();
+        store.op_set_provisional_title(image_only, "linger".into()).unwrap();
+        let mut img_delivery = Delivery::new(&store, image_only, "img-1", "", &[]).unwrap();
+        img_delivery
+            .commit_acceptance(
+                "图片已发送，预览待恢复".into(),
+                Some(""),
+                None,
+                None,
+                Some(&HistoryAnchor::capture(&store, image_only)),
+            )
+            .unwrap();
+        store.read(|data| {
+            let row = data.sessions.sessions.iter().find(|s| s.id == image_only).unwrap();
+            assert_eq!(row.title, "linger", "image-only preview note must not become title");
+            assert!(row.title_provisional);
+        });
+
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

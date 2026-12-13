@@ -2,10 +2,17 @@
 (() => {
   const visible = node => !!node && node.getBoundingClientRect().width > 0 && node.getBoundingClientRect().height > 0;
   const editor = () => Array.from(document.querySelectorAll('[contenteditable="true"]')).find(visible);
-  // Sidebar rows also expose Stop for background conversations/MCP waits.
-  // Only controls in the current conversation can hold its composer busy.
-  const busy = () => Array.from(document.querySelectorAll('button[aria-label="Stop execution"]'))
-    .some(node => visible(node) && !node.closest('[data-testid="conversation-row-sidebar"], [data-testid="conversation-list-sidebar"]'));
+  // Scope the control to the composer, not another conversation in the sidebar.
+  const stopButtons = root => [...new Set([
+    ...root.querySelectorAll('button[data-testid="input-cancel-button"]'),
+    ...root.querySelectorAll('button[aria-label="Stop execution"]'),
+  ])];
+  const inComposer = node => !node.closest('[data-testid="conversation-row-sidebar"], [data-testid="conversation-list-sidebar"]');
+  const busy = () => stopButtons(document).some(node => visible(node) && inComposer(node));
+  const stopControls = root => stopButtons(root).filter(node =>
+    visible(node) && inComposer(node) && !node.matches(':disabled, [aria-disabled="true"]') &&
+    !node.closest('[inert], [aria-hidden="true"]') &&
+    (typeof getComputedStyle !== 'function' || getComputedStyle(node).visibility === 'visible'));
   const thread = () => /^\/c\/([a-f0-9-]{36})(?:\/|$)/i.exec(location.pathname)?.[1] || '';
   const stopIntent = Symbol.for('linger.antigravity.stop');
   const stopInspection = Symbol.for('linger.antigravity.stopInspection');
@@ -77,15 +84,22 @@
     const views = conversationViews();
     if (views.length !== 1) return null;
     const view = views[0];
-    const controls = Array.from(view.querySelectorAll('button[aria-label="Stop execution"]')).filter(node =>
-      visible(node) && !node.matches(':disabled, [aria-disabled="true"]') &&
-      !node.closest('[inert], [aria-hidden="true"], [data-testid="conversation-row-sidebar"], [data-testid="conversation-list-sidebar"]') &&
-      (typeof getComputedStyle !== 'function' || getComputedStyle(node).visibility === 'visible'));
+    const controls = stopControls(view);
     const users = userMessages(view);
     if (typeof lastInput !== 'string' || !users.length ||
         (users.at(-1).innerText || '').trim() !== lastInput.trim()) return null;
     return { account, threadId, view, users, nativeInput: renderedInput(users.at(-1), threadId),
       control: controls.length === 1 ? controls[0] : null, busy: busy() };
+  };
+  const stopLegacy = ({ threadId, expectedClientAccount }) => {
+    if (!threadId || thread() !== threadId ||
+        (expectedClientAccount && accountIdentity()?.key !== expectedClientAccount)) return false;
+    const views = conversationViews();
+    if (views.length !== 1) return false;
+    const controls = stopControls(views[0]);
+    if (controls.length !== 1) return false;
+    controls[0].click();
+    return true;
   };
   const stopView = (current, token) => ({ ...current, token, texts: current.users.map(row => row.innerText) });
   const sameStopContext = (saved, current) => saved && current &&
@@ -534,6 +548,6 @@
     return intents.delete(target.token);
   };
   return { status, accountIdentity, models, quota, selectModel, projects, projectIdsForWorkspace,
-    prepare, navigate, prepared, accepted, send, sendFailure, captureStopTarget, armStop, stopArmed, stoppedView,
+    prepare, navigate, prepared, accepted, send, sendFailure, stopLegacy, captureStopTarget, armStop, stopArmed, stoppedView,
     armDelivery, sendTracked, observeDelivery, invalidateUnclickedDelivery, forgetDelivery };
 })()

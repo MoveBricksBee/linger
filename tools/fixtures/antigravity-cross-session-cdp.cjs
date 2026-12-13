@@ -199,12 +199,13 @@ function refresh(){
   const model={__reactFiberFixture:{memoizedProps:{modelOptions:[modelRow],selectedModel:modelRow,
    userStatus:c.account ? {userId:c.account,email:c.account+'@example.invalid'} : undefined,setSelectedModel(){}},
    dependencies:{firstContext:{memoizedValue:{core:{cloudCodeService}}}}}};
+  const composerStopSelector=c.modernStop?'button[data-testid="input-cancel-button"]':'button[aria-label="Stop execution"]';
   const view=page.view=Object.assign(prior?.view||{},{getBoundingClientRect:visible,querySelectorAll:s=>s==='[data-testid="user-message-content"]'?page.users:
-   s==='button[aria-label="Stop execution"]'&&page.busy()&&!c.sidebarOnly?[stop]:[]});
+   s===composerStopSelector&&page.busy()&&!c.sidebarOnly?[stop]:[]});
   const document=page.document=Object.assign(prior?.document||{},{activeElement:null,body:{get innerText(){return page.body;}},
-   querySelector:s=>(c.workflow||c.account)&&s==='button[aria-label^="Select model"]'?model:s==='[data-testid="input-box-notification-card"]'&&page.quota?{innerText:'Insufficient AI Credits',getBoundingClientRect:visible}:s==='[data-testid="conversation-list-sidebar"]'?sidebar:s==='button[aria-label="Send message"]'?send:s==='button[aria-label="Stop execution"]'&&page.busy()?stop:null,
+   querySelector:s=>(c.workflow||c.account)&&s==='button[aria-label^="Select model"]'?model:s==='[data-testid="input-box-notification-card"]'&&page.quota?{innerText:'Insufficient AI Credits',getBoundingClientRect:visible}:s==='[data-testid="conversation-list-sidebar"]'?sidebar:s==='button[aria-label="Send message"]'?send:s===composerStopSelector&&page.busy()&&!c.sidebarOnly?stop:null,
    querySelectorAll:s=>s==='[contenteditable="true"]'?[input]:s==='[data-testid="conversation-view"]'&&location.pathname!=='/'?[view]:
-    s==='button[aria-label="Stop execution"]'?[sidebarStop,...(page.busy()&&!c.sidebarOnly?[stop]:[])]:s==='a[href]'?[link('/c/'+c.target),link('/?section=project')]:s==='[data-testid="conversation-view"] [data-testid="user-message-content"]'&&page.body?[{innerText:page.body}]:[]});
+    s==='button[aria-label="Stop execution"]'||s===composerStopSelector?[...(s==='button[aria-label="Stop execution"]'?[sidebarStop]:[]),...(s===composerStopSelector&&page.busy()&&!c.sidebarOnly?[stop]:[])]:s==='a[href]'?[link('/c/'+c.target),link('/?section=project')]:s==='[data-testid="conversation-view"] [data-testid="user-message-content"]'&&page.body?[{innerText:page.body}]:[]});
   const storage=tabStorage.get(id)??new Map();
   tabStorage.set(id,storage);
   page.lifecycle=prior?.lifecycle??new Map();

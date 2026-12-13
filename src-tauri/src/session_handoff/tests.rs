@@ -118,6 +118,9 @@ struct FakeBackend {
     outcomes: Mutex<VecDeque<DeliveryOutcome>>,
     reconciles: Mutex<VecDeque<ReconcileCheck>>,
     closed: Mutex<Vec<String>>,
+    created_specs: Mutex<Vec<TargetCreateSpec>>,
+    create_outcomes: Mutex<VecDeque<Result<CreatedTarget>>>,
+    next_created_seq: Mutex<usize>,
 }
 
 impl FakeBackend {
@@ -127,7 +130,18 @@ impl FakeBackend {
             outcomes: Mutex::new(outcomes.into()),
             reconciles: Mutex::new(VecDeque::new()),
             closed: Mutex::new(Vec::new()),
+            created_specs: Mutex::new(Vec::new()),
+            create_outcomes: Mutex::new(VecDeque::new()),
+            next_created_seq: Mutex::new(1),
         })
+    }
+
+    fn push_create_outcome(&self, outcome: Result<CreatedTarget>) {
+        self.create_outcomes.lock().unwrap().push_back(outcome);
+    }
+
+    fn created_specs(&self) -> Vec<TargetCreateSpec> {
+        self.created_specs.lock().unwrap().clone()
     }
 
     fn push_reconcile(&self, check: ReconcileCheck) {
@@ -205,6 +219,60 @@ impl DeliveryBackend for FakeBackend {
             wait.clear_session(&record.source_id, true);
         }
         Ok(())
+    }
+
+    fn create_target_session(
+        &self,
+        store: &Store,
+        _wait: &WaitState,
+        spec: &TargetCreateSpec,
+    ) -> Result<CreatedTarget> {
+        self.created_specs.lock().unwrap().push(spec.clone());
+        let outcome = self.create_outcomes.lock().unwrap().pop_front().unwrap_or_else(|| {
+            let mut seq = self.next_created_seq.lock().unwrap();
+            let id_num = *seq;
+            *seq += 1;
+            let sid = match spec.engine.as_str() {
+                "cursor" => format!("00000000-0000-4000-8000-{id_num:012}"),
+                "grok-bot" => format!("grokbot-created-{id_num}"),
+                other => format!("{other}-created-{id_num}"),
+            };
+            Ok(CreatedTarget {
+                session_id: sid,
+                title: format!("{} 新建草稿", engine_label(&spec.engine, spec.is_silent_chatgpt())),
+                engine: spec.engine.clone(),
+                workspace: spec.workspace.clone(),
+            })
+        })?;
+
+        let mut extra = serde_json::Map::new();
+        extra.insert("platform".into(), json!(outcome.engine));
+        if spec.is_silent_chatgpt() {
+            extra.insert("chatgptTransport".into(), json!("silent"));
+        }
+        if let Some(ref aid) = spec.agent_id {
+            extra.insert(crate::platforms::grok_bot::EXTRA_BOT_AGENT_ID.into(), json!(aid));
+        }
+        let session = Session {
+            id: outcome.session_id.clone(),
+            title: outcome.title.clone(),
+            pinned: false,
+            pin_origin: None,
+            workspace: outcome.workspace.clone(),
+            workspace_source: outcome.workspace.as_ref().map(|_| "authoritative".into()),
+            payload: None,
+            messages: Vec::new(),
+            title_provisional: true,
+            seed_pending_since: None,
+            extra,
+        };
+        store
+            .mutate_sessions(|data| {
+                data.sessions.retain(|s| s.id != session.id);
+                data.sessions.push(session);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(outcome)
     }
 }
 
@@ -875,4 +943,353 @@ fn p1_reconcile_not_sent_and_cancel_guard_on_delivery_unknown() {
         .unwrap();
     assert_eq!(replay.status, "replayed");
     assert_eq!(backend.sends().len(), 2);
+}
+
+#[test]
+fn p0_preview_new_clients_and_workspace_validation() {
+    let env = TestEnv::new();
+    let ws_a = env.workspace_a.clone();
+    let ws_b = env.workspace_b.clone();
+    env.add_session(
+        "chatgpt-only-src",
+        "唯一源会话",
+        Some("chatgpt"),
+        Some(&ws_a),
+        json!({"pageThreadId": "t-only"}),
+        &[("user", "分析需求"), ("assistant", "已完成方案")],
+    );
+
+    let mut create_env = CreateEnvironment::default();
+    create_env.cursor_online_workspaces = vec![normalize_path_str(&ws_b.to_string_lossy())];
+    create_env.grok_bot_agents = vec![("ag-free".into(), "研发助手".into())];
+    create_env.installations.insert(
+        "kiro".into(),
+        ClientInstallStatus {
+            installed: false,
+            detail: Some("未安装 kiro-cli".into()),
+        },
+    );
+    create_env.installations.insert(
+        "kiro-ide".into(),
+        ClientInstallStatus {
+            installed: true,
+            detail: None,
+        },
+    );
+
+    let runtime = Runtime::open(&env.root.join("handoff-new-preview"));
+    // 无任何其他已有会话时，默认自动切到 CreateNew 模式，并列出全部 7 个客户端
+    let preview = runtime
+        .preview_with_env(
+            &env.store,
+            &env.wait,
+            "chatgpt-only-src",
+            None,
+            None,
+            None,
+            Some(HandoffMode::NativeArchive),
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+            &create_env,
+        )
+        .unwrap();
+
+    assert_eq!(preview.target_mode, HandoffTargetMode::CreateNew);
+    let ids: Vec<&str> = preview.new_clients.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["chatgpt", "cursor", "grok", "grok-bot", "claude", "antigravity", "kiro"]
+    );
+    assert!(preview.selected_create_available);
+    assert!(!preview.preview_prompt.is_empty());
+
+    // Cursor 在 ws_a（未打开 Cursor 窗口）上不可用，但切换到 ws_b（已打开窗口）即可用
+    let cursor_on_a = preview.new_clients.iter().find(|c| c.id == "cursor").unwrap();
+    assert!(!cursor_on_a.available);
+    assert!(cursor_on_a.unavailable_reason.as_deref().unwrap().contains("Cursor 窗口"));
+
+    let cursor_preview_b = runtime
+        .preview_with_env(
+            &env.store,
+            &env.wait,
+            "chatgpt-only-src",
+            None,
+            Some(HandoffTargetMode::CreateNew),
+            Some(TargetCreateSpec {
+                engine: "cursor".into(),
+                workspace: Some(normalize_path_str(&ws_b.to_string_lossy())),
+                ..Default::default()
+            }),
+            Some(HandoffMode::NativeArchive),
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+            &create_env,
+        )
+        .unwrap();
+    assert!(cursor_preview_b.selected_create_available);
+    assert!(cursor_preview_b.preview_prompt.contains("wait_for_user_input"));
+
+    // Kiro CLI 未安装时自动回退默认形态到 Kiro IDE
+    let kiro = preview.new_clients.iter().find(|c| c.id == "kiro").unwrap();
+    assert!(kiro.available);
+    assert_eq!(kiro.default_engine, "kiro-ide");
+
+    // Grok Bot 有未建会话的 Agent 时可用
+    let bot = preview.new_clients.iter().find(|c| c.id == "grok-bot").unwrap();
+    assert!(bot.available);
+    assert_eq!(bot.agents.len(), 1);
+    assert!(!bot.agents[0].has_existing_session);
+}
+
+#[test]
+fn p0_start_create_new_offline_idempotent_and_inherits_title() {
+    let env = TestEnv::new();
+    let ws_a = env.workspace_a.clone();
+    env.add_session(
+        "chatgpt-src-create",
+        "支付重构任务",
+        Some("chatgpt"),
+        Some(&ws_a),
+        json!({"pageThreadId": "t-pay"}),
+        &[("user", "梳理支付状态机"), ("assistant", "已完成状态机整理")],
+    );
+
+    let backend = FakeBackend::new(vec![DeliveryOutcome::Accepted]);
+    let runtime = Runtime::open(&env.root.join("handoff-create-offline"));
+    runtime.set_backend(backend.clone());
+    let create_env = CreateEnvironment::default();
+
+    let spec = TargetCreateSpec {
+        engine: "claude".into(),
+        workspace: Some(normalize_path_str(&ws_a.to_string_lossy())),
+        model: Some("claude-sonnet".into()),
+        mode: Some("default".into()),
+        ..Default::default()
+    };
+
+    let (rec, created) = runtime
+        .start_with_create(
+            &env.store,
+            &env.wait,
+            "op-create-offline-1",
+            "chatgpt-src-create",
+            HandoffTargetMode::CreateNew,
+            None,
+            Some(spec.clone()),
+            HandoffMode::NativeArchive,
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+            &create_env,
+        )
+        .unwrap();
+
+    assert!(created);
+    assert_eq!(rec.phase, HandoffPhase::Completed);
+    assert_eq!(rec.target_mode, HandoffTargetMode::CreateNew);
+    assert!(rec.target_created);
+    assert_eq!(rec.target_engine, "claude");
+    assert_eq!(rec.target_id, "claude-created-1");
+    assert_eq!(backend.created_specs().len(), 1);
+    assert_eq!(backend.created_specs()[0].model.as_deref(), Some("claude-sonnet"));
+    assert_eq!(backend.sends().len(), 1);
+    assert_eq!(backend.sends()[0].0, "claude-created-1");
+
+    // 标题交接：新会话继承源标题，源会话追加「（已转移）」
+    let (src_title, tgt_title) = env.store.read(|d| {
+        (
+            d.sessions.sessions.iter().find(|s| s.id == "chatgpt-src-create").unwrap().title.clone(),
+            d.sessions.sessions.iter().find(|s| s.id == "claude-created-1").unwrap().title.clone(),
+        )
+    });
+    assert_eq!(tgt_title, "支付重构任务");
+    assert_eq!(src_title, "支付重构任务（已转移）");
+
+    // 相同 operationId 重放：绝不重复建会话，也不重复投递
+    let (replay, replay_created) = runtime
+        .start_with_create(
+            &env.store,
+            &env.wait,
+            "op-create-offline-1",
+            "chatgpt-src-create",
+            HandoffTargetMode::CreateNew,
+            None,
+            Some(spec),
+            HandoffMode::NativeArchive,
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+            &create_env,
+        )
+        .unwrap();
+    assert!(!replay_created);
+    assert_eq!(replay.id, rec.id);
+    assert_eq!(backend.created_specs().len(), 1);
+    assert_eq!(backend.sends().len(), 1);
+}
+
+#[test]
+fn p0_summarize_lazy_create_target_and_retry_after_failure() {
+    let env = TestEnv::new();
+    let ws_a = env.workspace_a.clone();
+    env.add_session(
+        "claude-src-sum",
+        "架构评审",
+        Some("claude"),
+        Some(&ws_a),
+        json!({}),
+        &[("user", "请评审设计"), ("assistant", "给出三条建议")],
+    );
+
+    // 第一次投递给源会话写摘要成功；新建目标第一次失败、第二次成功；投递给新目标成功。
+    let backend = FakeBackend::new(vec![DeliveryOutcome::Accepted, DeliveryOutcome::Accepted]);
+    backend.push_create_outcome(Err("目标客户端暂时未响应".into()));
+    let runtime = Runtime::open(&env.root.join("handoff-create-summary"));
+    runtime.set_backend(backend.clone());
+    let create_env = CreateEnvironment::default();
+
+    let (rec, _) = runtime
+        .start_with_create(
+            &env.store,
+            &env.wait,
+            "op-create-sum-1",
+            "claude-src-sum",
+            HandoffTargetMode::CreateNew,
+            None,
+            Some(TargetCreateSpec {
+                engine: "antigravity".into(),
+                workspace: Some(normalize_path_str(&ws_a.to_string_lossy())),
+                ..Default::default()
+            }),
+            HandoffMode::ContextFileSummarize,
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+            &create_env,
+        )
+        .unwrap();
+
+    // 摘要进行中时，不应提前创建空白目标会话
+    assert_eq!(rec.phase, HandoffPhase::SummaryRequested);
+    assert!(rec.target_id.is_empty());
+    assert_eq!(backend.created_specs().len(), 0);
+
+    // 模拟源助手写完摘要文件并结束本轮 → 触发延迟创建目标会话，但本次创建失败
+    let summary_path = rec.summary_path.clone().unwrap();
+    fs::write(&summary_path, "# 架构评审摘要\n\n- 已确认三项核心结论\n").unwrap();
+    runtime.on_turn_signal_with(&env.store, &env.wait, "claude-src-sum", None);
+
+    let after_fail = runtime.with_repo(|repo| repo.get(&rec.id)).unwrap().unwrap();
+    assert_eq!(after_fail.phase, HandoffPhase::Failed);
+    assert!(after_fail.target_create_failed);
+    assert!(after_fail.target_id.is_empty());
+    assert_eq!(backend.created_specs().len(), 1);
+    // 源会话尚未关闭
+    assert!(!after_fail.source_closed);
+
+    // 用户排查后点击「重试创建目标会话」→ 无需重写摘要，直接新建并完成投递
+    let retry = runtime
+        .reconcile_with(
+            &env.store,
+            &env.wait,
+            &rec.id,
+            Some("op-retry-create-1"),
+            Some(after_fail.revision),
+            Some("retry_create_target"),
+        )
+        .unwrap();
+    assert_eq!(retry.status, "target_created");
+    assert_eq!(retry.handoff.phase, HandoffPhase::Completed);
+    assert!(retry.handoff.target_created);
+    assert_eq!(retry.handoff.target_id, "antigravity-created-1");
+    assert_eq!(backend.created_specs().len(), 2);
+    assert_eq!(backend.sends().len(), 2);
+    assert_eq!(backend.sends()[1].0, "antigravity-created-1");
+}
+
+#[test]
+fn p0_create_target_failure_preserves_source_and_recovers_crash() {
+    let env = TestEnv::new();
+    let ws_a = env.workspace_a.clone();
+    env.add_session(
+        "grok-src-fail",
+        "原任务标题",
+        Some("grok"),
+        Some(&ws_a),
+        json!({}),
+        &[("user", "开始排查")],
+    );
+
+    let backend = FakeBackend::new(vec![]);
+    backend.push_create_outcome(Err("目标进程启动失败".into()));
+    let runtime = Runtime::open(&env.root.join("handoff-create-fail"));
+    runtime.set_backend(backend.clone());
+    let create_env = CreateEnvironment::default();
+
+    let err = runtime
+        .start_with_create(
+            &env.store,
+            &env.wait,
+            "op-create-fail-1",
+            "grok-src-fail",
+            HandoffTargetMode::CreateNew,
+            None,
+            Some(TargetCreateSpec {
+                engine: "chatgpt".into(),
+                workspace: Some(normalize_path_str(&ws_a.to_string_lossy())),
+                transport: Some("silent".into()),
+                ..Default::default()
+            }),
+            HandoffMode::ContextFile,
+            None,
+            false,
+            None,
+            false,
+            None,
+            false,
+            &create_env,
+        )
+        .unwrap_err();
+    assert!(err.contains("目标进程启动失败"));
+
+    // 源会话标题不受影响，也未被关闭
+    let src_title = env
+        .store
+        .read(|d| d.sessions.sessions.iter().find(|s| s.id == "grok-src-fail").unwrap().title.clone());
+    assert_eq!(src_title, "原任务标题");
+    assert_eq!(backend.sends().len(), 0);
+
+    // 模拟崩溃前停留在 CreatingTarget → tick_with 收敛为 Failed(target_create_failed=true) 且绝不重复建会话
+    let mut stuck = runtime
+        .with_repo(|repo| repo.get_by_operation("op-create-fail-1"))
+        .unwrap()
+        .unwrap();
+    let rev = stuck.revision;
+    stuck.phase = HandoffPhase::CreatingTarget;
+    stuck.target_create_failed = false;
+    let stuck = runtime
+        .with_repo(|repo| repo.update(rev, &mut stuck, Some("sim_crash"), ""))
+        .unwrap();
+    runtime.tick_with(&env.store, &env.wait);
+    let recovered = runtime.with_repo(|repo| repo.get(&stuck.id)).unwrap().unwrap();
+    assert_eq!(recovered.phase, HandoffPhase::Failed);
+    assert!(recovered.target_create_failed);
+    assert_eq!(backend.created_specs().len(), 1);
 }

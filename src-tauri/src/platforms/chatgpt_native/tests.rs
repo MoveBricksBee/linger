@@ -41,6 +41,18 @@ fn client_account_binding_requires_both_native_identity_fields() {
 }
 
 #[test]
+fn bound_model_catalog_distinguishes_profile_sign_out_from_other_failures() {
+    for error in [super::super::chatgpt_auth::SIGNED_OUT, super::super::chatgpt_models::SIGNED_OUT] {
+        let message = bound_profile_model_error(error.into());
+        assert!(message.contains("静默后台所选的 Codex 账号"));
+        assert!(message.contains("客户端账号"));
+    }
+    for error in [super::super::chatgpt_models::ACCOUNT_CHANGED, "只读原生检查超时"] {
+        assert_eq!(bound_profile_model_error(error.into()), error);
+    }
+}
+
+#[test]
 fn chatgpt_compose_catalog_scope_tracks_bound_login() {
     let (root, store) = fixture_store("compose-catalog-scope");
     crate::client_accounts::seed_phone_route_registry(&store);

@@ -54,7 +54,7 @@ async function check(mode){
     }
     if(binary){
       assert.equal(process.platform,'darwin','Native route fixture currently targets macOS');
-      renderer=await require('./fixtures/chatgpt-stop-renderer.cjs')(mode,thread);
+      renderer=await require('./fixtures/chatgpt-stop-renderer.cjs')(mode,thread,root);
       const profile=path.join(root,'profile'),bundle=path.join(root,'Fixture.app/Contents');
       fs.mkdirSync(profile);fs.mkdirSync(path.join(bundle,'MacOS'),{recursive:true});fs.mkdirSync(path.join(bundle,'Resources/cua_node/bin'),{recursive:true});
       const desktop=path.join(bundle,'MacOS/ChatGPT');fs.writeFileSync(desktop,'fixture');fs.symlinkSync(process.execPath,path.join(bundle,'Resources/cua_node/bin/node'));
@@ -73,18 +73,21 @@ async function check(mode){
       const api=async(op,body)=>{const response=await fetch(origin+op,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+ready.token,'Content-Type':'application/json'},body:body&&JSON.stringify(body),signal:AbortSignal.timeout(12000)});return{status:response.status,value:await response.json()};};
       const before=await api('/chatgpt/state');assert.equal(before.value.waitSnapshot.sessionRuntimeStatuses[sid]?.status,'waitingUser');
       let response;
-      if(mode==='phone'||mode==='renderer-missing-phone'||mode.startsWith('renderer-unloaded-')){
+      if(mode==='phone'||mode.endsWith('-phone')||mode.startsWith('renderer-unloaded-')){
         const r=await fetch('http://127.0.0.1:'+ready.mobilePort+'/api/stop?k='+encodeURIComponent(ready.token),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionId:sid}),signal:AbortSignal.timeout(12000)});response={status:r.status,value:await r.json()};
       }else response=await api('/chatgpt',{op:'stop',sessionId:sid});
       const after=await api('/chatgpt/state');
-      if(['waiting','phone','renderer-refused','renderer-missing-phone','renderer-idle','renderer-unloaded-completed'].includes(mode)){
+      if(['waiting','phone','renderer-refused','renderer-missing-phone','renderer-idle','renderer-unloaded-completed',
+          'renderer-modern','renderer-modern-phone'].includes(mode)){
         assert.equal(response.status,200,JSON.stringify(response));assert.equal(response.value.remoteConfirmed,true);
         assert.equal(after.value.waitSnapshot.sessionRuntimeStatuses[sid]?.status||'offline','offline');assert.equal(interrupted,!fallback);
       }else{assert.ok(response.status>=400,JSON.stringify(response));assert.equal(after.value.waitSnapshot.sessionRuntimeStatuses[sid]?.status,'waitingUser');}
       if(mode==='renderer-unloaded-completed')assert.equal(response.value.stopOutcome,'ended');
       const interrupts=renderer.requests.filter(r=>r.method==='turn/interrupt');
       assert.deepEqual(interrupts.map(r=>r.params.turnId),
-        ['renderer-refused','renderer-missing-phone','renderer-newer','renderer-unconfirmed','renderer-rejected'].includes(mode)?['exact-turn']:[]);
+        ['renderer-refused','renderer-missing-phone','renderer-newer','renderer-unconfirmed','renderer-rejected',
+          'renderer-modern','renderer-modern-phone','renderer-modern-rejected'].includes(mode)?['exact-turn']:[]);
+      if(mode.startsWith('renderer-modern'))assert.equal(renderer.legacyRequests.length,0,'Do not resend through legacy IPC');
       if(!fallback)assert.equal(renderer.requests.length,0,'An owner rejection or uncertain ACK must not retry through another transport');
       if(mode==='renderer-newer')assert.match(response.value.error,/新的回合/);
       if(mode==='renderer-no-client'){
@@ -124,7 +127,8 @@ async function check(mode){
   const modes=binary
     ? ['waiting','phone','rejected','unconfirmed','renderer-refused','renderer-missing-phone','renderer-idle',
       'renderer-unloaded-completed','renderer-unloaded-in-progress','renderer-newer','renderer-unconfirmed',
-      'renderer-rejected','renderer-wrong-thread','renderer-no-client']
+      'renderer-rejected','renderer-wrong-thread','renderer-no-client',
+      'renderer-modern','renderer-modern-phone','renderer-modern-rejected']
     : ['active','waiting','idle','missing-turn','rejected','wrong-turn','unconfirmed','newer-turn','wrong-owner',
       'renderer-refused','renderer-missing-phone'];
   for(const mode of modes)await check(mode);

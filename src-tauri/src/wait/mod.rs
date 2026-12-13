@@ -1435,7 +1435,12 @@ fn remember_recently_replying_locked(
 /// 状态轮询会拿它去问 `composer.getStatus`，得到「没在跑」就把刚点亮的回复中收掉。
 /// 文件镜像那条路本来就把探针目标留空，这里跟它对齐。
 fn replying_composer_after_resolve(entry: &WaitEntry) -> Option<String> {
-    if entry_uses_latest(entry) {
+    if entry.grok
+        || entry.latest
+        || crate::platforms::is_chatgpt_id(&entry.session_id)
+        || crate::platforms::acp_cli::spec_for_id(&entry.session_id).is_some()
+        || crate::platforms::is_antigravity_id(&entry.session_id)
+    {
         return None;
     }
     entry.composer_id.clone()

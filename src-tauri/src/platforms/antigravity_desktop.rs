@@ -225,47 +225,715 @@ pub fn transcript_path(conv_id: &str) -> Option<PathBuf> {
     })
 }
 
+fn arg_val(args: &Value, key: &str) -> Value {
+    args.get(key).map(transcript_value).unwrap_or(Value::Null)
+}
+
+fn arg_str(args: &Value, key: &str) -> String {
+    match arg_val(args, key) {
+        Value::String(s) => s,
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn short_path_label(raw: &str) -> String {
+    let parts: Vec<&str> = raw
+        .trim()
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    match parts.len() {
+        0 => raw.trim().to_string(),
+        1 => parts[0].to_string(),
+        n => format!("{}/{}", parts[n - 2], parts[n - 1]),
+    }
+}
+
+fn first_non_empty_line(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn clip_chars(raw: &str, max: usize) -> String {
+    let trimmed = raw.trim();
+    match trimmed.char_indices().nth(max) {
+        None => trimmed.to_string(),
+        Some((cut, _)) => format!("{}…", &trimmed[..cut]),
+    }
+}
+
+fn clean_user_input(raw: &str) -> Option<String> {
+    let body = if let Some(start) = raw.find("<USER_REQUEST>") {
+        let rest = &raw[start + "<USER_REQUEST>".len()..];
+        rest.find("</USER_REQUEST>").map_or(rest, |end| &rest[..end])
+    } else {
+        raw.split("<ADDITIONAL_METADATA>").next().unwrap_or(raw)
+    };
+    let mut text = body.trim().to_string();
+    if let Some(idx) = text.find("请用 read_file 打开下面的图片后再回答。") {
+        let tail = &text[idx..];
+        let only_images = tail
+            .lines()
+            .skip(1)
+            .all(|line| {
+                let l = line.trim();
+                l.is_empty() || (l.starts_with("[Image #") && l.ends_with(']'))
+            });
+        if only_images {
+            text.truncate(idx);
+        }
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+struct CleanedGeneric {
+    output: String,
+    exit_code: Option<i64>,
+    task_id: Option<String>,
+    background: bool,
+}
+
+fn clean_generic_output(raw: &str) -> CleanedGeneric {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = normalized.lines().peekable();
+    while let Some(line) = lines.peek() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Created At:") || trimmed.starts_with("Completed At:") {
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    let rest: Vec<&str> = lines.collect();
+    let joined = rest.join("\n");
+    let mut exit_code = None;
+    let mut task_id = None;
+    let mut background = false;
+    for line in &rest {
+        let trimmed = line.trim();
+        if let Some(code_str) = trimmed
+            .strip_prefix("Command exited with code ")
+            .and_then(|s| s.strip_suffix('.'))
+        {
+            exit_code = code_str.trim().parse::<i64>().ok();
+        }
+        if let Some(id) = trimmed.strip_prefix("Tool is running as a background task with task id:") {
+            let id = id.trim();
+            if !id.is_empty() {
+                task_id = Some(id.to_string());
+                background = true;
+            }
+        }
+    }
+    let output = if let Some(idx) = joined.find("Command output:\n") {
+        joined[idx + "Command output:\n".len()..].trim().to_string()
+    } else if let Some(idx) = joined.find("Log output:\n") {
+        joined[idx + "Log output:\n".len()..].trim().to_string()
+    } else {
+        joined.trim().to_string()
+    };
+    CleanedGeneric {
+        output,
+        exit_code,
+        task_id,
+        background,
+    }
+}
+
+fn build_edit_diff_preview(name: &str, args: &Value) -> Option<Value> {
+    const MAX_DIFF_LINES: usize = 200;
+    const MAX_LINE_CHARS: usize = 300;
+    let mut lines = Vec::new();
+    let mut truncated = false;
+    let mut push_lines = |sign: &str, block: &str| {
+        for line in block.replace("\r\n", "\n").lines() {
+            if lines.len() >= MAX_DIFF_LINES {
+                truncated = true;
+                return;
+            }
+            lines.push(json!({"t": sign, "n": Value::Null, "s": clip_chars(line, MAX_LINE_CHARS)}));
+        }
+    };
+    if name == "edit_file" {
+        let edits = arg_val(args, "Edits");
+        if let Some(arr) = edits.as_array() {
+            for item in arr {
+                let target = item.get("Target").and_then(Value::as_str).unwrap_or("");
+                let replacement = item.get("Replacement").and_then(Value::as_str).unwrap_or("");
+                if !target.is_empty() {
+                    push_lines("-", target);
+                }
+                if !replacement.is_empty() {
+                    push_lines("+", replacement);
+                }
+            }
+        } else {
+            let target = arg_str(args, "Target");
+            let replacement = arg_str(args, "Replacement");
+            if !target.is_empty() {
+                push_lines("-", &target);
+            }
+            if !replacement.is_empty() {
+                push_lines("+", &replacement);
+            }
+        }
+    } else if name == "write_file" {
+        let content = arg_str(args, "Content");
+        if !content.is_empty() {
+            push_lines("+", &content);
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(json!({ "kind": "diff", "lines": lines, "truncated": truncated }))
+}
+
+fn parse_system_notification(
+    raw: &str,
+    task_summaries: &HashMap<String, String>,
+) -> Option<(String, String, String)> {
+    let body = raw
+        .find("<SYSTEM_MESSAGE>")
+        .map(|i| {
+            let rest = &raw[i + "<SYSTEM_MESSAGE>".len()..];
+            rest.find("</SYSTEM_MESSAGE>").map_or(rest, |e| &rest[..e])
+        })
+        .unwrap_or(raw)
+        .trim();
+    let content_idx = body.find("content=")?;
+    let header = &body[..content_idx];
+    let content = body[content_idx + "content=".len()..].trim();
+    let sender = header
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("sender="))
+        .unwrap_or("");
+    let task_label = task_summaries
+        .get(sender)
+        .cloned()
+        .or_else(|| sender.rsplit('/').next().filter(|s| !s.is_empty()).map(str::to_string));
+
+    if let Some(rest) = content.strip_prefix("Background command is still running after ") {
+        let dur = rest.split(':').next().unwrap_or("").trim();
+        let fallback_cmd = rest.split_once(':').map(|(_, c)| first_non_empty_line(c)).unwrap_or_default();
+        let label = task_label
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| clip_chars(&fallback_cmd, 72));
+        let title = if label.is_empty() {
+            format!("后台任务通知超时（已运行 {dur}）")
+        } else if dur.is_empty() {
+            format!("{label}：通知超时")
+        } else {
+            format!("{label}：通知超时（已运行 {dur}）")
+        };
+        return Some(("timeout".into(), title, content.to_string()));
+    }
+    if content.contains("finished with result:") {
+        let label = task_label.unwrap_or_else(|| "后台任务".into());
+        return Some((
+            "finished".into(),
+            format!("{label}：后台任务已完成"),
+            content.to_string(),
+        ));
+    }
+    None
+}
+
+enum PendingToolKind {
+    Hidden,
+    Tool {
+        bubble_idx: usize,
+        name: String,
+        summary: String,
+    },
+}
+
+struct PendingBatch {
+    planner_step: i64,
+    entries: Vec<PendingToolKind>,
+    next_cursor: usize,
+}
+
 fn transcript_bubbles(content: &str) -> Vec<Value> {
-    let lines=content.lines().collect::<Vec<_>>();
-    let mut bubbles=Vec::<Value>::new();
-    let mut last_tool=None;
-    let mut parallel_tools=false;
-    for line in lines.iter().skip(lines.len().saturating_sub(400)) {
-        let Ok(record)=serde_json::from_str::<Value>(line) else { continue; };
-        let step=record["step_index"].as_i64().unwrap_or(0);
-        let at=record["created_at"].as_str().unwrap_or("");
-        let state=match record["status"].as_str() { Some("ERROR"|"FAILED")=>"error", Some("DONE"|"COMPLETE")=>"completed", _=>"running" };
-        if record["type"]=="PLANNER_RESPONSE" {
-            last_tool=None;
-            parallel_tools=false;
-            if let Some(thinking)=record["thinking"].as_str().filter(|s|!s.trim().is_empty()) {
-                bubbles.push(json!({"bubbleId":format!("antigravity-think-{step}"),"type":2,"text":"","thinking":thinking,"createdAt":at}));
-            }
-            if let Some(calls)=record["tool_calls"].as_array() {
-                for (index,call) in calls.iter().enumerate() {
-                    let name=call["name"].as_str().unwrap_or("tool");
-                    let args=&call["args"];
-                    if name.ends_with("wait_for_user_input") || (name=="call_mcp_tool" && transcript_value(&args["ServerName"])=="linger" && transcript_value(&args["ToolName"])=="wait_for_user_input") { continue; }
-                    if last_tool.is_some() { parallel_tools=true; }
-                    last_tool=Some(bubbles.len());
-                    bubbles.push(json!({"bubbleId":format!("antigravity-tool-{step}-{index}"),"type":2,"text":"","thinking":"","toolResult":"","createdAt":at,
-                        "tool":{"name":name,"status":state,"arg":args.to_string(),"preview":Value::Null}}));
+    let lines = content.lines().collect::<Vec<_>>();
+    let records: Vec<Value> = lines
+        .iter()
+        .skip(lines.len().saturating_sub(400))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    let total = records.len();
+    let mut bubbles = Vec::<Value>::new();
+    let mut pending: Option<PendingBatch> = None;
+    let mut task_summaries = HashMap::<String, String>::new();
+    let mut active_focus: Option<String> = None;
+
+    let settle_pending = |pending: &mut Option<PendingBatch>, bubbles: &mut [Value]| {
+        if let Some(batch) = pending.take() {
+            for entry in batch.entries {
+                if let PendingToolKind::Tool { bubble_idx, .. } = entry {
+                    if bubbles[bubble_idx]["tool"]["status"] == "running" {
+                        bubbles[bubble_idx]["tool"]["status"] = json!("completed");
+                    }
                 }
             }
-            if let Some(text)=record["content"].as_str().filter(|s|!s.trim().is_empty()) {
-                bubbles.push(json!({"bubbleId":format!("antigravity-text-{step}"),"type":2,"text":text,"thinking":"","createdAt":at}));
+        }
+    };
+
+    for (rec_idx, record) in records.iter().enumerate() {
+        let is_last_record = rec_idx + 1 == total;
+        let step = record["step_index"].as_i64().unwrap_or(rec_idx as i64);
+        let at = record["created_at"].as_str().unwrap_or("");
+        let rec_status = match record["status"].as_str() {
+            Some("ERROR" | "FAILED") => "error",
+            Some("DONE" | "COMPLETE") => "completed",
+            _ => "running",
+        };
+        let rec_type = record["type"].as_str().unwrap_or("");
+
+        if rec_type == "USER_INPUT" {
+            settle_pending(&mut pending, &mut bubbles);
+            active_focus = None;
+            if let Some(body) = record["content"].as_str().and_then(clean_user_input) {
+                bubbles.push(json!({
+                    "bubbleId": format!("antigravity-{step:06}-0-user"),
+                    "type": 1,
+                    "text": body,
+                    "thinking": "",
+                    "live": false,
+                    "createdAt": at,
+                }));
             }
-        } else if record["type"]=="GENERIC" {
-            if let (Some(index),Some(output))=(last_tool,record["content"].as_str()) {
-                if parallel_tools {
-                    bubbles.push(json!({"bubbleId":format!("antigravity-result-{step}"),"type":2,"text":"","thinking":"","toolResult":output,"createdAt":at,
-                        "tool":{"name":"工具输出","status":state,"arg":""}}));
+            continue;
+        }
+
+        if rec_type == "SYSTEM_MESSAGE" {
+            if let Some(raw) = record["content"].as_str() {
+                if let Some((kind, title, detail)) = parse_system_notification(raw, &task_summaries) {
+                    bubbles.push(json!({
+                        "bubbleId": format!("antigravity-{step:06}-5-notice"),
+                        "type": 2,
+                        "text": "",
+                        "thinking": "",
+                        "toolResult": detail,
+                        "createdAt": at,
+                        "tool": {
+                            "name": "system_notice",
+                            "status": "completed",
+                            "arg": title,
+                            "display": {
+                                "type": "antigravity",
+                                "activity": "notice",
+                                "noticeKind": kind,
+                                "title": title,
+                            },
+                            "preview": {
+                                "kind": "markdown",
+                                "text": detail,
+                            },
+                        }
+                    }));
+                }
+            }
+            continue;
+        }
+
+        if rec_type == "ERROR_MESSAGE" {
+            settle_pending(&mut pending, &mut bubbles);
+            if let Some(msg) = record["content"].as_str().filter(|s| !s.trim().is_empty()) {
+                let title = clip_chars(&first_non_empty_line(msg), 120);
+                bubbles.push(json!({
+                    "bubbleId": format!("antigravity-{step:06}-5-error"),
+                    "type": 2,
+                    "text": "",
+                    "thinking": "",
+                    "toolResult": msg,
+                    "createdAt": at,
+                    "tool": {
+                        "name": "error",
+                        "status": "error",
+                        "arg": title,
+                        "display": {
+                            "type": "antigravity",
+                            "activity": "notice",
+                            "noticeKind": "error",
+                            "title": title,
+                        },
+                        "preview": {
+                            "kind": "markdown",
+                            "text": msg,
+                        },
+                    }
+                }));
+            }
+            continue;
+        }
+
+        if rec_type == "PLANNER_RESPONSE" {
+            settle_pending(&mut pending, &mut bubbles);
+            let is_running = rec_status == "running" && is_last_record;
+            if let Some(thinking) = record["thinking"].as_str().filter(|s| !s.trim().is_empty()) {
+                bubbles.push(json!({
+                    "bubbleId": format!("antigravity-{step:06}-1-think"),
+                    "type": 2,
+                    "text": "",
+                    "thinking": thinking,
+                    "live": is_running,
+                    "createdAt": at,
+                    "display": {
+                        "type": "antigravity",
+                        "activity": "think",
+                    },
+                }));
+            }
+            if let Some(calls) = record["tool_calls"].as_array() {
+                let mut entries = Vec::with_capacity(calls.len());
+                let initial_tool_status = if is_last_record { "running" } else { rec_status };
+                for (index, call) in calls.iter().enumerate() {
+                    let name = call["name"].as_str().unwrap_or("tool");
+                    let args = &call["args"];
+                    if name.ends_with("wait_for_user_input")
+                        || (name == "call_mcp_tool"
+                            && transcript_value(&args["ServerName"]) == "linger"
+                            && transcript_value(&args["ToolName"]) == "wait_for_user_input")
+                    {
+                        entries.push(PendingToolKind::Hidden);
+                        continue;
+                    }
+                    if name == "update_focus" {
+                        let focus = arg_str(args, "focus").trim().to_string();
+                        if !focus.is_empty() {
+                            active_focus = Some(focus);
+                        }
+                        entries.push(PendingToolKind::Hidden);
+                        continue;
+                    }
+                    if name == "update_steps" {
+                        if let Some(arr) = arg_val(args, "steps").as_array() {
+                            let normalized: Vec<Value> = arr
+                                .iter()
+                                .filter_map(|item| {
+                                    let title = item.get("title").and_then(Value::as_str)?.trim();
+                                    if title.is_empty() {
+                                        return None;
+                                    }
+                                    let status = item
+                                        .get("status")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("pending");
+                                    Some(json!({ "title": title, "status": status }))
+                                })
+                                .collect();
+                            if !normalized.is_empty() {
+                                bubbles.push(json!({
+                                    "bubbleId": format!("antigravity-{step:06}-3-steps-{index:02}"),
+                                    "type": 2,
+                                    "text": "",
+                                    "thinking": "",
+                                    "toolResult": "",
+                                    "createdAt": at,
+                                    "tool": {
+                                        "name": "update_steps",
+                                        "status": "completed",
+                                        "arg": "",
+                                        "display": {
+                                            "type": "antigravity",
+                                            "activity": "steps",
+                                            "steps": normalized,
+                                        },
+                                        "preview": Value::Null,
+                                    }
+                                }));
+                            }
+                        }
+                        entries.push(PendingToolKind::Hidden);
+                        continue;
+                    }
+
+                    let (arg_label, mut display, preview, summary_hint) = match name {
+                        "run_command" => {
+                            let cmd = arg_str(args, "CommandLine");
+                            let summary = arg_str(args, "toolSummary");
+                            let label = if !summary.trim().is_empty() {
+                                summary.trim().to_string()
+                            } else {
+                                first_non_empty_line(&cmd)
+                            };
+                            let display = json!({
+                                "type": "antigravity",
+                                "activity": "command",
+                                "summary": summary.trim(),
+                                "command": cmd,
+                                "shell": "zsh",
+                            });
+                            let preview = if cmd.trim().is_empty() {
+                                Value::Null
+                            } else {
+                                json!({ "kind": "term", "command": cmd, "output": "", "shell": "zsh" })
+                            };
+                            (label.clone(), display, preview, label)
+                        }
+                        "read_file" => {
+                            let full_path = arg_str(args, "Path");
+                            let short = short_path_label(&full_path);
+                            let start_line = arg_str(args, "StartLine");
+                            let end_line = arg_str(args, "EndLine");
+                            let range = match (start_line.is_empty(), end_line.is_empty()) {
+                                (false, false) => Some(format!("L{start_line}-{end_line}")),
+                                (false, true) => Some(format!("L{start_line}+")),
+                                _ => None,
+                            };
+                            let display = json!({
+                                "type": "antigravity",
+                                "activity": "explore",
+                                "op": "read",
+                                "path": short,
+                                "fullPath": full_path,
+                                "range": range,
+                            });
+                            (short.clone(), display, Value::Null, short)
+                        }
+                        "edit_file" | "write_file" => {
+                            let full_path = arg_str(args, "Path");
+                            let short = short_path_label(&full_path);
+                            let op = if name == "edit_file" { "edit" } else { "write" };
+                            let preview = build_edit_diff_preview(name, args).unwrap_or(Value::Null);
+                            let display = json!({
+                                "type": "antigravity",
+                                "activity": "edit",
+                                "op": op,
+                                "path": short,
+                                "fullPath": full_path,
+                            });
+                            (short.clone(), display, preview, short)
+                        }
+                        "manage_task" => {
+                            let action = arg_str(args, "Action");
+                            let task_id = arg_str(args, "TaskId");
+                            let task_name = task_summaries
+                                .get(&task_id)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    task_id
+                                        .rsplit('/')
+                                        .next()
+                                        .unwrap_or(&task_id)
+                                        .to_string()
+                                });
+                            let summary = match action.as_str() {
+                                "status" if !task_name.is_empty() => format!("检查后台任务：{task_name}"),
+                                "kill" if !task_name.is_empty() => format!("停止后台任务：{task_name}"),
+                                "list" => "查看后台任务列表".to_string(),
+                                _ if !task_name.is_empty() => format!("{action} {task_name}"),
+                                _ => action.clone(),
+                            };
+                            let display = json!({
+                                "type": "antigravity",
+                                "activity": "explore",
+                                "op": "task",
+                                "summary": summary,
+                                "taskId": task_id,
+                            });
+                            (summary.clone(), display, Value::Null, summary)
+                        }
+                        "search_web" => {
+                            let query = arg_str(args, "query");
+                            let display = json!({
+                                "type": "antigravity",
+                                "activity": "search",
+                                "query": query,
+                            });
+                            (query.clone(), display, Value::Null, query)
+                        }
+                        "webview_browser" => {
+                            let intention = arg_str(args, "intention");
+                            let display = json!({
+                                "type": "antigravity",
+                                "activity": "browser",
+                                "summary": intention,
+                            });
+                            (intention.clone(), display, Value::Null, intention)
+                        }
+                        "invoke_subagent" | "send_message" => {
+                            let role = arg_str(args, "Role");
+                            let summary = if !role.is_empty() {
+                                role
+                            } else if name == "invoke_subagent" {
+                                arg_str(args, "TypeName")
+                            } else {
+                                "发送子代理消息".to_string()
+                            };
+                            let display = json!({
+                                "type": "antigravity",
+                                "activity": "subagent",
+                                "summary": summary,
+                            });
+                            (summary.clone(), display, Value::Null, summary)
+                        }
+                        "call_mcp_tool" => {
+                            let server = arg_str(args, "ServerName");
+                            let tool_name = arg_str(args, "ToolName");
+                            let summary = if !server.is_empty() && !tool_name.is_empty() {
+                                format!("{server} / {tool_name}")
+                            } else {
+                                tool_name
+                            };
+                            let display = json!({
+                                "type": "antigravity",
+                                "activity": "tool",
+                                "summary": summary,
+                                "toolName": name,
+                            });
+                            (summary.clone(), display, Value::Null, summary)
+                        }
+                        _ => {
+                            let summary = arg_str(args, "toolSummary");
+                            let label = if !summary.is_empty() {
+                                summary
+                            } else {
+                                arg_str(args, "Prompt")
+                            };
+                            let display = json!({
+                                "type": "antigravity",
+                                "activity": "tool",
+                                "summary": label,
+                                "toolName": name,
+                            });
+                            (label.clone(), display, Value::Null, label)
+                        }
+                    };
+                    if let Some(focus) = active_focus.as_deref() {
+                        if let Some(obj) = display.as_object_mut() {
+                            obj.insert("focus".into(), json!(focus));
+                        }
+                    }
+                    let bubble_idx = bubbles.len();
+                    bubbles.push(json!({
+                        "bubbleId": format!("antigravity-{step:06}-2-tool-{index:02}"),
+                        "type": 2,
+                        "text": "",
+                        "thinking": "",
+                        "toolResult": "",
+                        "createdAt": at,
+                        "tool": {
+                            "name": name,
+                            "status": initial_tool_status,
+                            "arg": arg_label,
+                            "display": display,
+                            "preview": preview,
+                        }
+                    }));
+                    entries.push(PendingToolKind::Tool {
+                        bubble_idx,
+                        name: name.to_string(),
+                        summary: summary_hint,
+                    });
+                }
+                if !entries.is_empty() {
+                    pending = Some(PendingBatch {
+                        planner_step: step,
+                        entries,
+                        next_cursor: 0,
+                    });
+                }
+            }
+            if let Some(text) = record["content"].as_str().filter(|s| !s.trim().is_empty()) {
+                bubbles.push(json!({
+                    "bubbleId": format!("antigravity-{step:06}-4-text"),
+                    "type": 2,
+                    "text": text,
+                    "thinking": "",
+                    "live": is_running,
+                    "createdAt": at,
+                    "display": {
+                        "type": "antigravity",
+                        "activity": "text",
+                    },
+                }));
+            }
+            continue;
+        }
+
+        if rec_type == "GENERIC" {
+            let raw_output = record["content"].as_str().unwrap_or("");
+            let cleaned = clean_generic_output(raw_output);
+            if let Some(batch) = pending.as_mut() {
+                let target_idx = if step > batch.planner_step
+                    && ((step - batch.planner_step - 1) as usize) < batch.entries.len()
+                {
+                    (step - batch.planner_step - 1) as usize
                 } else {
-                    bubbles[index]["toolResult"]=json!(output);
-                    bubbles[index]["tool"]["status"]=json!(state);
+                    batch.next_cursor
+                };
+                batch.next_cursor = (target_idx + 1).max(batch.next_cursor);
+                if let Some(PendingToolKind::Tool {
+                    bubble_idx,
+                    name,
+                    summary,
+                }) = batch.entries.get(target_idx)
+                {
+                    if let Some(tid) = cleaned.task_id.as_ref() {
+                        if !summary.trim().is_empty() {
+                            task_summaries.insert(tid.clone(), summary.clone());
+                        }
+                    }
+                    let effective_status = if rec_status == "error"
+                        || cleaned.exit_code.is_some_and(|code| code != 0)
+                    {
+                        "error"
+                    } else if rec_status == "running" {
+                        if is_last_record {
+                            "running"
+                        } else {
+                            "completed"
+                        }
+                    } else {
+                        "completed"
+                    };
+                    let bubble = &mut bubbles[*bubble_idx];
+                    bubble["toolResult"] = json!(cleaned.output);
+                    bubble["tool"]["status"] = json!(effective_status);
+                    if let Some(display) = bubble["tool"]["display"].as_object_mut() {
+                        if let Some(code) = cleaned.exit_code {
+                            display.insert("exitCode".into(), json!(code));
+                        }
+                        if cleaned.background {
+                            display.insert("background".into(), json!(true));
+                        }
+                        if let Some(tid) = cleaned.task_id.as_ref() {
+                            display.insert("taskId".into(), json!(tid));
+                        }
+                    }
+                    if name == "run_command" {
+                        let cmd = bubble["tool"]["display"]["command"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        bubble["tool"]["preview"] = json!({
+                            "kind": "term",
+                            "command": cmd,
+                            "output": cleaned.output,
+                            "shell": "zsh",
+                            "exitCode": cleaned.exit_code,
+                        });
+                    } else if bubble["tool"]["preview"].is_null() && !cleaned.output.trim().is_empty() {
+                        bubble["tool"]["preview"] = json!({
+                            "kind": "markdown",
+                            "text": clip_chars(&cleaned.output, 4000),
+                        });
+                    }
                 }
             }
-        } else if record["type"]=="USER_INPUT" { last_tool=None; }
+        }
     }
     bubbles
 }
@@ -391,14 +1059,11 @@ pub fn sync_sessions_to_store(store: &Store) -> Result<usize, String> {
     let summaries = list_summaries()?;
     reconcile_transcripts(store, &summaries)?;
     let mut count = 0;
-    for s in summaries {
+    for s in &summaries {
         let linger_id = bound_linger_session(store, &s.conversation_id).unwrap_or_else(|| linger_id_from_conversation(&s.conversation_id));
         let _ = store.op_upsert_empty_session(&linger_id);
         if let Some(ref ws) = s.workspace {
             let _ = store.op_restamp_workspace(&linger_id, ws);
-        }
-        if !s.title.trim().is_empty() {
-            let _ = store.op_set_provisional_title(&linger_id, s.title.clone());
         }
         let _ = store.mutate_sessions(|data| {
             if let Some(item) = data.sessions.iter_mut().find(|i| i.id == linger_id) {
@@ -410,7 +1075,114 @@ pub fn sync_sessions_to_store(store: &Store) -> Result<usize, String> {
         });
         count += 1;
     }
+    let _ = sync_summary_titles(store, &summaries);
     Ok(count)
+}
+
+fn strip_legacy_image_read_note(body: &str) -> &str {
+    const NOTE: &str = "请用 read_file 打开下面的图片后再回答。";
+    let trimmed = body.trim();
+    if trimmed.starts_with(NOTE) {
+        return "";
+    }
+    trimmed
+        .split_once(&format!("\n\n{NOTE}"))
+        .map_or(trimmed, |(before, _)| before.trim())
+}
+
+fn is_placeholder_antigravity_title(session: &crate::store::Session) -> bool {
+    let title = session.title.trim();
+    if title.is_empty() || title == session.id || title == "Antigravity" || title == "新会话" {
+        return true;
+    }
+    session
+        .workspace
+        .as_deref()
+        .and_then(|ws| Path::new(ws).file_name().and_then(|s| s.to_str()))
+        .is_some_and(|folder| folder == title)
+}
+
+fn summary_title_can_replace(session: &crate::store::Session) -> bool {
+    session.title.trim().is_empty() || session.title == session.id || session.title_provisional
+}
+
+fn sync_summary_titles(store: &Store, summaries: &[AntigravitySummary]) -> Result<usize, String> {
+    let mut titles_by_conv: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for summary in summaries {
+        let title = summary.title.trim();
+        if !title.is_empty() {
+            titles_by_conv
+                .entry(summary.conversation_id.as_str())
+                .or_insert(title);
+        }
+    }
+    store.mutate_sessions_if_dirty(|data| {
+        let mut owner_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for row in &data.sessions {
+            if !(is_antigravity_id(&row.id)
+                || row.extra.get("platform").and_then(Value::as_str) == Some(ANTIGRAVITY_PLATFORM))
+            {
+                continue;
+            }
+            let conv = row
+                .extra
+                .get("antigravityConversationId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .or_else(|| conversation_id_from_linger(&row.id));
+            if let Some(conv) = conv {
+                *owner_counts.entry(conv.to_owned()).or_insert(0) += 1;
+            }
+        }
+        let mut changed = 0usize;
+        for row in &mut data.sessions {
+            if !(is_antigravity_id(&row.id)
+                || row.extra.get("platform").and_then(Value::as_str) == Some(ANTIGRAVITY_PLATFORM))
+            {
+                continue;
+            }
+            if !summary_title_can_replace(row) {
+                continue;
+            }
+            let conv = row
+                .extra
+                .get("antigravityConversationId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .or_else(|| conversation_id_from_linger(&row.id))
+                .map(str::to_owned);
+            let summary_title = conv.as_deref().and_then(|conv| {
+                (owner_counts.get(conv).copied() == Some(1))
+                    .then(|| titles_by_conv.get(conv).copied())
+                    .flatten()
+            });
+            if let Some(title) = summary_title {
+                if row.title != title || !row.title_provisional {
+                    row.title = title.to_owned();
+                    row.title_provisional = true;
+                    changed += 1;
+                }
+            } else if is_placeholder_antigravity_title(row) {
+                let opening = row.messages.iter().find(|m| m.role == "user").map(|first| {
+                    let source = first.workflow_title_source();
+                    let raw = source.as_deref().unwrap_or(first.body.as_str());
+                    crate::mobile::strip_compose_wait_hint(&crate::wait::plain_user_text(
+                        strip_legacy_image_read_note(raw),
+                    ))
+                });
+                if let Some(plain) = opening.filter(|s| !s.trim().is_empty()) {
+                    let title = crate::mobile::compose_title(&plain);
+                    if row.title != title || !row.title_provisional {
+                        row.title = title;
+                        row.title_provisional = true;
+                        changed += 1;
+                    }
+                }
+            }
+        }
+        (changed, changed > 0)
+    })
 }
 
 fn transcript_value(value: &Value) -> Value {
@@ -522,7 +1294,9 @@ pub fn spawn(app: tauri::AppHandle) {
     let _ = std::thread::Builder::new().name("antigravity-projects".into()).spawn(move || loop {
         let store = app.state::<Store>();
         if let Ok(summaries) = list_summaries() {
-            if reconcile_transcripts(&store, &summaries).unwrap_or(0) > 0 { crate::bridge::request_state_push(); }
+            let mut changed = reconcile_transcripts(&store, &summaries).unwrap_or(0) > 0;
+            changed |= sync_summary_titles(&store, &summaries).unwrap_or(0) > 0;
+            if changed { crate::bridge::request_state_push(); }
         }
         let wait = app.state::<WaitState>();
         let mut legacy_replying = false;
@@ -678,7 +1452,7 @@ pub fn stop(wait: &WaitState, session_id: &str, target: Option<&str>) -> Result<
                 return stop_confirmed(&store, wait, session_id, Some(&previous.target), None, false);
             }
         }
-        return stop_legacy(wait, session_id);
+        return stop_legacy(APP.get().map(|app| app.state::<Store>()).as_deref(), wait, session_id);
     }
     let app = APP.get().ok_or_else(|| STOP_UNKNOWN.to_owned())?;
     let target = target.ok_or_else(stop_unknown)?;
@@ -705,7 +1479,7 @@ pub(crate) fn stop_workflow(
             return stop_confirmed(store, wait, session, Some(&previous.target), None, false);
         }
     }
-    stop_legacy(wait, session)
+    stop_legacy(Some(store), wait, session)
 }
 
 fn stop_unknown() -> String {
@@ -872,6 +1646,7 @@ pub(crate) fn recover_workflow_mcp(
             if !recorded {
                 let index = row.messages.iter().position(|message| message.ts >= sent_at).unwrap_or(row.messages.len());
                 row.messages.insert(index, message.clone());
+                crate::store::apply_opening_title_from_send(row, prompt);
                 if cap > 0 && row.messages.len() > cap {
                     row.messages.drain(..row.messages.len() - cap);
                 }
@@ -1324,7 +2099,7 @@ pub(crate) fn stop_before_recycle(
     let thread = bound_conversation(store, session);
     let continuations = thread.as_deref().map(|thread| saved_mcp_checkpoints(store, session, thread)).unwrap_or_default();
     if !stop_pilot() && !tracked && stop.is_none() && continuations.is_empty() {
-        let _ = stop_legacy(wait, session);
+        let _ = stop_legacy(Some(store), wait, session);
         return Ok(());
     }
     let latest = thread.as_deref().and_then(|thread| {
@@ -1383,27 +2158,58 @@ pub(crate) fn stop_before_recycle(
     stop_confirmed(store, wait, session, Some(&target), None, false).map(|_| ())
 }
 
-fn stop_legacy(wait: &WaitState, session_id: &str) -> Result<Value, String> {
-    use tauri::Manager;
-    let pending=!wait.pending_request_ids(session_id).is_empty();
-    let target=APP.get().and_then(|app|bound_conversation(&app.state::<Store>(),session_id))
-        .or_else(||conversation_id_from_linger(session_id).filter(|id|id.len()==36 && super::chatgpt_desktop::thread_uuid(id).as_deref()==Some(*id)).map(str::to_owned));
-    if !transport_blocked() {
-        if let Some(target)=target {
-            let expr=format!("(() => {{ const target={}; if(location.pathname !== '/c/'+target) return false; document.querySelector('button[aria-label=\"Stop execution\"]')?.click(); return true; }})()",json!(target));
-            let account = APP.get().map(|app| managed::session_profile(&app.state::<Store>(), Client::Antigravity, session_id))
-                .transpose()?.flatten();
-            let result = if let Some(account) = account {
-                let page = verified_account_page(&account, Some(&target))?;
-                super::grok_bot_cdp::eval_ws(&page.ws_url, &expr)
-            } else { eval_page(cdp_port(), &expr) };
-            let matched = result.ok().and_then(|value| value.as_bool()).unwrap_or(false);
-            if !matched && !pending { return Err("Antigravity 目标会话当前未显示，没有停止其他会话".into()); }
+fn stop_legacy(store: Option<&Store>, wait: &WaitState, session_id: &str) -> Result<Value, String> {
+    let _operation = WINDOW_SEND.try_lock().map_err(|_| stop_unknown())?;
+    let scope = wait.stop_scope(session_id);
+    let target = || {
+        store.and_then(|store| bound_conversation(store, session_id))
+            .or_else(|| conversation_id_from_linger(session_id)
+                .filter(|id| super::chatgpt_desktop::thread_uuid(id).as_deref() == Some(*id))
+                .map(str::to_owned))
+    };
+    let Some(thread) = target() else {
+        if store.is_some_and(|store| local_stop_draft(store, session_id)) && scope.has_only_local_waits() {
+            let aborted = wait.abort_scoped_waits(session_id, &scope).ok_or_else(stop_unknown)?;
+            return Ok(json!({"ok":true,"engine":"antigravity","stopOutcome":"localWaitCleared","aborted":aborted}));
         }
+        return Err(stop_unknown());
+    };
+    if transport_blocked() {
+        return Err(stop_unknown());
     }
-    wait.abort_session_waits(session_id);
-    wait.end_replying(session_id);
-    Ok(json!({"ok":true,"engine":"antigravity","stopped":true}))
+    let account = store.map(|store| managed::session_profile(store, Client::Antigravity, session_id))
+        .transpose()?.flatten();
+    let port = accounts::port(account.as_ref().and_then(|profile| profile.directory.as_deref()))?;
+    let page = exact_page(port, &thread)
+        .map_err(|_| "Antigravity 未唯一定位原对话，请在原对话打开后重试".to_owned())?;
+    let path = transcript_path(&thread).ok_or_else(stop_unknown)?;
+    let cursor = transcript::latest_input_cursor(&path).map_err(|_| stop_unknown())?;
+    let same_turn = || target().as_deref() == Some(&thread)
+        && transcript::latest_input_cursor(&path).is_ok_and(|latest| latest == cursor);
+    if !same_turn() {
+        return Err(stop_unknown());
+    }
+    let request = json!({
+        "threadId": thread,
+        "expectedClientAccount": account.as_ref().map(|profile| profile.identity.key.as_str()),
+    });
+    let clicked = ui_call_on_with_timeout(&page.ws_url, "stopLegacy", &request, Some(Duration::from_secs(2)))
+        .map_err(|_| stop_unknown())?;
+    if clicked != true {
+        return Err("Antigravity 原对话没有可用的中止按钮，未将会话标为已停止".into());
+    }
+    // Never clear a wait on a click alone, or clear a newer turn's wait.
+    for _ in 0..20 {
+        if !same_turn() {
+            return Err(stop_unknown());
+        }
+        if run_status(&thread).is_some_and(|status| status.idle()) && same_turn() {
+            let aborted = wait.abort_scoped_waits(session_id, &scope).ok_or_else(stop_unknown)?;
+            return Ok(json!({"ok":true,"engine":"antigravity","stopped":true,"stopOutcome":"ended","aborted":aborted}));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(stop_unknown())
 }
 
 fn exact_page(port: u16, thread: &str) -> Result<super::grok_bot_cdp::CdpTarget, String> {
@@ -2820,6 +3626,33 @@ pub(crate) fn account_identity(port: u16) -> Result<Value, String> {
     ui_call_on(&page.ws_url, "accountIdentity", &Value::Null)
 }
 
+pub(crate) fn current_account_identity(port: u16) -> Result<Value, String> {
+    let targets = super::grok_bot_cdp::list_page_targets(port)
+        .map_err(|_| "Antigravity 本机连接不可用，请打开对应实例")?;
+    let pages = targets.iter().filter(|page| {
+        native_page_url(&page.url).is_some_and(|url| {
+            let route = url.path().trim_end_matches('/');
+            route.is_empty() || route.starts_with("/c/")
+        }) && local_page_socket(port, &page.ws_url)
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(7);
+    let mut identity: Option<Value> = None;
+    for page in pages {
+        let timeout = deadline.checked_duration_since(std::time::Instant::now())
+            .ok_or("Antigravity 登录检测超时，请重新检测")?.min(Duration::from_secs(2));
+        let detected = ui_call_on_with_timeout(&page.ws_url, "accountIdentity", &Value::Null, Some(timeout))
+            .map_err(|_| "无法读取 Antigravity 窗口的账号，请确认已登录")?;
+        if detected["key"].as_str().is_none_or(str::is_empty) {
+            return Err("Antigravity 窗口尚未确认登录身份，请确认已登录".into());
+        }
+        if identity.as_ref().is_some_and(|previous| previous["key"] != detected["key"]) {
+            return Err("检测到多个 Antigravity 账号，请指定要添加的实例目录".into());
+        }
+        identity = Some(detected);
+    }
+    identity.ok_or_else(|| "Antigravity 主页面不可用".into())
+}
+
 fn send_target_is_busy(snapshot: &Value, bound: Option<&str>) -> bool {
     snapshot["busy"] == true && snapshot["threadId"].as_str().is_some_and(|thread| match bound {
         Some(id) => id == thread,
@@ -3732,6 +4565,8 @@ mod tests {
         let [thread_a, thread_b] = ["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"];
         let mut instance_a = FixtureInstance::start(&cleanup.0, "a", &project, thread_a);
         let mut instance_b = FixtureInstance::start(&cleanup.0, "b", &project, thread_b);
+        let port = accounts::port(Some(&instance_a.dir)).unwrap();
+        assert_eq!(current_account_identity(port).unwrap(), account_identity(port).unwrap());
         let data = cleanup.0.join("store");
         let store = Store::load(data.clone());
         let request = |store: &Store, body, desktop| crate::client_accounts::handle(store, body, desktop);
@@ -4037,21 +4872,91 @@ mod tests {
     #[test]
     fn antigravity_transcript_mirror_tracks_results_errors_and_omits_waits() {
         let text=[
-            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo test"}}]}),
-            json!({"step_index":2,"type":"GENERIC","status":"ERROR","content":"test failed"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"cargo test\"","toolSummary":"\"Run unit tests\""}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"ERROR","content":"Created At: 2026-12-12T11:59:36+08:00\nCompleted At: 2026-12-12T11:59:38+08:00\nCommand exited with code 1.\n\nCommand output:\ntest failed"}),
             json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"已修复"}),
             json!({"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"call_mcp_tool","args":{"ServerName":"\"linger\"","ToolName":"\"wait_for_user_input\"","Arguments":"{}"}}]}),
         ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
         let rows=transcript_bubbles(&text);
         assert_eq!(rows.len(),2);
         assert_eq!(rows[0]["tool"]["status"],"error");
+        assert_eq!(rows[0]["tool"]["arg"],"Run unit tests");
+        assert_eq!(rows[0]["tool"]["display"]["command"],"cargo test");
+        assert_eq!(rows[0]["tool"]["display"]["exitCode"],1);
         assert_eq!(rows[0]["toolResult"],"test failed");
         assert_eq!(rows[1]["text"],"已修复");
-        let parallel=[json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"first","args":{}},{"name":"second","args":{}}]}),
-            json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"unattributed output"})].iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        assert_eq!(rows[1]["live"],false);
+        let parallel=[
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"first","args":{}},{"name":"second","args":{}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-12T11:59:36+08:00\nfirst output"}),
+            json!({"step_index":3,"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-12T11:59:37+08:00\nsecond output"}),
+        ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
         let rows=transcript_bubbles(&parallel);
-        assert_eq!(rows[1]["toolResult"],"");
-        assert_eq!(rows[2]["toolResult"],"unattributed output","parallel outputs must not be assigned to the wrong tool");
+        assert_eq!(rows.len(),2,"parallel outputs pair 1-to-1 without orphan 工具输出 rows");
+        assert_eq!(rows[0]["toolResult"],"first output");
+        assert_eq!(rows[1]["toolResult"],"second output");
+    }
+
+    #[test]
+    fn antigravity_transcript_mirror_matches_client_structure_and_ordering() {
+        let lines = [
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-12T03:57:00Z","content":"<USER_REQUEST>\n检查构建状态\n\n请用 read_file 打开下面的图片后再回答。\n[Image #1: /tmp/a.png]\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"}),
+            json!({"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-12T03:57:07Z","thinking":"Inspecting build scripts","tool_calls":[
+                {"name":"update_focus","args":{"focus":"\"Checking build\""}},
+                {"name":"run_command","args":{"CommandLine":"\"cargo tauri build --bundles app\"","toolSummary":"\"Build signed macOS Linger.app bundle\""}},
+                {"name":"read_file","args":{"Path":"\"/Users/mrl/work/linger/src-tauri/Cargo.toml\"","StartLine":"1","EndLine":"50"}}
+            ]}),
+            json!({"step_index":3,"type":"GENERIC","status":"DONE","created_at":"2026-12-12T03:57:08Z","content":"Created At: 2026-12-12T11:57:08+08:00\nOK"}),
+            json!({"step_index":4,"type":"GENERIC","status":"RUNNING","created_at":"2026-12-12T03:57:08Z","content":"Created At: 2026-12-12T11:57:08+08:00\nTool is running as a background task with task id: conv/task-24\nLog output:\nCompiling linger"}),
+            json!({"step_index":5,"type":"GENERIC","status":"DONE","created_at":"2026-12-12T03:57:08Z","content":"Created At: 2026-12-12T11:57:08+08:00\nShowing lines 1-50 of 120"}),
+            json!({"step_index":10,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-12T03:57:08Z","thinking":"Updating progress","content":"已完成推送，正在后台构建。","tool_calls":[
+                {"name":"update_steps","args":{"steps":"[{\"status\":\"done\",\"title\":\"Commit changes\"},{\"status\":\"in_progress\",\"title\":\"Rebuild client\"}]"}}
+            ]}),
+            json!({"step_index":11,"type":"GENERIC","status":"DONE","created_at":"2026-12-12T03:57:09Z","content":"Created At: 2026-12-12T11:57:09+08:00\nOK"}),
+            json!({"step_index":12,"type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-12T04:01:32Z","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-12T04:01:32Z sender=conv/task-24 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 240s: cargo tauri build\n</SYSTEM_MESSAGE>"}),
+        ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+
+        let mirror = crate::mirror::MirrorRuntime::new(std::sync::Arc::new(crate::mirror::store::UnavailableBubbles));
+        let id = "antigravity-parity-test";
+        mirror.register_external_source(id);
+        mirror.subscribe(id, "test");
+        mirror.ingest_stream(&json!({"composerId":id,"authoritative":true,"bubbles":transcript_bubbles(&lines)}));
+        let snap = mirror.snapshot(id);
+        let steps = snap["steps"].as_array().unwrap();
+
+        // User prompt stripped of wrapper and image-read suffix
+        assert_eq!(steps[0]["kind"], "user");
+        assert_eq!(steps[0]["detail"], "检查构建状态");
+
+        // No update_focus bubble; thinking is NOT live; step 2 sorts before step 10; think sorts before text
+        assert!(!steps.iter().any(|s| s["label"] == "update_focus"));
+        assert!(!steps.iter().any(|s| s["label"] == "工具输出"));
+        for s in steps {
+            if s["kind"] == "think" || s["kind"] == "text" {
+                assert_eq!(s["live"], false, "completed Antigravity step must not stay live: {s}");
+            }
+        }
+        let think10 = steps.iter().position(|s| s["bubbleId"] == "antigravity-000010-1-think").unwrap();
+        let checklist10 = steps.iter().position(|s| s["facet"]["activity"] == "steps").unwrap();
+        let text10 = steps.iter().position(|s| s["bubbleId"] == "antigravity-000010-4-text").unwrap();
+        assert!(think10 < checklist10 && checklist10 < text10);
+        assert_eq!(steps[text10]["detail"], "已完成推送，正在后台构建。");
+        assert_eq!(steps[checklist10]["facet"]["steps"].as_array().unwrap().len(), 2);
+
+        // run_command has clean summary & terminal preview, no Created At:, settled after later step
+        let cmd = steps.iter().find(|s| s["label"] == "run_command").unwrap();
+        assert_eq!(cmd["status"], "completed");
+        assert_eq!(cmd["facet"]["background"], true);
+        assert!(!cmd["detail"].as_str().unwrap_or("").contains("Created At:"));
+        assert!(!cmd["detail"].as_str().unwrap_or("").contains("\"\"}"));
+        let body = mirror.step_body(id, cmd["bubbleId"].as_str().unwrap());
+        assert_eq!(body["kind"], "term");
+        assert_eq!(body["command"], "cargo tauri build --bundles app");
+        assert_eq!(body["output"], "Compiling linger");
+
+        // SYSTEM_MESSAGE matched task-24's toolSummary
+        let notice = steps.iter().find(|s| s["facet"]["activity"] == "notice").unwrap();
+        assert!(notice["facet"]["title"].as_str().unwrap().contains("Build signed macOS Linger.app bundle"));
     }
 
     #[test]
@@ -4182,6 +5087,125 @@ mod tests {
             assert!(!session.messages[0].body.contains("请用 read_file"));
             assert!(!session.messages[0].body.contains("[Image #"));
             assert_eq!(session.title, text);
+        });
+
+        drop(store);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sync_summary_titles_updates_provisional_and_preserves_finalized_and_other_clients() {
+        let root = std::env::temp_dir().join(format!(
+            "linger-anti-title-sync-{}-{}",
+            std::process::id(),
+            crate::store::now_ms()
+        ));
+        let workspace = root.join("linger");
+        fs::create_dir_all(&workspace).unwrap();
+        let store = Store::load(root.join("store"));
+
+        let conv_summary = "11111111-1111-4111-8111-111111111111";
+        let conv_final = "22222222-2222-4222-8222-222222222222";
+        let conv_legacy_text = "33333333-3333-4333-8333-333333333333";
+        let conv_legacy_img = "44444444-4444-4444-8444-444444444444";
+
+        for (id, conv) in [
+            ("antigravity-draft-a", Some(conv_summary)),
+            ("antigravity-draft-b", Some(conv_final)),
+            ("antigravity-draft-c", Some(conv_legacy_text)),
+            ("antigravity-draft-d", Some(conv_legacy_img)),
+            ("chatgpt-draft-other", None),
+        ] {
+            store.op_upsert_empty_session(id).unwrap();
+            store.op_restamp_workspace(id, workspace.to_str().unwrap()).unwrap();
+            store.op_set_provisional_title(id, "linger".into()).unwrap();
+            store.mutate_sessions(|data| {
+                let row = data.sessions.iter_mut().find(|s| s.id == id).unwrap();
+                if let Some(conv) = conv {
+                    row.extra.insert("platform".into(), json!(ANTIGRAVITY_PLATFORM));
+                    row.extra.insert("antigravityConversationId".into(), json!(conv));
+                } else {
+                    row.extra.insert("platform".into(), json!("chatgpt"));
+                }
+            }).unwrap();
+        }
+        store.op_rename("antigravity-draft-b", "人工已定稿标题".into()).unwrap();
+        store.op_append_message(
+            "antigravity-draft-c",
+            "user".into(),
+            "修复 Antigravity 会话标题\n\n请用 read_file 打开下面的图片后再回答。\n[Image #1: /tmp/a.png]".into(),
+            true,
+        ).unwrap();
+        store.op_append_message(
+            "antigravity-draft-d",
+            "user".into(),
+            "请用 read_file 打开下面的图片后再回答。\n[Image #1: /tmp/a.png]".into(),
+            true,
+        ).unwrap();
+        store.op_append_message("chatgpt-draft-other", "user".into(), "别的客户端问题".into(), true).unwrap();
+
+        let summaries = vec![
+            AntigravitySummary {
+                conversation_id: conv_summary.into(),
+                project_id: "p1".into(),
+                title: "Fix Antigravity Session Title Generation".into(),
+                workspace: Some(workspace.to_string_lossy().into_owned()),
+                status: "CASCADE_RUN_STATUS_RUNNING".into(),
+                last_modified_time: String::new(),
+                not_fully_idle: true,
+            },
+            AntigravitySummary {
+                conversation_id: conv_final.into(),
+                project_id: "p1".into(),
+                title: "Should Not Overwrite Finalized".into(),
+                workspace: Some(workspace.to_string_lossy().into_owned()),
+                status: "CASCADE_RUN_STATUS_IDLE".into(),
+                last_modified_time: String::new(),
+                not_fully_idle: false,
+            },
+            AntigravitySummary {
+                conversation_id: conv_legacy_text.into(),
+                project_id: "p1".into(),
+                title: String::new(),
+                workspace: Some(workspace.to_string_lossy().into_owned()),
+                status: "CASCADE_RUN_STATUS_RUNNING".into(),
+                last_modified_time: String::new(),
+                not_fully_idle: true,
+            },
+            AntigravitySummary {
+                conversation_id: conv_legacy_img.into(),
+                project_id: "p1".into(),
+                title: String::new(),
+                workspace: Some(workspace.to_string_lossy().into_owned()),
+                status: "CASCADE_RUN_STATUS_RUNNING".into(),
+                last_modified_time: String::new(),
+                not_fully_idle: true,
+            },
+        ];
+
+        assert_eq!(sync_summary_titles(&store, &summaries).unwrap(), 2);
+        assert_eq!(sync_summary_titles(&store, &summaries).unwrap(), 0);
+
+        store.read(|data| {
+            let find = |id: &str| data.sessions.sessions.iter().find(|s| s.id == id).unwrap();
+            let a = find("antigravity-draft-a");
+            assert_eq!(a.title, "Fix Antigravity Session Title Generation");
+            assert!(a.title_provisional);
+
+            let b = find("antigravity-draft-b");
+            assert_eq!(b.title, "人工已定稿标题");
+            assert!(!b.title_provisional);
+
+            let c = find("antigravity-draft-c");
+            assert_eq!(c.title, "修复 Antigravity 会话标题");
+            assert!(c.title_provisional);
+
+            let d = find("antigravity-draft-d");
+            assert_eq!(d.title, "linger");
+            assert!(d.title_provisional);
+
+            let other = find("chatgpt-draft-other");
+            assert_eq!(other.title, "linger", "Antigravity sync must not touch other clients");
         });
 
         drop(store);

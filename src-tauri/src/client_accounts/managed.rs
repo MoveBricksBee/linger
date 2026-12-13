@@ -1,5 +1,6 @@
 //! Account metadata and compare-and-swap writes shared by the native clients.
 use super::{
+    current,
     has_bound_session, read_registry, reorder_backups, repository_lock, write_registry, Client,
     INVALID_ORDER, MAX_ACCOUNTS, STALE,
 };
@@ -86,6 +87,74 @@ struct Registry {
     automatic: bool,
     #[serde(default)]
     retry_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "current::Ignored::is_empty")]
+    ignored_current: current::Ignored,
+}
+
+impl current::Registry for Registry {
+    type Profile = Profile;
+
+    fn revision(&self) -> u64 { self.revision }
+    fn automatic(&self) -> bool { self.automatic }
+    fn ignored(&self) -> &current::Ignored { &self.ignored_current }
+    fn len(&self) -> usize { self.accounts.len() }
+
+    fn insert_current(&mut self, profile: Profile, digest: &str) -> Result<String, String> {
+        self.revision = current::next_revision(self.revision)?;
+        self.ignored_current.remove(digest);
+        let id = profile.id.clone();
+        self.accounts.push(profile);
+        Ok(id)
+    }
+}
+
+fn new_profile(directory: Option<PathBuf>, identity: Identity) -> Result<Profile, String> {
+    if identity.key.trim().is_empty() || identity.label.trim().is_empty() {
+        return Err("客户端未返回可核验的登录身份".into());
+    }
+    Ok(Profile { id: crate::store::gen_id("managed-profile-"), directory, identity })
+}
+
+fn observe_current(state: &Registry, client: Client) -> Result<current::Observed<Profile>, String> {
+    let (directory, identity, source) = match client {
+        Client::Cursor => {
+            let identity = super::cursor::current_identity()?;
+            (None, identity, Value::Null)
+        }
+        Client::Antigravity => {
+            let (port, identity) = super::antigravity::current_identity()?;
+            (None, identity, json!(port))
+        }
+        Client::GrokBot => {
+            let identity = crate::platforms::grok_bot::observe_current_account_silently()?;
+            (None, identity, Value::Null)
+        }
+        Client::Grok | Client::Kiro => {
+            let (directory, identity) = if client == Client::Grok {
+                super::grok::current_identity()?
+            } else {
+                super::kiro::current_identity()?
+            };
+            let source = serde_json::to_value(&directory).map_err(|_| "配置目录无法保存")?;
+            (Some(directory), identity, source)
+        }
+        _ => return Err("此客户端暂不支持账号检测".into()),
+    };
+    let profile = new_profile(directory, identity)?;
+    if let Some(existing) = state.accounts.iter().find(|p| p.identity.key == profile.identity.key) {
+        return Ok(current::Observed::Registered {
+            id: existing.id.clone(), label: existing.identity.label.clone(),
+        });
+    }
+    if profile.directory.is_some() && state.accounts.iter().any(|p| p.directory == profile.directory) {
+        return Err(current::DIRECTORY_CHANGED.into());
+    }
+    Ok(current::Observed::Candidate {
+        digest: current::identity_digest(client, &profile.identity.key),
+        source,
+        label: profile.identity.label.clone(),
+        profile,
+    })
 }
 
 impl Registry {
@@ -156,28 +225,24 @@ impl Registry {
         Ok(())
     }
 
-    fn register(&mut self, directory: Option<PathBuf>, identity: Identity) -> Result<bool, String> {
-        if identity.key.trim().is_empty() || identity.label.trim().is_empty() {
-            return Err("客户端未返回可核验的登录身份".into());
-        }
+    fn register(&mut self, client: Client, directory: Option<PathBuf>, identity: Identity) -> Result<bool, String> {
+        let candidate = new_profile(directory, identity)?;
+        let digest = current::identity_digest(client, &candidate.identity.key);
         if let Some(existing) = self.accounts.iter().find(|profile| {
-            profile.identity.key == identity.key
-                || (directory.is_some() && profile.directory == directory)
+            profile.identity.key == candidate.identity.key
+                || (candidate.directory.is_some() && profile.directory == candidate.directory)
         }) {
-            if existing.directory == directory && existing.identity.key == identity.key {
+            if existing.directory == candidate.directory && existing.identity.key == candidate.identity.key {
                 self.note = "此客户端账号已登记".into();
-                return Ok(false);
+                return Ok(self.ignored_current.remove(&digest));
             }
             return Err("此账号或配置目录已登记，请重新核对登录身份".into());
         }
         if self.accounts.len() >= MAX_ACCOUNTS {
             return Err("已达到账号数量上限".into());
         }
-        self.accounts.push(Profile {
-            id: crate::store::gen_id("managed-profile-"),
-            directory,
-            identity,
-        });
+        self.ignored_current.remove(&digest);
+        self.accounts.push(candidate);
         self.note = "已登记客户端账号".into();
         Ok(true)
     }
@@ -412,11 +477,16 @@ fn handle_with<G>(
     check: &impl Fn() -> Result<G, String>,
     adapter: Option<&Adapter>,
 ) -> Result<Value, String> {
+    let root = store.dir();
+    if current::is_action(request) {
+        return current::handle(root, client, request, desktop, check, || read_registry(root, client), |state| {
+            observe_current(state, client)
+        });
+    }
     check()?;
     if !desktop && request.get("path").is_some() {
         return Err("请在电脑上登记登录配置".into());
     }
-    let root = store.dir();
     let mut state: Registry = read_registry(root, client)?;
     let action = request["action"].as_str().ok_or("缺少账号操作")?;
     if action == "list" {
@@ -450,7 +520,7 @@ fn handle_with<G>(
         "register" if desktop => {
             let register = adapter.ok_or_else(unavailable)?.register;
             let (directory, identity) = register(store, request["path"].as_str())?;
-            state.register(directory, identity)?
+            state.register(client, directory, identity)?
         }
         "select" => {
             let profile = state.profile(id)?;
@@ -488,11 +558,12 @@ fn handle_with<G>(
             true
         }
         "remove" if desktop => {
-            state.profile(id)?;
+            let digest = current::identity_digest(client, &state.profile(id)?.identity.key);
             if state.active_id.as_deref() == Some(id) {
                 return Err("请先选用其他默认账号".into());
             }
             state.accounts.retain(|profile| profile.id != id);
+            state.ignored_current.insert(digest);
             state.note = "已移除客户端账号登记".into();
             if state.automatic && state.accounts.len() < 2 {
                 state.automatic = false;
@@ -524,6 +595,81 @@ fn handle_with<G>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_account_current_registry_requires_fresh_identity_and_honors_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path().into());
+        let client = Client::Grok;
+        let probe = std::cell::Cell::new("B");
+        let call = |request: Value, desktop| {
+            current::handle(
+                store.dir(), client, &request, desktop, &|| Ok(()),
+                || read_registry::<Registry>(store.dir(), client),
+                |state| {
+                    let name = probe.get();
+                    if let Some(row) = state.accounts.iter().find(|row| row.identity.key == name) {
+                        return Ok(current::Observed::Registered {
+                            id: row.id.clone(), label: row.identity.label.clone(),
+                        });
+                    }
+                    Ok(current::Observed::Candidate {
+                        profile: new_profile(None, Identity { key: name.into(), label: name.into() })?,
+                        digest: current::identity_digest(client, name),
+                        label: name.into(),
+                        source: Value::Null,
+                    })
+                },
+            )
+        };
+        let list = || read_registry::<Registry>(store.dir(), client).unwrap();
+        let detect = || json!({"action":"detectCurrent","revision":list().revision});
+        let add = |ticket: &Value, confirmed| json!({
+            "action":"registerCurrent","revision":ticket["revision"],
+            "candidateId":ticket["candidateId"],"confirmed":confirmed
+        });
+        assert!(call(detect(), false).is_err());
+        let ticket = call(detect(), true).unwrap();
+        assert_eq!(ticket["status"], "available");
+        assert_eq!(list().revision, 0);
+        assert!(call(add(&ticket, false), false).is_err());
+        probe.set("C");
+        assert!(call(add(&ticket, false), true).is_err());
+        probe.set("B");
+        assert!(call(add(&ticket, false), true).is_err());
+        let ticket = call(detect(), true).unwrap();
+        let added = call(add(&ticket, false), true).unwrap();
+        assert_eq!(added["revision"], 1);
+        assert_eq!(call(detect(), true).unwrap()["currentId"], added["currentId"]);
+        assert!(call(add(&ticket, false), true).is_err());
+        assert_eq!(list().accounts.len(), 1);
+
+        let removed = json!({"action":"remove","id":added["currentId"],"revision":1});
+        handle(&store, client, &removed, true, &|| Ok(())).unwrap();
+        let ticket = call(detect(), true).unwrap();
+        assert_eq!(ticket["status"], "ignored");
+        assert!(call(add(&ticket, false), true).is_err());
+        assert_eq!(call(add(&ticket, true), true).unwrap()["status"], "added");
+        assert!(list().ignored_current.is_empty());
+
+        let mut state = list();
+        state.automatic = true;
+        state.active_id = Some(state.accounts[0].id.clone());
+        state.note = NO_BACKUP.into();
+        state.retry_at = Some(i64::MAX);
+        let active = state.active_id.clone();
+        state.save(store.dir(), client).unwrap();
+        probe.set("C");
+        let ticket = call(detect(), true).unwrap();
+        assert_eq!(ticket["status"], "confirmBackup");
+        assert!(call(add(&ticket, false), true).is_err());
+        assert_eq!(call(add(&ticket, true), true).unwrap()["status"], "added");
+        let saved = list();
+        assert_eq!(saved.active_id, active);
+        assert_eq!(saved.retry_at, Some(i64::MAX));
+        assert_eq!(saved.note, NO_BACKUP);
+        assert_eq!(saved.accounts[1].identity.key, "C");
+    }
 
     #[test]
     fn shared_registry_requires_readback_and_current_revision() {

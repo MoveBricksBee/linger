@@ -25,6 +25,43 @@ function registryFixture(projects) {
   querySelectorAll:s=>s==='[contenteditable="true"]'?[input]:[],body:{innerText:''}};
  return {ui:vm.runInNewContext(code,{document,location,URL}),location,input,projects};
 }
+// Use the actual two selectors and make non-target clicks fail the fixture.
+function checkStopControls() {
+ const modern='button[data-testid="input-cancel-button"]', legacy='button[aria-label="Stop execution"]';
+ let clicks=0, buttons=[], viewCount=1;
+ const rect=()=>({width:20,height:20});
+ const make=(selectors,{hidden=false,disabled=false,sidebar=false}={})=>({
+  selectors,getBoundingClientRect:()=>hidden?{width:0,height:0}:rect(),
+  matches:()=>disabled,closest:s=>sidebar&&s.includes('conversation-row-sidebar')?{}:null,
+  click(){assert.equal(sidebar,false);clicks++;}
+ });
+ const pick=s=>buttons.filter(b=>b.selectors.includes(s));
+ const view={getBoundingClientRect:rect,querySelectorAll:pick};
+ const stopDocument={
+  querySelector:s=>s.startsWith('button[aria-label^=')?button:null,
+  querySelectorAll:s=>s==='[data-testid="conversation-view"]'?Array(viewCount).fill(view):pick(s)
+ };
+ const native=vm.runInNewContext(code,{document:stopDocument,location:{pathname:'/c/'+threadA}});
+ for(const selectors of [[modern],[legacy],[modern,legacy]]) {
+  buttons=[make(selectors)];
+  assert.equal(native.status().busy,true);
+  assert.equal(native.stopLegacy({threadId:threadA}),true);
+ }
+ buttons=[make([legacy],{sidebar:true})];
+ assert.equal(native.status().busy,false);
+ assert.equal(native.stopLegacy({threadId:threadA}),false);
+ buttons=[];assert.equal(native.stopLegacy({threadId:threadA}),false);
+ buttons=[make([modern],{disabled:true}),make([legacy],{hidden:true})];
+ assert.equal(native.stopLegacy({threadId:threadA}),false);
+ buttons=[make([modern]),make([legacy])];
+ assert.equal(native.stopLegacy({threadId:threadA}),false);
+ buttons=[make([modern])];
+ assert.equal(native.stopLegacy({threadId:threadB}),false);
+ assert.equal(native.stopLegacy({threadId:threadA,expectedClientAccount:'another-account'}),false);
+ viewCount=2;assert.equal(native.stopLegacy({threadId:threadA}),false);
+ assert.equal(clicks,3);
+}
+checkStopControls();
 (async()=>{
  editor.innerText='preserved image prompt';assert.equal(ui.status().draft,editor.innerText);editor.innerText='';
  document.body.innerText='A previous response quoted Insufficient AI Credits';

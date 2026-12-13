@@ -3733,3 +3733,25 @@ html[data-theme="light"] body .instructions-fallback-backdrop {
   color: color-mix(in srgb, var(--warn) 75%, var(--text));
   background: color-mix(in srgb, var(--warn) 10%, transparent);
 }
+
+/* Antigravity native execution timeline on mobile */
+.turn-step--antigravity { padding: 4px 0; }
+.ag-mobile-group { font-size: 13px; color: var(--muted); }
+.ag-mobile-group > summary { cursor: pointer; padding: 4px 0; list-style: none; display: flex; align-items: center; gap: 6px; }
+.ag-mobile-group > summary::-webkit-details-marker { display: none; }
+.ag-mobile-group > summary::after { content: '›'; font-size: 15px; opacity: 0.7; transition: transform 0.15s ease; }
+.ag-mobile-group[open] > summary::after { transform: rotate(90deg); }
+.ag-mobile-group-items { margin: 4px 0 2px 4px; padding-left: 10px; border-left: 1.5px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
+.ag-mobile-item { font-size: 12.5px; line-height: 1.45; color: var(--text); }
+.ag-mobile-item.is-think { font-style: italic; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ag-mobile-item-head { font-weight: 500; color: var(--muted); overflow-wrap: anywhere; }
+.ag-mobile-item-sub { font-size: 12px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 2px; }
+.ag-mobile-notice-body { margin: 6px 0 0; padding: 8px; border-radius: 8px; background: var(--surface-2); font-size: 11.5px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+.ag-mobile-steps { display: flex; flex-direction: column; gap: 7px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); }
+.ag-mobile-steps-item { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; line-height: 1.4; color: var(--muted); }
+.ag-mobile-steps-mark { flex: none; width: 16px; text-align: center; opacity: 0.75; }
+.ag-mobile-steps-title { min-width: 0; overflow-wrap: anywhere; }
+.ag-mobile-steps-item.is-in_progress { color: var(--text); font-weight: 600; }
+.ag-mobile-steps-item.is-in_progress .ag-mobile-steps-mark { color: var(--accent); opacity: 1; }
+.ag-mobile-steps-item.is-failed { color: var(--danger); }
+.ag-mobile-steps-item.is-skipped { text-decoration: line-through; }

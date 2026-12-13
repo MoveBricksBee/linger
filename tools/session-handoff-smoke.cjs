@@ -69,6 +69,13 @@ class FakeElement {
     if (!this.listeners.has(ev)) this.listeners.set(ev, []);
     this.listeners.get(ev).push(fn);
   }
+  async change(val) {
+    if (val !== undefined) this.value = String(val);
+    const fns = this.listeners.get('change') || [];
+    for (const fn of fns) {
+      await fn({ target: this, stopPropagation() {} });
+    }
+  }
   async click() {
     if (this.disabled) return;
     const fns = this.listeners.get('click') || [];
@@ -143,6 +150,42 @@ function samplePreview(overrides = {}) {
     exportDirIsFallback: false,
     selectedMode: 'native_archive',
     selectedTargetId: overrides.selectedTargetId || null,
+    targetMode: overrides.targetMode || 'existing',
+    selectedCreateSpec: overrides.selectedCreateSpec || null,
+    selectedCreateAvailable: overrides.selectedCreateAvailable ?? false,
+    selectedCreateReason: overrides.selectedCreateReason || null,
+    defaultWorkspace: '/proj/a',
+    workspaceChoices: [
+      { path: '/proj/a', name: 'a', source: 'source', hasCursorWindow: false },
+      { path: '/proj/b', name: 'b', source: 'cursor_window', hasCursorWindow: true },
+    ],
+    newClients: [
+      {
+        id: 'chatgpt',
+        label: 'ChatGPT',
+        defaultEngine: 'chatgpt',
+        defaultTransport: 'desktop',
+        available: true,
+        unavailableReason: null,
+        requiresWorkspace: true,
+        autoWritesRules: false,
+        supportsModelOptions: true,
+        deliveryFormat: 'inline',
+        deliveryNote: '已内联',
+        rulesPath: null,
+        variants: [
+          { id: 'desktop', label: 'ChatGPT 桌面版', engine: 'chatgpt', transport: 'desktop', available: true, isDefault: true },
+          { id: 'silent', label: 'ChatGPT 静默后台', engine: 'chatgpt', transport: 'silent', available: true, isDefault: false },
+        ],
+        agents: [],
+      },
+      { id: 'cursor', label: 'Cursor', defaultEngine: 'cursor', available: false, unavailableReason: '缺少在线 Cursor 窗口', requiresWorkspace: true, autoWritesRules: true, supportsModelOptions: true, deliveryFormat: 'file_ref', deliveryNote: '', variants: [], agents: [] },
+      { id: 'grok', label: 'Grok CLI', defaultEngine: 'grok', available: true, requiresWorkspace: true, autoWritesRules: true, supportsModelOptions: true, deliveryFormat: 'file_ref', deliveryNote: '', variants: [], agents: [] },
+      { id: 'grok-bot', label: 'Grok Bot', defaultEngine: 'grok-bot', available: false, unavailableReason: '当前账号下 Agent 均已有会话', requiresWorkspace: false, autoWritesRules: false, supportsModelOptions: false, deliveryFormat: 'inline', deliveryNote: '', variants: [], agents: [] },
+      { id: 'claude', label: 'Claude Code', defaultEngine: 'claude', available: true, requiresWorkspace: true, autoWritesRules: false, supportsModelOptions: true, deliveryFormat: 'file_ref', deliveryNote: '', variants: [], agents: [] },
+      { id: 'antigravity', label: 'Antigravity', defaultEngine: 'antigravity', available: true, requiresWorkspace: true, autoWritesRules: false, supportsModelOptions: true, deliveryFormat: 'file_ref', deliveryNote: '', variants: [], agents: [] },
+      { id: 'kiro', label: 'Kiro', defaultEngine: 'kiro', available: true, requiresWorkspace: true, autoWritesRules: false, supportsModelOptions: true, deliveryFormat: 'file_ref', deliveryNote: '', variants: [{ id: 'kiro', label: 'Kiro CLI', engine: 'kiro', available: true, isDefault: true }, { id: 'kiro-ide', label: 'Kiro IDE', engine: 'kiro-ide', available: true, isDefault: false }], agents: [] },
+    ],
     deliveryFormat: overrides.deliveryFormat || null,
     deliveryBadge: overrides.deliveryBadge || null,
     inlineRecommendSummary: !!overrides.inlineRecommendSummary,
@@ -232,7 +275,25 @@ function samplePreview(overrides = {}) {
       if (req.op === 'migrate_legacy') return { ok: true, migrated: req.items, skipped: [] };
       if (req.op === 'status') return { ok: true, available: true, handoffs: handoffList, activeCount: handoffList.filter(h => h.phase !== 'completed').length };
       if (req.op === 'write_rules') return { ok: true, path: '/proj/b/.cursor/rules/linger.mdc' };
+      if (req.op === 'compose_models') {
+        return {
+          ok: true,
+          models: [{ id: 'gpt-5.4', displayName: 'GPT-5.4', reasoningEfforts: [{ effort: 'high', label: 'High' }] }],
+          modes: [{ id: 'agent', name: 'Agent' }],
+        };
+      }
       if (req.op === 'preview') {
+        if (req.targetMode === 'create_new') {
+          const spec = req.targetCreate || { engine: 'claude', workspace: '/proj/a' };
+          return samplePreview({
+            targetMode: 'create_new',
+            selectedCreateSpec: spec,
+            selectedCreateAvailable: true,
+            deliveryFormat: spec.engine === 'chatgpt' ? 'inline' : 'file_ref',
+            deliveryBadge: spec.engine === 'chatgpt' ? '已内联' : '文件引用',
+            previewPrompt: '[LINGER HANDOFF — AUTO CREATE ' + spec.engine + ']',
+          });
+        }
         if (req.targetId === 'chatgpt-1') {
           return samplePreview({
             selectedTargetId: 'chatgpt-1',
@@ -246,15 +307,18 @@ function samplePreview(overrides = {}) {
         return samplePreview();
       }
       if (req.op === 'start') {
+        const isCreate = req.targetMode === 'create_new';
         const done = {
-          id: 'handoff-1',
+          id: isCreate ? 'handoff-create-1' : 'handoff-1',
           revision: 3,
           sourceId: req.sourceId,
           sourceTitle: '源任务',
           sourceEngine: 'cursor',
-          targetId: req.targetId,
-          targetTitle: 'ChatGPT 目标',
-          targetEngine: 'chatgpt',
+          targetId: isCreate ? 'chatgpt-auto-99' : req.targetId,
+          targetTitle: isCreate ? '源任务' : 'ChatGPT 目标',
+          targetEngine: isCreate ? (req.targetCreate?.engine || 'chatgpt') : 'chatgpt',
+          targetMode: isCreate ? 'create_new' : 'existing',
+          targetCreated: isCreate,
           phase: 'completed',
           statusMessage: '已完成转移至「ChatGPT 目标」',
         };
@@ -321,6 +385,46 @@ function samplePreview(overrides = {}) {
   await new Promise(r => setTimeout(r, 15));
   assert.deepEqual(jumped, [{ id: 'chatgpt-1', engine: 'chatgpt' }], 'completed transfer must switch client and session');
 
+  // 1b. Desktop auto-create target flow: switch to 自动新建会话, pick ChatGPT silent + workspace + model, start & jump
+  await api.open('cursor-src-1');
+  const createTabBtn = desktopEnv.body.queryAll(n => n.dataset?.targetMode === 'create_new')[0];
+  assert.ok(createTabBtn, 'modal must offer 自动新建会话 segmented button');
+  await createTabBtn.click();
+  await new Promise(r => setTimeout(r, 15));
+  const clientCards = desktopEnv.body.queryAll(n => !!n.dataset?.newClient);
+  assert.equal(clientCards.length, 7, 'auto-create grid must render all 7 clients');
+
+  const chatgptCard = desktopEnv.body.queryAll(n => n.dataset?.newClient === 'chatgpt')[0];
+  await chatgptCard.click();
+  await new Promise(r => setTimeout(r, 15));
+  const silentPill = desktopEnv.body.queryAll(n => n.dataset?.variantId === 'silent')[0];
+  assert.ok(silentPill, 'ChatGPT auto-create must expose silent variant');
+  await silentPill.click();
+  await new Promise(r => setTimeout(r, 15));
+  const wsSel = desktopEnv.body.queryAll(n => n.dataset?.role === 'target-workspace')[0];
+  assert.ok(wsSel, 'workspace selector must render');
+  await wsSel.change('/proj/b');
+  await new Promise(r => setTimeout(r, 15));
+  const advToggle = desktopEnv.body.queryAll(n => n.className === 'lsh-advanced-toggle')[0];
+  assert.ok(advToggle, 'advanced model options toggle must render');
+  await advToggle.click();
+  await new Promise(r => setTimeout(r, 15));
+  const modelSel = desktopEnv.body.queryAll(n => n.dataset?.role === 'target-model')[0];
+  assert.ok(modelSel, 'compose_models should populate model select');
+  await modelSel.change('gpt-5.4');
+
+  const createStartBtn = desktopEnv.body.queryAll(n => n.tagName === 'BUTTON' && n.textContent === '新建会话并转移')[0];
+  assert.ok(createStartBtn && !createStartBtn.disabled, '新建会话并转移 button must be enabled');
+  await createStartBtn.click();
+  await new Promise(r => setTimeout(r, 15));
+  const createStartCall = desktopCalls.filter(c => c.request?.op === 'start').pop();
+  assert.equal(createStartCall.request.targetMode, 'create_new');
+  assert.equal(createStartCall.request.targetCreate.engine, 'chatgpt');
+  assert.equal(createStartCall.request.targetCreate.transport, 'silent');
+  assert.equal(createStartCall.request.targetCreate.workspace, '/proj/b');
+  assert.equal(createStartCall.request.targetCreate.model, 'gpt-5.4');
+  assert.deepEqual(jumped[jumped.length - 1], { id: 'chatgpt-auto-99', engine: 'chatgpt' }, 'auto-created transfer must jump to new session');
+
   // 2. Mobile test: bindMenu + /api/session-handoff request + delivery_unknown banner reconcile
   const mobileCalls = [];
   const mobileEnv = makeSandbox({ desktop: false });
@@ -384,5 +488,70 @@ function samplePreview(overrides = {}) {
   const entry = mobileApi.bindMenu({ desktop: false, getAutomationContext: () => ({ sessionId: 'chatgpt-1' }) }, menu, () => {});
   assert.ok(entry && entry.textContent.includes('转移恢复'), 'mobile menu must include transfer entry');
 
-  console.log(JSON.stringify({ ok: true, desktopGroups: 7, legacyMigrated: true, mobileMenuAndReconcile: true }));
+  // 3. Retry create target banner action on failed auto-create handoff
+  const retryCalls = [];
+  const retryEnv = makeSandbox({ desktop: false });
+  const retryApi = retryEnv.window.lingerSessionHandoff;
+  retryApi.bindPhone({
+    request: async req => {
+      retryCalls.push(req);
+      if (req.op === 'status') {
+        return {
+          ok: true,
+          handoffs: [{
+            id: 'h-retry-create',
+            revision: 4,
+            sourceId: 'claude-src',
+            sourceTitle: '架构评审',
+            sourceEngine: 'claude',
+            targetId: '',
+            targetTitle: 'Antigravity（新会话）',
+            targetEngine: 'antigravity',
+            targetMode: 'create_new',
+            targetCreateFailed: true,
+            phase: 'failed',
+            statusMessage: '摘要已保存，但自动创建 Antigravity 新会话失败',
+          }],
+        };
+      }
+      if (req.op === 'reconcile') {
+        return {
+          status: 'target_created',
+          detail: '已重新创建目标会话并继续投递',
+          handoff: {
+            id: 'h-retry-create',
+            revision: 7,
+            sourceId: 'claude-src',
+            sourceTitle: '架构评审',
+            sourceEngine: 'claude',
+            targetId: 'antigravity-new-1',
+            targetTitle: '架构评审',
+            targetEngine: 'antigravity',
+            targetMode: 'create_new',
+            targetCreated: true,
+            targetCreateFailed: false,
+            phase: 'completed',
+            statusMessage: '已完成转移',
+          },
+        };
+      }
+      return { ok: true };
+    },
+    context: () => ({ sessionId: 'claude-src' }),
+    openTarget: () => {},
+    toast: () => {},
+  });
+  retryApi.setActiveSession('claude-src');
+  await retryApi.refresh();
+  const retryBanner = retryEnv.body.queryAll(n => n.id === 'linger-session-handoff-banner')[0];
+  assert.ok(retryBanner && !retryBanner.hidden, 'failed target_create banner must appear');
+  const retryBtn = retryBanner.queryAll(n => n.tagName === 'BUTTON' && n.textContent === '重试创建目标会话')[0];
+  assert.ok(retryBtn, 'failed target_create banner must offer retry_create_target button');
+  await retryBtn.click();
+  assert.ok(
+    retryCalls.some(c => c.op === 'reconcile' && c.handoffId === 'h-retry-create' && c.confirmAction === 'retry_create_target'),
+    'clicking retry button must invoke reconcile retry_create_target'
+  );
+
+  console.log(JSON.stringify({ ok: true, desktopGroups: 7, autoCreateClients: 7, retryCreateBanner: true, legacyMigrated: true, mobileMenuAndReconcile: true }));
 })();

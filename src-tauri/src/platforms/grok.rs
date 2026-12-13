@@ -310,6 +310,19 @@ pub(crate) fn probe_account(directory: &Path) -> Result<managed::Identity, Strin
     identity
 }
 
+pub(crate) fn probe_current_account(directory: &Path) -> Result<managed::Identity, String> {
+    let runtime = Arc::new(GrokRuntime::with_home(directory.to_owned(), None));
+    let identity = (|| {
+        runtime.ensure_initialized_for(Duration::from_secs(7))
+            .map_err(|_| "无法读取 Grok CLI 登录，请检查安装后重新检测")?;
+        let reading = runtime.rpc_wait("_x.ai/auth/info", json!({}), Some(Duration::from_secs(4)), None, None)
+            .map_err(|_| "Grok CLI 未返回登录身份，请检查版本或登录后重试")?;
+        accounts::identity(&reading)
+    })();
+    runtime.on_agent_exit();
+    identity
+}
+
 pub(crate) fn probe_account_quota(profile: &managed::Profile, query: managed::QuotaQuery<'_>) -> Option<managed::QuotaWindow> {
     let directory = accounts::directory(profile).ok()?;
     let runtime = Arc::new(GrokRuntime::with_home(directory.to_owned(), None));
@@ -1761,21 +1774,24 @@ impl GrokRuntime {
     }
 
     pub fn cancel(&self, linger_id: &str) -> Result<(), String> {
-        for response in self.decisions.cancel_responses(linger_id) { let _=self.write_json(&response); }
-        let acp = self
-            .mapped_acp(linger_id)
-            .unwrap_or_else(|| Self::acp_of(linger_id).to_string());
-        let has_agent = {
-            let inner = self.inner.lock().expect("grok lock");
-            inner.stdin.is_some()
-        };
-        if has_agent {
-            let _ = self.write_json(&json!({
-                "jsonrpc": "2.0",
-                "method": "session/cancel",
-                "params": { "sessionId": acp }
-            }));
+        let acp = self.mapped_acp(linger_id);
+        {
+            let mut inner = self.inner.lock().expect("grok lock");
+            let active = inner.generating.contains(linger_id);
+            if active && (acp.is_none() || inner.stdin.is_none()) {
+                return Err("Grok CLI 原会话的运行连接未确认，未标记为已停止".into());
+            }
+            if let (Some(session), Some(stdin)) = (acp, inner.stdin.as_mut()) {
+                let cancel = json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": { "sessionId": session }
+                });
+                stdin.write_all(format!("{cancel}\n").as_bytes()).and_then(|_| stdin.flush())
+                    .map_err(|error| format!("Grok CLI 取消请求写入失败：{error}"))?;
+            }
         }
+        for response in self.decisions.cancel_responses(linger_id) { let _=self.write_json(&response); }
         let mut inner = self.inner.lock().expect("grok lock");
         inner.generating.remove(linger_id);
         let wait = inner.wait.clone();
@@ -3364,6 +3380,16 @@ mod tests {
             .expect("already loaded");
         assert_eq!(again, loaded);
         rt.cancel("mcp-9-1").expect("cancel");
+    }
+
+    #[test]
+    fn stop_disconnected_active_grok_preserves_turn() {
+        let runtime = GrokRuntime::new();
+        let id = "grok-test-stop-disconnected";
+        runtime.begin_prompt(id);
+        runtime.inner.lock().unwrap().linger_of.insert("native-session".into(),id.into());
+        assert!(runtime.cancel(id).is_err());
+        assert!(runtime.is_generating(id));
     }
 
     #[test]

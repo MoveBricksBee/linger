@@ -39,6 +39,88 @@ impl HandoffMode {
     }
 }
 
+/// 目标选择模式：选择已有会话，或在目标客户端自动新建会话。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffTargetMode {
+    #[default]
+    #[serde(alias = "existing_session")]
+    Existing,
+    #[serde(alias = "new_session", alias = "new")]
+    CreateNew,
+}
+
+impl HandoffTargetMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Existing => "existing",
+            Self::CreateNew => "create_new",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim() {
+            "" | "existing" | "existing_session" => Ok(Self::Existing),
+            "create_new" | "new_session" | "new" => Ok(Self::CreateNew),
+            other => Err(format!("不支持的目标模式：{other}")),
+        }
+    }
+}
+
+/// 自动新建目标会话时的配置规格（全部可选参数留空则沿用目标客户端默认）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetCreateSpec {
+    pub engine: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub transport: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub agent_name: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub max_mode: bool,
+    #[serde(default)]
+    pub model_params: Option<Value>,
+}
+
+impl TargetCreateSpec {
+    pub fn normalized(mut self) -> Self {
+        let clean = |v: Option<String>| {
+            v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        };
+        self.engine = self.engine.trim().to_ascii_lowercase();
+        self.workspace = clean(self.workspace)
+            .map(|s| super::capabilities::normalize_path_str(&s));
+        self.transport = clean(self.transport).map(|s| s.to_ascii_lowercase());
+        self.agent_id = clean(self.agent_id);
+        self.agent_name = clean(self.agent_name);
+        self.mode = clean(self.mode);
+        self.model = clean(self.model);
+        self.effort = clean(self.effort);
+        if self
+            .model_params
+            .as_ref()
+            .is_some_and(|v| v.is_null() || v.as_array().is_some_and(|a| a.is_empty()))
+        {
+            self.model_params = None;
+        }
+        self
+    }
+
+    pub fn is_silent_chatgpt(&self) -> bool {
+        self.engine == "chatgpt" && self.transport.as_deref() == Some("silent")
+    }
+}
+
 /// 转移任务状态机阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +130,7 @@ pub enum HandoffPhase {
     SummaryRequested,
     SummaryNeedsConfirm,
     SummaryReady,
+    CreatingTarget,
     WaitingTarget,
     Delivering,
     Delivered,
@@ -65,6 +148,7 @@ impl HandoffPhase {
             Self::SummaryRequested => "summary_requested",
             Self::SummaryNeedsConfirm => "summary_needs_confirm",
             Self::SummaryReady => "summary_ready",
+            Self::CreatingTarget => "creating_target",
             Self::WaitingTarget => "waiting_target",
             Self::Delivering => "delivering",
             Self::Delivered => "delivered",
@@ -218,6 +302,60 @@ pub struct ModeAvailability {
     pub recommended: bool,
 }
 
+/// 可供「自动新建目标会话」选择的工作区目录候选项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceChoice {
+    pub path: String,
+    pub name: String,
+    pub source: String,
+    pub has_cursor_window: bool,
+}
+
+/// Grok Bot 自动新建/绑定目标时可选的 Agent 项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewTargetAgentOption {
+    pub agent_id: String,
+    pub name: String,
+    pub has_existing_session: bool,
+    pub existing_session_id: Option<String>,
+}
+
+/// 目标客户端的可选形态/通道（例如 ChatGPT 桌面/静默、Kiro CLI/IDE）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewTargetVariantOption {
+    pub id: String,
+    pub label: String,
+    pub engine: String,
+    pub transport: Option<String>,
+    pub available: bool,
+    pub unavailable_reason: Option<String>,
+    pub is_default: bool,
+}
+
+/// 弹窗「自动新建会话」页签中的单个目标客户端评估项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewTargetClientOption {
+    pub id: String,
+    pub label: String,
+    pub default_engine: String,
+    pub default_transport: Option<String>,
+    pub available: bool,
+    pub unavailable_reason: Option<String>,
+    pub requires_workspace: bool,
+    pub auto_writes_rules: bool,
+    pub supports_model_options: bool,
+    pub delivery_format: DeliveryFormat,
+    pub delivery_note: String,
+    pub rules_path: Option<String>,
+    pub variants: Vec<NewTargetVariantOption>,
+    pub agents: Vec<NewTargetAgentOption>,
+    pub capabilities: ClientCapabilities,
+}
+
 /// `preview` 接口返回的完整前端渲染模型。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -235,6 +373,13 @@ pub struct HandoffPreview {
     pub modes: Vec<ModeAvailability>,
     pub groups: Vec<TargetClientGroup>,
     pub selected_target_id: Option<String>,
+    pub target_mode: HandoffTargetMode,
+    pub selected_create_spec: Option<TargetCreateSpec>,
+    pub selected_create_available: bool,
+    pub selected_create_reason: Option<String>,
+    pub new_clients: Vec<NewTargetClientOption>,
+    pub workspace_choices: Vec<WorkspaceChoice>,
+    pub default_workspace: Option<String>,
     pub selected_mode: HandoffMode,
     pub delivery_format: Option<DeliveryFormat>,
     pub delivery_badge: Option<String>,
@@ -261,6 +406,14 @@ pub struct HandoffRecord {
     pub target_title: String,
     pub target_engine: String,
     pub target_workspace: Option<String>,
+    #[serde(default)]
+    pub target_mode: HandoffTargetMode,
+    #[serde(default)]
+    pub target_create: Option<TargetCreateSpec>,
+    #[serde(default)]
+    pub target_created: bool,
+    #[serde(default)]
+    pub target_create_failed: bool,
     pub mode: HandoffMode,
     pub phase: HandoffPhase,
     pub delivery_format: DeliveryFormat,

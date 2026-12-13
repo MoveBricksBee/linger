@@ -825,3 +825,548 @@ pub fn evaluate_source_modes(
         },
     ]
 }
+
+/// 单个客户端引擎的本机安装检测结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientInstallStatus {
+    pub installed: bool,
+    pub detail: Option<String>,
+}
+
+impl Default for ClientInstallStatus {
+    fn default() -> Self {
+        Self {
+            installed: true,
+            detail: None,
+        }
+    }
+}
+
+/// 评估「自动新建目标会话」时所需的宿主环境快照（纯数据，便于单测注入）。
+#[derive(Debug, Clone)]
+pub struct CreateEnvironment {
+    pub installations: BTreeMap<String, ClientInstallStatus>,
+    pub cursor_online_workspaces: Vec<String>,
+    pub default_engines: BTreeMap<String, String>,
+    pub grok_bot_agents: Vec<(String, String)>,
+    pub default_chatgpt_transport: String,
+    pub enforce_workspace_dir_exists: bool,
+}
+
+impl Default for CreateEnvironment {
+    fn default() -> Self {
+        Self {
+            installations: BTreeMap::new(),
+            cursor_online_workspaces: Vec::new(),
+            default_engines: BTreeMap::new(),
+            grok_bot_agents: Vec::new(),
+            default_chatgpt_transport: "desktop".into(),
+            enforce_workspace_dir_exists: true,
+        }
+    }
+}
+
+impl CreateEnvironment {
+    pub fn from_live(store: &crate::store::Store, bridge: &crate::autochat::LingerBridge) -> Self {
+        let mut env = Self::default();
+        if let Ok(inv) = crate::commands::inventory_for_host(store) {
+            if let Some(products) = inv.get("products").and_then(Value::as_array) {
+                for product in products {
+                    if let Some(variants) = product.get("variants").and_then(Value::as_array) {
+                        for variant in variants {
+                            let Some(engine) = variant.get("engine").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let inst = &variant["installation"];
+                            let status = inst["status"].as_str().unwrap_or("unknown");
+                            let can_start = inst.get("canStart").and_then(Value::as_bool) != Some(false);
+                            let installed = status == "detected" && can_start;
+                            let detail = inst
+                                .get("detail")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .or_else(|| match status {
+                                    "notDetected" => Some("本机未检测到该客户端安装".into()),
+                                    "unsupported" => Some("当前操作系统不支持该客户端".into()),
+                                    "incomplete" => Some("客户端安装不完整".into()),
+                                    _ => None,
+                                });
+                            env.installations.insert(
+                                engine.to_string(),
+                                ClientInstallStatus { installed, detail },
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(clients) = inv.get("sessionClients").and_then(Value::as_array) {
+                for item in clients {
+                    if let (Some(id), Some(def)) = (
+                        item.get("id").and_then(Value::as_str),
+                        item.get("defaultEngine").and_then(Value::as_str),
+                    ) {
+                        env.default_engines.insert(id.to_string(), def.to_string());
+                    }
+                }
+            }
+        }
+
+        for row in bridge.client_summaries() {
+            if let Some(path) = row
+                .get("workspacePaths")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let norm = normalize_path_str(path);
+                if !env.cursor_online_workspaces.iter().any(|p| p == &norm) {
+                    env.cursor_online_workspaces.push(norm);
+                }
+            }
+        }
+
+        let (agents, _) = crate::platforms::grok_bot::resolve_agents();
+        env.grok_bot_agents = agents
+            .into_iter()
+            .filter(|a| !a.id.trim().is_empty())
+            .map(|a| {
+                let name = if a.name.trim().is_empty() {
+                    a.id.clone()
+                } else {
+                    a.name
+                };
+                (a.id, name)
+            })
+            .collect();
+
+        env
+    }
+
+    pub fn install_blocker(&self, engine: &str, label: &str) -> Option<String> {
+        let status = self.installations.get(engine)?;
+        if status.installed {
+            None
+        } else {
+            Some(
+                status
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| format!("本机未检测到 {label} 安装")),
+            )
+        }
+    }
+
+    pub fn has_cursor_window_for(&self, workspace: &str) -> bool {
+        let key = crate::autochat::linger_bridge::normalize_group_key(workspace);
+        if key.is_empty() {
+            return false;
+        }
+        self.cursor_online_workspaces.iter().any(|candidate| {
+            crate::autochat::linger_bridge::normalize_group_key(candidate) == key
+                || same_file::is_same_file(candidate, workspace).unwrap_or(false)
+        })
+    }
+}
+
+fn workspace_display_name(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+        .to_string()
+}
+
+/// 聚合「自动新建目标会话」可选的项目目录列表（源会话目录、活跃目录、Cursor 在线窗口目录、已有项目分组）。
+pub fn collect_workspace_choices(
+    sessions: &[Session],
+    source_workspace: Option<&str>,
+    fallback_workspace: Option<&str>,
+    grok_bot_account: Option<&str>,
+    env: &CreateEnvironment,
+) -> Vec<WorkspaceChoice> {
+    let mut out: Vec<WorkspaceChoice> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let mut push = |raw: &str, source: &str| {
+        let norm = normalize_path_str(raw);
+        if norm.is_empty() {
+            return;
+        }
+        let key = crate::autochat::linger_bridge::normalize_group_key(&norm);
+        if key.is_empty() || !seen.insert(key) {
+            return;
+        }
+        let has_cursor_window = env.has_cursor_window_for(&norm);
+        out.push(WorkspaceChoice {
+            name: workspace_display_name(&norm),
+            path: norm,
+            source: source.into(),
+            has_cursor_window,
+        });
+    };
+
+    if let Some(ws) = source_workspace {
+        push(ws, "source");
+    }
+    if let Some(ws) = fallback_workspace {
+        push(ws, "active");
+    }
+    for ws in &env.cursor_online_workspaces {
+        push(ws, "cursor_window");
+    }
+    for session in sessions {
+        if !crate::session_list::visible(session, grok_bot_account) {
+            continue;
+        }
+        if crate::platforms::chatgpt_lifecycle::deleted(session) {
+            continue;
+        }
+        if let Some(ws) = session_workspace(session) {
+            push(&ws, "project");
+        }
+    }
+    out
+}
+
+fn collect_grok_bot_agent_options(
+    sessions: &[Session],
+    grok_bot_account: Option<&str>,
+    env: &CreateEnvironment,
+) -> Vec<NewTargetAgentOption> {
+    let mut existing_by_agent: BTreeMap<String, String> = BTreeMap::new();
+    for session in sessions {
+        if detect_engine(session) != "grok-bot" {
+            continue;
+        }
+        if !crate::session_list::visible(session, grok_bot_account)
+            || crate::platforms::chatgpt_lifecycle::deleted(session)
+            || crate::platforms::chatgpt_lifecycle::closed(session)
+        {
+            continue;
+        }
+        if let Some(aid) = session
+            .extra
+            .get(crate::platforms::grok_bot::EXTRA_BOT_AGENT_ID)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            existing_by_agent
+                .entry(aid.to_string())
+                .or_insert_with(|| session.id.clone());
+        }
+    }
+    env.grok_bot_agents
+        .iter()
+        .map(|(agent_id, name)| {
+            let existing = existing_by_agent.get(agent_id).cloned();
+            NewTargetAgentOption {
+                agent_id: agent_id.clone(),
+                name: name.clone(),
+                has_existing_session: existing.is_some(),
+                existing_session_id: existing,
+            }
+        })
+        .collect()
+}
+
+fn check_workspace_for_engine(
+    engine: &str,
+    workspace: Option<&str>,
+    env: &CreateEnvironment,
+) -> Option<String> {
+    if engine == "grok-bot" {
+        return None;
+    }
+    let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some("请先选择目标项目目录".into());
+    };
+    if env.enforce_workspace_dir_exists && !Path::new(ws).is_dir() {
+        return Some(format!("目标项目目录不存在：{ws}"));
+    }
+    if engine == "cursor" {
+        if let Err(err) = crate::commands::reject_unsafe_cursor_workspace(ws) {
+            return Some(err);
+        }
+        if !env.has_cursor_window_for(ws) {
+            return Some("所选项目没有在线的 Cursor 窗口，请先在 Cursor 中打开该项目或切换已打开的目录".into());
+        }
+    }
+    None
+}
+
+/// 校验并解析一个「自动新建目标会话」配置（`preview` 与 `start` 共同调用，保证前后端规则一致）。
+#[derive(Debug, Clone)]
+pub struct ValidatedCreateTarget {
+    pub spec: TargetCreateSpec,
+    pub capabilities: ClientCapabilities,
+    pub delivery_format: DeliveryFormat,
+    pub delivery_note: String,
+    pub rules: RulesResolution,
+    pub provisional_title: String,
+    pub available: bool,
+    pub unavailable_reason: Option<String>,
+}
+
+pub fn validate_create_spec(
+    ctx: &AvailabilityContext<'_>,
+    sessions: &[Session],
+    env: &CreateEnvironment,
+    raw_spec: TargetCreateSpec,
+    default_workspace: Option<&str>,
+) -> ValidatedCreateTarget {
+    let mut spec = raw_spec.normalized();
+    if spec.engine.is_empty() {
+        spec.engine = "chatgpt".into();
+    }
+    if spec.engine == "chatgpt" && spec.transport.is_none() {
+        spec.transport = Some(env.default_chatgpt_transport.clone());
+    }
+    if spec.engine != "grok-bot" && spec.workspace.is_none() {
+        spec.workspace = default_workspace
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_path_str);
+    }
+
+    let silent = spec.is_silent_chatgpt();
+    let ws_ref = spec.workspace.as_deref();
+    let caps = capabilities_for_engine(&spec.engine, ws_ref.is_some(), silent);
+    let rules = resolve_rules_for_target(
+        &caps.engine,
+        ws_ref,
+        ctx.fallback_workspace,
+        ctx.check_default_mcp_peers,
+    );
+    let (delivery_format, delivery_note) =
+        resolve_delivery_format(&caps, ws_ref, ctx.export_dir);
+
+    let mut unavailable_reason: Option<String> = None;
+
+    if !matches!(
+        spec.engine.as_str(),
+        "chatgpt" | "cursor" | "grok" | "grok-bot" | "claude" | "antigravity" | "kiro" | "kiro-ide"
+    ) {
+        unavailable_reason = Some(format!("不支持自动新建目标客户端：{}", spec.engine));
+    }
+
+    if unavailable_reason.is_none() && spec.engine == "chatgpt" {
+        if let Some(ref tr) = spec.transport {
+            if !matches!(tr.as_str(), "desktop" | "silent") {
+                unavailable_reason = Some(format!("无效的 ChatGPT 通道：{tr}"));
+            }
+        }
+    }
+
+    if unavailable_reason.is_none() {
+        unavailable_reason = env.install_blocker(&spec.engine, &caps.label);
+    }
+
+    if unavailable_reason.is_none() && spec.engine == "chatgpt" && ctx.chatgpt_signed_out {
+        unavailable_reason = Some("ChatGPT 账号未登录".into());
+    }
+
+    if unavailable_reason.is_none() {
+        unavailable_reason = check_workspace_for_engine(&spec.engine, ws_ref, env);
+    }
+
+    // Cursor 新建会话会自动补写 .cursor/rules/linger.mdc，仅 MCP/规则冲突时阻断。
+    if unavailable_reason.is_none() && spec.engine == "cursor" && rules.status == "conflict" {
+        unavailable_reason = rules
+            .reason
+            .clone()
+            .or_else(|| Some("目标工作区存在同功能 wait MCP / 规则冲突".into()));
+    }
+
+    if unavailable_reason.is_none() && spec.engine == "grok-bot" {
+        let agents = collect_grok_bot_agent_options(sessions, ctx.grok_bot_account, env);
+        let unbound: Vec<&NewTargetAgentOption> = agents
+            .iter()
+            .filter(|a| !a.has_existing_session)
+            .collect();
+        if let Some(ref aid) = spec.agent_id {
+            match agents.iter().find(|a| a.agent_id == *aid) {
+                None => {
+                    unavailable_reason = Some("所选 Grok Bot Agent 在当前账号下不可用".into());
+                }
+                Some(agent) if agent.has_existing_session => {
+                    unavailable_reason = Some(
+                        "该 Grok Bot Agent 已有对应会话，请切到「选择已有会话」直接转移".into(),
+                    );
+                }
+                Some(agent) => {
+                    if spec.agent_name.is_none() {
+                        spec.agent_name = Some(agent.name.clone());
+                    }
+                }
+            }
+        } else if let Some(first) = unbound.first() {
+            spec.agent_id = Some(first.agent_id.clone());
+            spec.agent_name = Some(first.name.clone());
+        } else if agents.is_empty() {
+            unavailable_reason = Some("未检测到当前账号下可用的 Grok Bot Agent".into());
+        } else {
+            unavailable_reason = Some(
+                "Grok Bot 无法新建远端 Agent，当前账号下 Agent 均已有会话，请切到「选择已有会话」"
+                    .into(),
+            );
+        }
+    }
+
+    let provisional_title = if spec.engine == "grok-bot" {
+        spec.agent_name
+            .as_deref()
+            .map(|name| format!("{name}（新会话）"))
+            .unwrap_or_else(|| format!("{}（新会话）", caps.label))
+    } else {
+        format!("{}（新会话）", caps.label)
+    };
+
+    ValidatedCreateTarget {
+        spec,
+        capabilities: caps,
+        delivery_format,
+        delivery_note,
+        rules,
+        provisional_title,
+        available: unavailable_reason.is_none(),
+        unavailable_reason,
+    }
+}
+
+/// 评估全部 7 个客户端在「自动新建目标会话」模式下的可用状态与默认配置。
+pub fn evaluate_new_clients(
+    ctx: &AvailabilityContext<'_>,
+    sessions: &[Session],
+    env: &CreateEnvironment,
+    selected_workspace: Option<&str>,
+) -> Vec<NewTargetClientOption> {
+    let mut out = Vec::with_capacity(GROUP_ORDER.len());
+    for &(group_id, group_label) in GROUP_ORDER {
+        let mut variants = Vec::new();
+        let mut agents = Vec::new();
+        let (default_engine, default_transport, requires_workspace, auto_writes_rules, supports_model_options) =
+            match group_id {
+                "chatgpt" => {
+                    let def_tr = if env.default_chatgpt_transport == "silent" {
+                        "silent"
+                    } else {
+                        "desktop"
+                    };
+                    for (tr, label) in [("desktop", "ChatGPT 桌面版"), ("silent", "ChatGPT 静默后台")] {
+                        let v = validate_create_spec(
+                            ctx,
+                            sessions,
+                            env,
+                            TargetCreateSpec {
+                                engine: "chatgpt".into(),
+                                workspace: selected_workspace.map(str::to_string),
+                                transport: Some(tr.into()),
+                                ..Default::default()
+                            },
+                            selected_workspace,
+                        );
+                        variants.push(NewTargetVariantOption {
+                            id: tr.into(),
+                            label: label.into(),
+                            engine: "chatgpt".into(),
+                            transport: Some(tr.into()),
+                            available: v.available,
+                            unavailable_reason: v.unavailable_reason,
+                            is_default: tr == def_tr,
+                        });
+                    }
+                    ("chatgpt".to_string(), Some(def_tr.to_string()), true, false, true)
+                }
+                "kiro" => {
+                    let pref = env
+                        .default_engines
+                        .get("kiro")
+                        .map(String::as_str)
+                        .unwrap_or("kiro");
+                    let mut chosen_def = pref.to_string();
+                    for (eng, label) in [("kiro", "Kiro CLI"), ("kiro-ide", "Kiro IDE")] {
+                        let v = validate_create_spec(
+                            ctx,
+                            sessions,
+                            env,
+                            TargetCreateSpec {
+                                engine: eng.into(),
+                                workspace: selected_workspace.map(str::to_string),
+                                ..Default::default()
+                            },
+                            selected_workspace,
+                        );
+                        variants.push(NewTargetVariantOption {
+                            id: eng.into(),
+                            label: label.into(),
+                            engine: eng.into(),
+                            transport: None,
+                            available: v.available,
+                            unavailable_reason: v.unavailable_reason,
+                            is_default: eng == pref,
+                        });
+                    }
+                    // 若默认形态不可用而另一形态可用，自动回退到可用形态。
+                    if let Some(def_v) = variants.iter().find(|v| v.is_default) {
+                        if !def_v.available {
+                            if let Some(alt_eng) = variants.iter().find(|v| v.available).map(|v| v.engine.clone()) {
+                                chosen_def = alt_eng.clone();
+                                for v in &mut variants {
+                                    v.is_default = v.engine == alt_eng;
+                                }
+                            }
+                        }
+                    }
+                    (chosen_def, None, true, false, true)
+                }
+                "cursor" => ("cursor".to_string(), None, true, true, true),
+                "grok" => ("grok".to_string(), None, true, true, true),
+                "grok-bot" => {
+                    agents = collect_grok_bot_agent_options(sessions, ctx.grok_bot_account, env);
+                    ("grok-bot".to_string(), None, false, false, false)
+                }
+                "claude" => ("claude".to_string(), None, true, false, true),
+                "antigravity" => ("antigravity".to_string(), None, true, false, true),
+                other => (other.to_string(), None, true, false, false),
+            };
+
+        let validated = validate_create_spec(
+            ctx,
+            sessions,
+            env,
+            TargetCreateSpec {
+                engine: default_engine.clone(),
+                workspace: selected_workspace.map(str::to_string),
+                transport: default_transport.clone(),
+                ..Default::default()
+            },
+            selected_workspace,
+        );
+
+        out.push(NewTargetClientOption {
+            id: group_id.into(),
+            label: group_label.into(),
+            default_engine,
+            default_transport,
+            available: validated.available,
+            unavailable_reason: validated.unavailable_reason,
+            requires_workspace,
+            auto_writes_rules,
+            supports_model_options,
+            delivery_format: validated.delivery_format,
+            delivery_note: validated.delivery_note,
+            rules_path: validated.rules.path,
+            variants,
+            agents,
+            capabilities: validated.capabilities,
+        });
+    }
+    out
+}

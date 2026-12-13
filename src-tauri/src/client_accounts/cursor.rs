@@ -2,7 +2,7 @@ use super::managed::{self, Adapter, Identity, Profile};
 use super::Client;
 use crate::{autochat::LingerBridge, store::Store};
 use serde_json::{json, Value};
-use std::{path::PathBuf, sync::OnceLock, time::Duration};
+use std::{path::PathBuf, sync::OnceLock, time::{Duration, Instant}};
 
 const CLIENT: Client = Client::Cursor;
 static BRIDGE: OnceLock<LingerBridge> = OnceLock::new();
@@ -32,12 +32,16 @@ fn bridge() -> Result<LingerBridge, String> {
 }
 
 fn identity(bridge: &LingerBridge, target: &str) -> Result<Identity, String> {
+    identity_with_timeout(bridge, target, Duration::from_secs(4))
+}
+
+fn identity_with_timeout(bridge: &LingerBridge, target: &str, timeout: Duration) -> Result<Identity, String> {
     let value = bridge
         .send_command(
             target,
             "account.identity",
             json!({}),
-            Some(Duration::from_secs(4)),
+            Some(timeout),
         )
         .map_err(|_| "Cursor 窗口未提供账号身份，请更新 Linger 补丁并确认已登录")?;
     let key = value["key"]
@@ -52,6 +56,31 @@ fn identity(bridge: &LingerBridge, target: &str) -> Result<Identity, String> {
         key: key.into(),
         label: label.into(),
     })
+}
+
+pub(super) fn current_identity() -> Result<Identity, String> {
+    let bridge = bridge()?;
+    let windows = || {
+        let mut windows = bridge.connected_clients();
+        windows.sort_unstable();
+        windows
+    };
+    let targets = windows();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut account: Option<Identity> = None;
+    for target in &targets {
+        let time_left = deadline.checked_duration_since(Instant::now())
+            .ok_or("检测 Cursor 窗口超时，请重新检测")?;
+        let current = identity_with_timeout(&bridge, target, time_left.min(Duration::from_secs(4)))?;
+        if account.as_ref().is_some_and(|previous| previous.key != current.key) {
+            return Err("检测到多个在线 Cursor 账号，请填写要登记的邮箱".into());
+        }
+        account = Some(current);
+    }
+    if windows() != targets {
+        return Err("Cursor 已连接窗口发生变化，请重新检测".into());
+    }
+    account.ok_or_else(|| "没有已连接的 Cursor 窗口，请确认已登录且 Linger 补丁已连接".into())
 }
 
 fn register(_: &Store, email: Option<&str>) -> Result<(Option<PathBuf>, Identity), String> {
@@ -278,13 +307,25 @@ mod tests {
         let old = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
         let new = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
         let peer_a = Peer::start(&bridge, "workbench-a", "a@example.invalid", workspace, old);
-        let peer_b = Peer::start(&bridge, "workbench-b", "b@example.invalid", workspace, new);
         let request = |store: &Store, command, desktop| {
             crate::client_accounts::handle(store, command, desktop)
         };
         let list = |store: &Store| {
             request(store, json!({"clientId":"cursor","action":"list"}), true).unwrap()
         };
+        let detect = || request(&store, json!({
+            "clientId":"cursor","action":"detectCurrent","revision":list(&store)["revision"]
+        }), true).unwrap();
+        let first = detect();
+        assert_eq!(first["status"], "available");
+        let added = request(&store, json!({
+            "clientId":"cursor","action":"registerCurrent","revision":first["revision"],
+            "candidateId":first["candidateId"],
+        }), true).unwrap();
+        let a = added["currentId"].clone();
+        assert_eq!(detect()["currentId"], a);
+        let peer_b = Peer::start(&bridge, "workbench-b", "b@example.invalid", workspace, new);
+        assert_eq!(detect()["status"], "unavailable");
         let register = |email| {
             request(
                 &store,
@@ -294,7 +335,6 @@ mod tests {
             )
             .unwrap()
         };
-        let a = register("a@example.invalid")["accounts"][0]["id"].clone();
         let b = register("b@example.invalid")["accounts"][1]["id"].clone();
         let select = |id: &Value| {
             request(

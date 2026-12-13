@@ -19,6 +19,12 @@ fn register(_: &Store, input: Option<&str>) -> Result<(Option<PathBuf>, Identity
     Ok((Some(directory), identity))
 }
 
+pub(super) fn current_identity() -> Result<(PathBuf, Identity), String> {
+    let directory = managed::profile_directory(None, "GROK_HOME", ".grok")?;
+    let identity = crate::platforms::grok::probe_current_account(&directory)?;
+    Ok((directory, identity))
+}
+
 fn observe(_: &Store, profile: &Profile) -> Result<Identity, String> {
     crate::platforms::grok::probe_account(directory(profile)?)
 }

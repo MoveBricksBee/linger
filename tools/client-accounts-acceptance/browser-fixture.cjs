@@ -43,11 +43,12 @@ async function launchBrowser() {
   });
 }
 
-async function openFixture({ automaticClaude = false } = {}) {
+async function openFixture({ automaticClaude = false, discoverCurrent = false } = {}) {
   const states = new Map(clients.map(([id]) => [id, fixtureAccounts(id, id === 'chatgpt' || (id === 'claude' && automaticClaude))]));
   const requests = [];
   const reject = new Set();
   const foreign = new Set();
+  const detectionDelays = new Map();
   const browser = await launchBrowser();
   const server = createServer(async (req, res) => {
     try {
@@ -84,10 +85,29 @@ window.lingerClientAccounts.mountManagement(document.querySelector('main'), asyn
       const state = states.get(clientId);
       const json = (status, data) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(data));
       if (!state) return json(400, { error: '未知测试客户端' });
-      if (command.action === 'list') return json(200, foreign.has(clientId) ? states.get('chatgpt') : state);
+      if (command.action === 'list') return json(200, foreign.has(clientId) ? states.get('chatgpt') : {
+        ...state, ...(discoverCurrent && surface === 'desktop' ? { currentDetection: true } : {}),
+      });
       if (command.action === 'loginStatus') return json(200, { state: 'idle' });
       if (command.revision !== state.revision) return json(409, { error: '账号列表已改变，请刷新' });
-      if (command.action === 'select' && state.accounts.some(account => account.id === command.id)) {
+      if (discoverCurrent && surface === 'desktop' && command.action === 'detectCurrent') {
+        const delay = detectionDelays.get(clientId);
+        if (delay) await delay;
+        const label = `${clientId} fixture D`;
+        return json(200, state.accounts.some(row => row.id === 'D')
+          ? { status: 'registered', currentId: 'D', label, revision: state.revision }
+          : { status: state.automatic ? 'confirmBackup' : 'available', candidateId: clientId,
+            label, revision: state.revision });
+      } else if (discoverCurrent && surface === 'desktop' && command.action === 'registerCurrent') {
+        if (command.candidateId !== clientId || (state.automatic && !command.confirmed)) {
+          return json(400, { error: '无效的候选账号' });
+        }
+        const label = `${clientId} fixture D`;
+        state.accounts.push({ id: 'D', label });
+        if (clientId === 'chatgpt') state.desktopAccount = { id: 'D', label };
+        state.revision++;
+        return json(200, { status: 'added', currentId: 'D', label, revision: state.revision });
+      } else if (command.action === 'select' && state.accounts.some(account => account.id === command.id)) {
         if (reject.has(clientId)) return json(409, { error: '执行进程身份与目标账号不一致' });
         state.activeId = command.id;
       } else if (command.action === 'auto' && state.capabilities.automatic && typeof command.enabled === 'boolean') {
@@ -123,7 +143,7 @@ window.lingerClientAccounts.mountManagement(document.querySelector('main'), asyn
       await page.goto(`${origin}/${surface}`, { waitUntil: 'domcontentloaded' });
       await ready(page);
     }
-    return { browser, desktop, phone, states, requests, reject, foreign, close };
+    return { browser, desktop, phone, states, requests, reject, foreign, detectionDelays, close };
   } catch (error) {
     await close();
     throw error;

@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
+const runtime = require('./decision-test-runtime.cjs');
 const fixture = fs.readFileSync(path.join(__dirname, 'mobile-chat-scroll-smoke.cjs'), 'utf8');
 const host = new Function('require', '__dirname', fixture.slice(0, fixture.indexOf('(async()=>')) + `
   return { server, streams, errors, sid, message, emitState, emitMirror,
@@ -27,7 +28,7 @@ let browser;
   host.emitMirror(rows);
   await new Promise(resolve => host.server.listen(0, '127.0.0.1', resolve));
   browser = await playwright[engine].launch({ headless: true,
-    ...(engine === 'chromium' ? { executablePath: 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' } : {}) });
+    ...(engine === 'chromium' ? { executablePath: runtime.browserPath() } : {}) });
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   page.setDefaultTimeout(12000);
   page.on('pageerror', err => host.errors.push(err.message));

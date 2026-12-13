@@ -14,6 +14,18 @@ pub(crate) const ADAPTER: Adapter = Adapter {
 };
 
 fn register(_: &Store, input: Option<&str>) -> Result<(Option<PathBuf>, Identity), String> {
+    let directory = registration_directory(input)?;
+    let identity = crate::platforms::acp_cli::probe_kiro_account(&directory)?;
+    Ok((Some(directory), identity))
+}
+
+pub(super) fn current_identity() -> Result<(PathBuf, Identity), String> {
+    let directory = registration_directory(None)?;
+    let identity = crate::platforms::acp_cli::probe_current_kiro_account(&directory)?;
+    Ok((directory, identity))
+}
+
+fn registration_directory(input: Option<&str>) -> Result<PathBuf, String> {
     let directory = managed::profile_directory(input, "KIRO_HOME", ".kiro")?;
     if std::env::home_dir()
         .and_then(|home| dunce::canonicalize(home).ok())
@@ -21,8 +33,7 @@ fn register(_: &Store, input: Option<&str>) -> Result<(Option<PathBuf>, Identity
     {
         return Err("请选择专用 KIRO_HOME 配置目录".into());
     }
-    let identity = crate::platforms::acp_cli::probe_kiro_account(&directory)?;
-    Ok((Some(directory), identity))
+    Ok(directory)
 }
 
 fn observe(_: &Store, profile: &Profile) -> Result<Identity, String> {

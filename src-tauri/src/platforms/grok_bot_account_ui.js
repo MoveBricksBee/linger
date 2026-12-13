@@ -22,6 +22,10 @@ async function lingerBotAccount(action, target) {
   const trigger = unique(elements(document, '.sand-account-menu-trigger,.sand-account-button,[data-testid="account-menu-trigger"],[aria-haspopup]')
     .filter(element => element.matches('.sand-account-menu-trigger,.sand-account-button,[data-testid="account-menu-trigger"]') || labelled(element, triggerLabels)));
   let menu = accountMenu();
+  if (action === 'readSilent' && !menu) {
+    const label = trigger && email(trigger);
+    return label ? { ok: true, label } : { ok: false, reason: 'account-identity-unavailable' };
+  }
   const opened = !menu && !!trigger;
   if (opened) {
     trigger.click();
@@ -37,7 +41,7 @@ async function lingerBotAccount(action, target) {
   const profile = unique(elements(menu, '.sand-account-menu__identity,[data-current-account-email],[data-account-email][aria-current="true"],[data-account-slot][aria-selected="true"]'));
   const label = (profile && (text(profile.getAttribute('data-current-account-email')).toLowerCase() || email(profile))) ||
     (trigger && email(trigger));
-  if (action === 'read') {
+  if (action === 'read' || action === 'readSilent') {
     close();
     return label ? { ok: true, label } : { ok: false, reason: 'account-identity-unavailable' };
   }

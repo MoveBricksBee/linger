@@ -6510,9 +6510,12 @@ window.lingerStartMobile = async function (context) {
     signal: context.life.signal,
     request: window.lingerSessionHandoffRequest,
     context: window.lingerAutonomousContext,
-    openTarget: (id, engine) => {
-      if (engine) setClientEngine(engine === 'kiro-ide' ? 'kiro' : engine, { animateList: false });
-      openSession(id);
+    openTarget: (id, engine, title) => {
+      const normalizedEngine = engine === 'kiro-ide' ? 'kiro' : engine;
+      if (normalizedEngine) setClientEngine(normalizedEngine, { animateList: false });
+      const exists = !!frame?.sessions?.some(s => s?.id === id);
+      if (exists) openSession(id);
+      else openSession(id, title || '', { id, title: title || '', engine: normalizedEngine || engine || '' });
     },
     toast: (msg, opts) => showToast(msg, opts),
     refreshState: () => (view ? requestViewFrame(view) : undefined),
@@ -10257,7 +10260,142 @@ window.lingerStartMobile = async function (context) {
     return lingerMobileTurnActivity(steps);
   }
 
+  function antigravityMobileSteps(steps, hold = false) {
+    const api = window.lingerAntigravityMirror;
+    if (!api || !steps.some(step => api.native(step))) return steps;
+    return api.entries(steps).map(entry => {
+      if (entry.kind === 'group') {
+        const running = !hold && entry.steps.some(api.busy);
+        const failed = entry.steps.some(step => step.status === 'error');
+        return {
+          bubbleId: entry.key,
+          kind: 'tool',
+          label: 'antigravity_group',
+          detail: api.groupTitle(entry, hold),
+          status: running ? 'loading' : failed ? 'error' : 'completed',
+          live: running,
+          createdAt: entry.steps[0]?.createdAt || '',
+          facet: {
+            type: 'antigravity',
+            activity: 'group',
+            title: api.groupTitle(entry, hold),
+            steps: entry.steps,
+          },
+        };
+      }
+      if (entry.kind === 'steps') {
+        return {
+          ...entry.step,
+          facet: { ...(entry.step.facet || {}), type: 'antigravity', activity: 'steps', steps: entry.items },
+        };
+      }
+      if (entry.kind === 'notice') {
+        return {
+          ...entry.step,
+          facet: { ...(entry.step.facet || {}), type: 'antigravity', activity: 'notice', title: entry.title, noticeKind: entry.noticeKind },
+        };
+      }
+      return entry.step;
+    });
+  }
+
+  function renderAntigravityStep(step, allowLive, existing = null) {
+    const api = window.lingerAntigravityMirror;
+    const row = existing || document.createElement('div');
+    const act = step.facet?.activity || '';
+    row.className = 'turn-step turn-step--antigravity turn-step--ag-' + act;
+    row.dataset.stepId = step.bubbleId || '';
+    const busy = allowLive && turnStepBusy(step);
+    if (busy) row.classList.add('busy');
+
+    if (act === 'steps') {
+      const box = document.createElement('div');
+      box.className = 'ag-mobile-steps';
+      for (const item of step.facet?.steps || []) {
+        const st = String(item.status || 'pending');
+        const line = document.createElement('div');
+        line.className = 'ag-mobile-steps-item is-' + st;
+        const mark = document.createElement('span');
+        mark.className = 'ag-mobile-steps-mark';
+        mark.textContent = st === 'done' ? '✓' : st === 'in_progress' ? '⋯' : st === 'failed' ? '✕' : st === 'skipped' ? '−' : '○';
+        const text = document.createElement('span');
+        text.className = 'ag-mobile-steps-title';
+        text.textContent = item.title || '';
+        line.append(mark, text);
+        box.append(line);
+      }
+      row.replaceChildren(box);
+      row.dataset.state = 'completed';
+      return row;
+    }
+
+    if (act === 'notice') {
+      const prevOpen = existing?.querySelector('details')?.open || false;
+      const details = document.createElement('details');
+      details.className = 'ag-mobile-group ag-mobile-notice';
+      details.open = prevOpen;
+      const summary = document.createElement('summary');
+      summary.textContent = step.facet?.title || step.detail || '通知';
+      const body = document.createElement('pre');
+      body.className = 'ag-mobile-notice-body';
+      body.textContent = step.detail || '';
+      details.append(summary, body);
+      row.replaceChildren(details);
+      row.dataset.state = step.status || 'completed';
+      return row;
+    }
+
+    if (act === 'group') {
+      const prevOpen = existing?.querySelector('details')?.open || false;
+      const details = document.createElement('details');
+      details.className = 'ag-mobile-group';
+      details.open = prevOpen;
+      const summary = document.createElement('summary');
+      summary.textContent = step.facet?.title || step.detail || '执行步骤';
+      const list = document.createElement('div');
+      list.className = 'ag-mobile-group-items';
+      const fill = () => {
+        if (list.childElementCount) return;
+        for (const sub of step.facet?.steps || []) {
+          const item = document.createElement('div');
+          item.className = 'ag-mobile-item is-' + (api?.stepActivity?.(sub) || sub.kind || 'tool');
+          if (sub.kind === 'think') {
+            item.textContent = sub.detail || '';
+          } else {
+            const head = document.createElement('div');
+            head.className = 'ag-mobile-item-head';
+            head.textContent = api?.itemLabel?.(sub) || sub.label || '';
+            item.append(head);
+            if (window.lingerFormat && (sub.facet?.activity === 'command' || sub.facet?.activity === 'edit' || sub.expandable)) {
+              const inner = document.createElement('div');
+              inner.className = 'ag-mobile-item-detail';
+              paintMirrorStep(inner, sub);
+              item.append(inner);
+            } else if (sub.detail) {
+              const pre = document.createElement('div');
+              pre.className = 'ag-mobile-item-sub';
+              pre.textContent = sub.detail;
+              item.append(pre);
+            }
+          }
+          list.append(item);
+        }
+      };
+      if (prevOpen) fill();
+      details.addEventListener('toggle', () => { if (details.open) fill(); });
+      details.append(summary, list);
+      row.replaceChildren(details);
+      row.dataset.state = busy ? 'loading' : step.status || 'completed';
+      return row;
+    }
+    return null;
+  }
+
   function renderTurnStep(step, animate = false, allowLive = true, existing = null) {
+    if (step?.facet?.type === 'antigravity' && ['group', 'steps', 'notice'].includes(step.facet.activity)) {
+      const rendered = renderAntigravityStep(step, allowLive, existing);
+      if (rendered) return rendered;
+    }
     const row = existing || document.createElement('div');
     row.className = 'turn-step turn-step--' + (step.kind || 'tool');
     row.dataset.stepId = step.bubbleId || '';
@@ -10403,6 +10541,8 @@ window.lingerStartMobile = async function (context) {
     let steps = record.steps;
     if (window.lingerChatgptMirror && steps.some(step => window.lingerChatgptMirror.native(step))) {
       steps = window.lingerChatgptMirror.entries(steps).flatMap(entry => entry.steps || [entry.step]);
+    } else if (window.lingerAntigravityMirror && steps.some(step => window.lingerAntigravityMirror.native(step))) {
+      steps = antigravityMobileSteps(steps, true);
     }
     return visibleTurnSteps(steps, record);
   }
@@ -10745,6 +10885,7 @@ window.lingerStartMobile = async function (context) {
     }
     if (!awaitingEcho) placeTurnLive();
     if (window.lingerChatgptMirror && steps.some(step => window.lingerChatgptMirror.native(step))) steps=window.lingerChatgptMirror.entries(steps).flatMap(entry => entry.steps || [entry.step]);
+    else if (window.lingerAntigravityMirror && steps.some(step => window.lingerAntigravityMirror.native(step))) steps = antigravityMobileSteps(steps, false);
     const snap = view ? waitOf(view) : null;
     // 等待条还没画出来时，过程卡会先占住「本回合」。列表已知在等就先收起。
     const runtime = view ? runtimeStatusOf(view) : null;

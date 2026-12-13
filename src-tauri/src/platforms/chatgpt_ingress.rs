@@ -631,6 +631,9 @@ fn apply(
                         )]),
                     });
                     session.messages.sort_by_key(|m| m.ts);
+                    if is_placeholder_chatgpt_title(session, &thread.id) {
+                        crate::store::apply_opening_title_from_send(session, &turn.body);
+                    }
                     if cap > 0 && session.messages.len() > cap {
                         session.messages.drain(..session.messages.len() - cap);
                     }
@@ -735,12 +738,34 @@ fn backfill_users(store: &Store, thread: &Thread, users: &[Turn]) -> Result<bool
         }
         if changed {
             session.messages.sort_by_key(|m| m.ts);
+            if is_placeholder_chatgpt_title(session, &thread.id) {
+                if let Some(first) = users.first() {
+                    crate::store::apply_opening_title_from_send(session, &first.body);
+                }
+            }
             if cap > 0 && session.messages.len() > cap {
                 session.messages.drain(..session.messages.len() - cap);
             }
         }
         (changed, changed)
     })
+}
+
+fn is_placeholder_chatgpt_title(session: &Session, thread_id: &str) -> bool {
+    let title = session.title.trim();
+    if title.is_empty()
+        || title == session.id
+        || title == thread_id
+        || title == "ChatGPT"
+        || title == "新会话"
+    {
+        return true;
+    }
+    session
+        .workspace
+        .as_deref()
+        .and_then(|ws| Path::new(ws).file_name().and_then(|s| s.to_str()))
+        .is_some_and(|folder| folder == title)
 }
 
 fn backfill_answers(store: &Store, thread: &Thread, answers: &[Turn]) -> Result<bool, String> {

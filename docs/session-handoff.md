@@ -23,6 +23,17 @@
 - 目标客户端具备 `any_local` 权限（Cursor、Antigravity、Claude Code、Grok CLI、Kiro CLI），或 `workspace` 权限且固定导出目录位于目标项目目录内时，直接向目标发送文件绝对路径引用。
 - 目标客户端为 `none` 权限，或为 `workspace` 权限但固定导出目录在目标项目之外时，内容自动改为**内联发送**（仍在导出目录保留归档），并在预览中明确标注「已内联」。内联正文超过 80,000 字符时自动分段顺序投递，并提示可改用「先写摘要再转移」。
 
+## 目标模式：选择已有会话 / 自动新建会话
+
+- **选择已有会话**：按 7 个客户端分组展示当前可用会话，直接将上下文投递到已有会话中。
+- **自动新建会话**：支持将当前会话转移到新的客户端并自动创建新会话（即使该客户端当前没有任何已有会话）：
+  - **支持客户端**：ChatGPT（可选桌面版 / 静默后台）、Cursor（需目标项目目录已有在线 Cursor 窗口，创建时自动补齐 `.cursor/rules/linger.mdc`）、Claude Code、Grok CLI、Antigravity、Kiro（可选 Kiro CLI / Kiro IDE，默认沿用 `sessionClientDefaults`），以及 Grok Bot（为当前账号下尚未建立 Linger 会话的 Agent 自动建绑；若所有 Agent 均已有会话则提示切回「选择已有会话」）。
+  - **工作区与参数**：默认继承源会话工作区，桌面端和手机端均支持从已知项目目录列表快速切换，桌面端还支持选择任意本机文件夹；折叠区提供可选的模型 / 模式 / 思考强度配置（默认沿用目标客户端设置）。
+  - **创建时机与防孤儿保障**：
+    - 离线整理 / 导出 Linger 对话模式在导出归档落盘后立即自动新建目标会话并投递；创建失败时源会话保持原样。
+    - 「先写摘要再转移」模式在开始前做完整前置校验，待源会话摘要写完校验通过后再创建新目标会话（避免等待摘要期间取消留下空白会话）；若摘要已保存但创建目标会话失败，支持通过「重试创建目标会话」无损续接，无需重写摘要。
+  - **幂等与重启恢复**：同一 `operationId` 重放绝不重复建会话；应用在 `creating_target` 阶段意外重启后会收敛为失败待核对状态，避免重启循环建会话。
+
 ## 目标可用性与规则门禁
 
 - 规则校验按**目标会话**分别计算，不再用全局 Cursor 规则拦住其他客户端：
@@ -43,4 +54,4 @@
 
 - 桌面命令：`session_handoff_request({ request })`
 - 手机鉴权接口：`GET/POST /api/session-handoff`
-- 操作（`op`）：`preview`、`status`、`start`、`reconcile`、`cancel`、`write_rules`、`migrate_legacy`
+- 操作（`op`）：`preview`、`start`、`status`、`reconcile`（含 `retry_create_target`）、`cancel`、`write_rules`、`compose_models`、`migrate_legacy`

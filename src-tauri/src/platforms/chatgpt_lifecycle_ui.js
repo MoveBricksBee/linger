@@ -1,21 +1,41 @@
 // ChatGPT's desktop preload forwards app-server events to the main renderer.
 (async ({ cursor, restore, stopThread, turnId, appServer }) => {
   if (typeof window.electronBridge?.sendMessageFromView !== 'function') return { supported: false };
+  async function findAppServer() {
+    // Newer clients use the app-host service already connected to this window.
+    // Find its loaded exports without relying on bundle names or module IDs.
+    for (const script of document.scripts) {
+      if (script.type !== 'module' || !script.src.startsWith(location.origin + '/')) continue;
+      try {
+        const { __webpack_require__: runtime } = await import(script.src);
+        for (const { exports } of Object.values(runtime?.c ?? {})) {
+          if (!Object.hasOwn(exports ?? {}, 'setAppServices') || !Object.hasOwn(exports, 'appServices')) continue;
+          const service = exports.appServices?.appServer;
+          if (typeof service?.request === 'function') return service;
+        }
+      } catch {}
+    }
+  }
+  const service = appServer || stopThread || restore ? await findAppServer() : null;
   function request(method, params) {
     return new Promise(resolve => {
       const id = 'linger-' + crypto.randomUUID();
       const complete = message => { clearTimeout(timer); window.removeEventListener('message', reply); resolve(message); };
+      const accept = message => {
+        if (message?.type === 'mcp-response' && message.hostId === 'local' &&
+            message.message?.id === id) complete(message.message);
+      };
       const reply = event => {
-        const message = event.data;
-        if (event.source === window && event.origin === location.origin && message?.type === 'mcp-response'
-            && message.hostId === 'local' && message.message?.id === id) complete(message.message);
+        if (event.source === window && event.origin === location.origin) accept(event.data);
       };
       const timer = setTimeout(() => complete({}), 2500);
       window.addEventListener('message', reply);
-      // The preload acknowledgement precedes the actual app-server response.
-      Promise.resolve().then(() => window.electronBridge.sendMessageFromView({
-        type: 'mcp-request', hostId: 'local', request: { id, method, params }
-      })).catch(() => complete({}));
+      const envelope = { hostId: 'local', request: { id, method, params } };
+      // Either transport may acknowledge delivery before the response arrives.
+      Promise.resolve().then(() => service
+        ? service.request({ ...envelope, priority: 'interactive', timeoutMs: 2500 })
+        : window.electronBridge.sendMessageFromView({ type: 'mcp-request', ...envelope })
+      ).then(accept, () => complete({}));
     });
   }
   if (appServer) return request(appServer.method, appServer.params);
