@@ -219,8 +219,12 @@ impl Repository {
     pub fn active_session_ids(&self) -> Result<HashSet<String>> {
         let mut out = HashSet::new();
         for item in self.list_active()? {
-            out.insert(item.source_id);
-            out.insert(item.target_id);
+            if !item.source_id.trim().is_empty() {
+                out.insert(item.source_id);
+            }
+            if !item.target_id.trim().is_empty() {
+                out.insert(item.target_id);
+            }
         }
         Ok(out)
     }
@@ -235,8 +239,12 @@ impl Repository {
         let now = crate::store::now_ms();
         next.revision = expected_revision.saturating_add(1);
         next.updated_at = now;
-        if next.phase.is_terminal() && next.completed_at.is_none() {
-            next.completed_at = Some(now);
+        if next.phase.is_terminal() {
+            if next.completed_at.is_none() {
+                next.completed_at = Some(now);
+            }
+        } else {
+            next.completed_at = None;
         }
         let body = encode(next)?;
         let tx = self
@@ -246,11 +254,12 @@ impl Repository {
         let changed = tx
             .execute(
                 "UPDATE handoffs
-                 SET phase = ?3, revision = ?4, updated_at = ?5, body = ?6
+                 SET target_id = ?3, phase = ?4, revision = ?5, updated_at = ?6, body = ?7
                  WHERE id = ?1 AND revision = ?2",
                 params![
                     next.id,
                     expected_revision as i64,
+                    next.target_id,
                     next.phase.as_str(),
                     next.revision as i64,
                     next.updated_at,
@@ -330,16 +339,21 @@ impl Repository {
         let detail = mutate(&mut record)?;
         record.revision = prev_rev.saturating_add(1);
         record.updated_at = now;
-        if record.phase.is_terminal() && record.completed_at.is_none() {
-            record.completed_at = Some(now);
+        if record.phase.is_terminal() {
+            if record.completed_at.is_none() {
+                record.completed_at = Some(now);
+            }
+        } else {
+            record.completed_at = None;
         }
         let body = encode(&record)?;
         tx.execute(
-            "UPDATE handoffs SET phase = ?3, revision = ?4, updated_at = ?5, body = ?6
+            "UPDATE handoffs SET target_id = ?3, phase = ?4, revision = ?5, updated_at = ?6, body = ?7
              WHERE id = ?1 AND revision = ?2",
             params![
                 record.id,
                 prev_rev as i64,
+                record.target_id,
                 record.phase.as_str(),
                 record.revision as i64,
                 record.updated_at,

@@ -945,10 +945,20 @@ pub(crate) fn with_account_control<T>(run: impl FnOnce() -> Result<T, String>) -
 }
 
 pub(crate) fn observe_managed_account() -> Result<Identity, String> {
+    read_managed_account("read")
+}
+
+pub(crate) fn observe_current_account_silently() -> Result<Identity, String> {
+    let _operation = send_operation_lock().try_lock()
+        .map_err(|_| "Grok Bot 正在处理其他操作，请稍后重新检测")?;
+    read_managed_account("readSilent")
+}
+
+fn read_managed_account(action: &str) -> Result<Identity, String> {
     let key = read_current_account_id().ok_or("请先在 Grok Bot 桌面端登录")?;
-    let view = account_menu_action("read", &Value::Null)?;
+    let view = account_menu_action(action, &Value::Null)?;
     let label = view["label"].as_str().filter(|label| label.contains('@'))
-        .ok_or("Grok Bot 未提供当前登录邮箱，请更新客户端并打开账号菜单")?;
+        .ok_or("无法直接读取 Grok Bot 当前邮箱，请打开其账号菜单后重试，或手动登记当前账号")?;
     if read_current_account_id().as_deref() != Some(key.as_str()) {
         return Err("Grok Bot 登录状态正在变化，请重试".into());
     }
@@ -3613,6 +3623,7 @@ fn settle_journal_send(
             }
             if accepted && !row.messages.iter().any(|old| old.id == send.message.id) {
                 row.messages.push(send.message.clone());
+                crate::store::apply_opening_title_from_send(row, &send.message.body);
                 if cap > 0 && row.messages.len() > cap {
                     row.messages.drain(..row.messages.len() - cap);
                 }
@@ -5983,7 +5994,18 @@ mod tests {
         let select = |store: &Store, id: &Value, revision: &Value| request(store,
             json!({"action":"select","clientId":"grok-bot","id":id,"revision":revision}), false);
 
-        let a = register()["accounts"][0]["id"].clone();
+        let detect = || request(&store, json!({"action":"detectCurrent","clientId":"grok-bot",
+            "revision":list(&store)["revision"]}), true).unwrap();
+        assert_eq!(detect()["status"], "unavailable");
+        fs::write(dir.0.join("fixtures.json"),
+            json!({"busy":false,"wrongSwitch":false,"visibleAccountEmail":true}).to_string()).unwrap();
+        let first = detect();
+        assert_eq!(first["status"], "available");
+        let added = request(&store, json!({"action":"registerCurrent","clientId":"grok-bot",
+            "revision":first["revision"],"candidateId":first["candidateId"]}), true).unwrap();
+        let a = added["currentId"].clone();
+        assert!(!fs::read_to_string(dir.0.join("calls.jsonl")).unwrap_or_default().contains("toggle-account-menu"));
+        set_control(false, false);
         set_slot("b");
         let b = register()["accounts"][1]["id"].clone();
         assert_eq!(select(&store, &a, &list(&store)["revision"]).unwrap()["activeId"], a);

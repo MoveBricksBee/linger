@@ -49,7 +49,7 @@ def main():
     reused_delivery_cases=('reuse-delivery-tail','reuse-delivery-tail-ambiguous')
     replacement_delivery_cases=('replace-delivery-tail','replace-delivery-tail-ambiguous','replace-delivery-tail-mismatched-id',
         *reused_delivery_cases)
-    tracked_cases=('confirmed','late-summary','terminal-failure','ordinary-stop-failed','ordinary-stop-failed-stop-only',
+    tracked_cases=('legacy-modern-stop','confirmed','late-summary','terminal-failure','ordinary-stop-failed','ordinary-stop-failed-stop-only',
         'tool-step-failure','send-before-click','send-before-click-same-page','stop-projection-latency','stop-cold-replacement',
         'stop-cold-compact-log',
         *workflow_cases,*recovery_cases,*receipt_order_cases,*stop_retry_cases,*replacement_delivery_cases)
@@ -163,7 +163,7 @@ def main():
         path=root/'cdp.jsonl'
         return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()] if path.exists() else []
     try:
-        ws=Path(os.environ['TEMP'])/'linger-mobile-probe/node_modules/ws'
+        ws=Path(os.environ['LINGER_TEST_WS_PATH']) if 'LINGER_TEST_WS_PATH' in os.environ else Path(os.environ.get('TEMP','/tmp'))/'linger-mobile-probe/node_modules/ws'
         ui_source=args.ui_source or repo/'src-tauri/src/platforms/antigravity_desktop_ui.js'
         launch([shutil.which('node'),str(repo/'tools/fixtures/antigravity-cross-session-cdp.cjs'),str(ws),str(root),str(ui_source.resolve())],'mock.log')
         port=wait_for(lambda:json.loads((root/'cdp-ready.json').read_text())['port'])
@@ -172,6 +172,8 @@ def main():
         if args.case in tracked_cases:
             env.update(LINGER_ANTIGRAVITY_CONFIRMED_STOP='0' if args.case in delivery_only_cases else '1',
                 LINGER_ANTIGRAVITY_CONFIRMED_DELIVERY='0' if args.case in stop_only_cases else '1')
+        if args.case=='legacy-modern-stop':
+            env['LINGER_ANTIGRAVITY_CONFIRMED_STOP']='0'
         host=launch([str(args.binary.resolve()),'--workflow-host',str(profile)],'host.log',env)
         ready=wait_for(lambda:(lambda value:value if value.get('pid')==host.pid else None)(json.loads((profile/'control.json').read_text())))
         origin='http://127.0.0.1:'+str(ready['port'])
@@ -1545,6 +1547,39 @@ def main():
                     assert bridge_read('waitCancel')['requestId']=='new-wait-between-stops'
                     assert len(clicks('stop'))==1
                     report['checks']['explicitNewScopeClearsOnlyTheNewWaitWithoutAnotherClick']=True
+            assert helpers.api(origin,'/shutdown',{},ready['token'])[0]==200
+            host.wait(timeout=10)
+            report['passed']=True
+            return
+        if args.case=='legacy-modern-stop':
+            def stop_desktop():
+                return helpers.api(origin,'/chatgpt',{'op':'stop','sessionId':source_id},ready['token'])
+            def stop_phone(session):
+                endpoint='http://127.0.0.1:'+str(ready['mobilePort'])
+                return helpers.api(endpoint,'/api/stop?k='+ready['token'],{'sessionId':session},ready['token'])
+            def stops():
+                return [event['thread'] for event in evidence() if event['kind']=='stop']
+            def status_of(thread):
+                with sqlite3.connect(db) as connection:
+                    return connection.execute('SELECT status FROM conversation_summaries WHERE conversation_id=?',(thread,)).fetchone()[0]
+            configure(modernStop=True,sourceIdle=False,sidebarOnly=True)
+            status,result=stop_desktop()
+            assert status==409 and '中止按钮' in result['error'] and not stops(),(status,result)
+            assert status_of(source)=='CASCADE_RUN_STATUS_RUNNING'
+            configure(modernStop=True,sourceIdle=False,stopMode='no-ack')
+            status,result=stop_desktop()
+            assert status==409 and '待核对' in result['error'] and stops()==[source],(status,result)
+            assert status_of(source)=='CASCADE_RUN_STATUS_RUNNING'
+            configure(modernStop=True,sourceIdle=False)
+            status,result=stop_desktop()
+            assert status==200 and result['stopOutcome']=='ended' and stops()==[source,source],(status,result)
+            assert status_of(source)=='CASCADE_RUN_STATUS_IDLE'
+            assert status_of(target)=='CASCADE_RUN_STATUS_RUNNING'
+            configure(modernStop=True,sourceIdle=True,targetBusy=True)
+            status,result=stop_phone(target_id)
+            assert status==200 and result['stopOutcome']=='ended' and stops()==[source,source,target],(status,result)
+            assert status_of(target)=='CASCADE_RUN_STATUS_IDLE'
+            report['checks']['modernCancelRequiresNativeAcknowledgementAndPreservesOtherConversation']=True
             assert helpers.api(origin,'/shutdown',{},ready['token'])[0]==200
             host.wait(timeout=10)
             report['passed']=True

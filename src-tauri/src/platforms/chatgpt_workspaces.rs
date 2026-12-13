@@ -718,6 +718,31 @@ mod tests {
     }
 
     #[test]
+    fn stored_wait_helper_binds_before_first_renewal() {
+        let (root, rollout, request) = yielded_wait_fixture("stored-helper");
+        let code = r#"store("waitForReply",`async (args)=>{
+            store("lingerArgs",args);
+            const r=await tools.mcp__linger__wait_for_user_input(args);
+            for(const part of r.content){if(part.type==="text")text(part.text)}
+        }`);await eval(load("waitForReply"))({title:"Review result",message:`Completed review`,followups:["Check"]})"#;
+        let record = json!({"type":"response_item","payload":{
+            "type":"custom_tool_call","name":"exec","call_id":"first","input":code
+        }});
+        fs::write(&rollout, format!("{record}\n")).unwrap();
+        let mut index = Index::default();
+        let expected = Some(("thread-a".into(), Some(crate::commands::workspace::normalize_path(&root.join("project")))));
+        assert_eq!(index.resolve_wait(&root, &request), expected);
+        append_rollout(&rollout, call_output("first", json!("Script completed")));
+        assert!(index.resolve_wait(&root, &request).is_none());
+        append_rollout(&rollout, json!({"type":"response_item","payload":{
+            "type":"custom_tool_call","name":"exec","call_id":"renew",
+            "input":"await eval(load('waitForReply'))(load('lingerArgs'))"
+        }}));
+        assert_eq!(index.resolve_wait(&root, &request), expected);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn chatgpt_wait_with_edited_link_binds_before_first_renewal() {
         let (root, rollout, mut request) = yielded_wait_fixture("edited-link");
         let raw = "Result [preview](/C:/one.png) [other](/C:/two.png)";

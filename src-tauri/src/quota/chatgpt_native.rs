@@ -170,14 +170,14 @@ impl Reader {
 }
 
 fn normalize(account: &Value, usage: &Value) -> Result<Value, String> {
-    use crate::platforms::chatgpt_auth::{local_auth, LocalAuth};
+    use crate::platforms::chatgpt_auth::{local_auth, LocalAuth, SIGNED_OUT};
     match local_auth(account) {
         Some(LocalAuth::ApiKey) => {
             return Ok(json!({"auth_mode":"apiKey",
             "quota_note":"API Key 按量计费，客户端不提供余额或订阅额度；请在服务商控制台查看用量。"}))
         }
         Some(LocalAuth::Chatgpt) => {}
-        None => return Err("ChatGPT 未登录，请在官方客户端登录".into()),
+        None => return Err(SIGNED_OUT.into()),
     }
     let user_id = account["userId"]
         .as_str()
@@ -227,11 +227,11 @@ fn read_with(
 fn read_profile_and_limits(
     mut request: impl FnMut(&str, Value) -> Result<Value, String>,
 ) -> Result<(Value, Value), String> {
-    use crate::platforms::chatgpt_auth::{local_auth, LocalAuth};
+    use crate::platforms::chatgpt_auth::{local_auth, LocalAuth, SIGNED_OUT};
     let account = crate::platforms::chatgpt_errors::read_account(|| {
         request("account/read", json!({"refreshToken":false}))
     })?;
-    let auth = local_auth(&account).ok_or("ChatGPT 未登录，请在官方客户端登录")?;
+    let auth = local_auth(&account).ok_or(SIGNED_OUT)?;
     // The rate limit method is ChatGPT-only. An API key account has no
     // subscription window and must not trigger OAuth/CDP fallback or repair.
     let usage = if auth == LocalAuth::Chatgpt {

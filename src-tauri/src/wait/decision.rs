@@ -200,7 +200,22 @@ impl WaitState {
             inner.decision_results.clear();
         }
         inner.decision_results.insert(key, result);
-        inner.queue.remove(index);
+        let removed = inner.queue.remove(index).unwrap();
+        let now = super::now_ms();
+        let composer_id = super::replying_composer_after_resolve(&removed);
+        let meta = inner
+            .session_meta
+            .entry(removed.session_id.clone())
+            .or_insert_with(|| super::SessionMeta::new(now));
+        meta.block_new_waits = false;
+        meta.model_wait_open = false;
+        meta.model_wait_at = None;
+        meta.replying = Some(super::Replying {
+            since: now,
+            composer_id,
+            stopped_at: None,
+            confirmed_running_at: None,
+        });
         drop(inner);
         self.persist_inflight();
         crate::bridge::request_state_push();
@@ -707,5 +722,175 @@ mod tests {
             )
             .is_null());
         assert_eq!(rx.recv().unwrap().to_frame()["type"], "waitCancel");
+    }
+    #[test]
+    fn resolving_structured_decision_puts_session_into_replying_instead_of_offline() {
+        let dir =
+            std::env::temp_dir().join(format!("linger-decision-replying-{}", nonce().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let replying_path = dir.join("replying.json");
+        let wait = WaitState::default();
+        wait.enable_replying_persist(replying_path.clone());
+
+        // Antigravity decision (accept): enters replying without a Cursor composerId probe target.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ag_session = "antigravity-draft-local-decision-1";
+        wait.enqueue(
+            super::super::WaitRequest::from_frame(&json!({
+                "requestId": "ag-req",
+                "sessionId": ag_session,
+                "mcpClient": "antigravity",
+                "composerId": "11111111-2222-3333-4444-555555555555",
+                "message": "请选择方案",
+                "decision": fixture()
+            })),
+            None,
+            Some(tx),
+        );
+        assert_eq!(
+            wait.snapshot(Some(ag_session))["sessionRuntimeStatuses"][ag_session]["status"],
+            "waitingUser"
+        );
+        let ag_handle = wait.structured_live()[ag_session]["pendingDecision"]["bubbleId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        wait.resolve_structured(
+            ag_session,
+            &ag_handle,
+            "accept",
+            Some(&json!([{"questionId":"q","selectedOptionIds":["a"]}])),
+        )
+        .unwrap();
+        let _ = rx.recv().unwrap();
+        let snap = wait.snapshot(Some(ag_session));
+        assert_eq!(
+            snap["sessionRuntimeStatuses"][ag_session]["status"],
+            "replying"
+        );
+        assert_eq!(
+            snap["sessionRuntimeStatuses"][ag_session]["label"],
+            "回复中"
+        );
+        assert!(snap["sessionRuntimeStatuses"][ag_session]["composerId"].is_null());
+        assert_eq!(
+            wait.replying_targets(),
+            vec![(ag_session.to_string(), None)]
+        );
+        let persisted: Value =
+            serde_json::from_str(&std::fs::read_to_string(&replying_path).unwrap()).unwrap();
+        assert!(persisted["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == ag_session && row["replying"] == true));
+
+        // Cursor decision (reject): also enters replying and retains its composerId for liveness/mirror.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let cursor_session = "cursor-decision-1";
+        let cursor_composer = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        wait.enqueue(
+            super::super::WaitRequest::from_frame(&json!({
+                "requestId": "cursor-req",
+                "sessionId": cursor_session,
+                "composerId": cursor_composer,
+                "message": "确认继续吗",
+                "decision": fixture()
+            })),
+            None,
+            Some(tx2),
+        );
+        let cursor_handle = wait.structured_live()[cursor_session]["pendingDecision"]["bubbleId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        wait.resolve_structured(cursor_session, &cursor_handle, "reject", None)
+            .unwrap();
+        let _ = rx2.recv().unwrap();
+        let cursor_snap = wait.snapshot(Some(cursor_session));
+        assert_eq!(
+            cursor_snap["sessionRuntimeStatuses"][cursor_session]["status"],
+            "replying"
+        );
+        assert_eq!(
+            cursor_snap["sessionRuntimeStatuses"][cursor_session]["composerId"],
+            cursor_composer
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn failed_structured_decision_delivery_does_not_mark_session_replying() {
+        let wait = WaitState::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        wait.enqueue(
+            super::super::WaitRequest::from_frame(&json!({
+                "requestId": "disconnected-req",
+                "sessionId": "s-disconnected",
+                "mcpClient": "antigravity",
+                "decision": fixture()
+            })),
+            None,
+            Some(tx),
+        );
+        let handle = wait.structured_live()["s-disconnected"]["pendingDecision"]["bubbleId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        drop(rx);
+        let err = wait
+            .resolve_structured("s-disconnected", &handle, "reject", None)
+            .unwrap_err();
+        assert!(err.starts_with("[decision_not_sent]"));
+        assert!(!wait.is_replying("s-disconnected"));
+        assert_eq!(
+            wait.snapshot(Some("s-disconnected"))["sessionRuntimeStatuses"]["s-disconnected"]["status"],
+            "waitingUser"
+        );
+    }
+    #[test]
+    fn resolving_one_of_multiple_decisions_keeps_waiting_until_last_is_resolved() {
+        let wait = WaitState::default();
+        let mut receivers = Vec::new();
+        for id in ["d1", "d2"] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            receivers.push(rx);
+            let mut f = fixture();
+            f["decisionId"] = json!(id);
+            wait.enqueue(
+                super::super::WaitRequest::from_frame(&json!({
+                    "requestId": id,
+                    "sessionId": "s-multi",
+                    "mcpClient": "antigravity",
+                    "decision": f
+                })),
+                None,
+                Some(tx),
+            );
+        }
+        let live = wait.structured_live();
+        let first = live["s-multi"]["decisions"][0]["bubbleId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let second = live["s-multi"]["decisions"][1]["bubbleId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        wait.resolve_structured("s-multi", &first, "reject", None)
+            .unwrap();
+        assert_eq!(
+            wait.snapshot(Some("s-multi"))["sessionRuntimeStatuses"]["s-multi"]["status"],
+            "waitingUser"
+        );
+        wait.resolve_structured("s-multi", &second, "reject", None)
+            .unwrap();
+        assert_eq!(
+            wait.snapshot(Some("s-multi"))["sessionRuntimeStatuses"]["s-multi"]["status"],
+            "replying"
+        );
+        assert_eq!(
+            wait.snapshot(Some("s-multi"))["sessionRuntimeStatuses"]["s-multi"]["label"],
+            "回复中"
+        );
     }
 }

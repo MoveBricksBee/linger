@@ -43,8 +43,10 @@ pub use desktop_state::*;
 // 显式点名：手机端回复 / 删除复用的核心路径，glob 之外单独立一条免得可见性含糊。
 pub(crate) use data::{read_reply_delivery_status, resolve_and_append, resolve_or_resume_and_append};
 pub(crate) use data::{session_state_fields, session_state_json};
+pub(crate) use client_inventory::inventory_for_host;
 pub(crate) use data::{
-    deliver_stashed_resume_to_wait, flush_stashed_resume, open_claude_session,
+    apply_grok_create_prefs, apply_owned_session_params, deliver_stashed_resume_to_wait,
+    flush_stashed_resume, grok_compose_models_for_accounts, open_acp_session, open_claude_session,
     open_grok_cli_session, resolve_phone_reply, resolve_phone_reply_with_delivery, resolve_chatgpt_reply_with_delivery, session_acp_spec, session_is_chatgpt,
     session_is_grok_cli, set_composer_mode, set_grok_session_mode, set_owned_session_mode,
 };
@@ -804,37 +806,32 @@ pub fn linger_create_group_session(
     create_group_session(&store, &bridge, &workspace, None)
 }
 
-/// 桌面 Cursor「新建会话」弹框的模型清单。按项目找到在线窗口再问，问不到走 `reason`。
-#[tauri::command(async)]
-pub fn linger_cursor_compose_models(
-    bridge: State<LingerBridge>,
-    store: State<Store>,
-    payload: Payload,
-) -> Result<Value, String> {
-    log_call("linger_cursor_compose_models", &payload);
-    let workspace = payload_str(&payload, "workspace").unwrap_or_default();
+pub(crate) fn cursor_compose_models_for_workspace(
+    store: &Store,
+    bridge: &LingerBridge,
+    workspace: &str,
+) -> Value {
     if workspace.trim().is_empty() {
-        return Ok(json!({
+        return json!({
             "models": [],
             "clientId": "",
             "reason": "先选一个项目分组。",
             "last": Value::Null,
-        }));
+        });
     }
-    let Some(client_id) = bridge.resolve_client_for_workspace(&workspace) else {
-        return Ok(json!({
+    let Some(client_id) = bridge.resolve_client_for_workspace(workspace) else {
+        return json!({
             "models": [],
             "clientId": "",
             "reason": "这个项目没有在线的 Cursor 窗口，暂时问不到可选模型",
             "last": Value::Null,
-        }));
+        });
     };
-    let client_id = match crate::client_accounts::cursor::route_create(&store, &bridge, client_id, Some(&workspace)) {
+    let client_id = match crate::client_accounts::cursor::route_create(store, bridge, client_id, Some(workspace)) {
         Ok((id, _)) => id,
-        Err(error) => return Ok(json!({"models":[],"clientId":"","reason":error,"last":null})),
+        Err(error) => return json!({"models":[],"clientId":"","reason":error,"last":null}),
     };
-    // 只问这个项目的窗口。list_models_via 在目标不在 SSE 上时会改问别的窗口。
-    let mut out = list_models_for_client(&bridge, &client_id);
+    let mut out = list_models_for_client(bridge, &client_id);
     let has_models = out
         .get("models")
         .and_then(Value::as_array)
@@ -855,7 +852,19 @@ pub fn linger_cursor_compose_models(
                 .and_then(|status| crate::mobile::model_config_of(&status))
         });
     out["last"] = last.unwrap_or(Value::Null);
-    Ok(out)
+    out
+}
+
+/// 桌面 Cursor「新建会话」弹框的模型清单。按项目找到在线窗口再问，问不到走 `reason`。
+#[tauri::command(async)]
+pub fn linger_cursor_compose_models(
+    bridge: State<LingerBridge>,
+    store: State<Store>,
+    payload: Payload,
+) -> Result<Value, String> {
+    log_call("linger_cursor_compose_models", &payload);
+    let workspace = payload_str(&payload, "workspace").unwrap_or_default();
+    Ok(cursor_compose_models_for_workspace(&store, &bridge, &workspace))
 }
 
 /// 弹框可以手选目录。主目录和系统目录不写规则，也不拿来建会话。
@@ -914,6 +923,61 @@ pub(crate) fn cursor_compose_create_payload(
         "title": title,
         "options": options,
     })
+}
+
+/// 在线 Cursor 窗口内创建空白会话草稿（支持可选 mode/model/maxMode/modelParams），自动补齐项目规则。
+pub(crate) fn create_cursor_draft_session(
+    store: &Store,
+    bridge: &LingerBridge,
+    workspace: &str,
+    mode: Option<&str>,
+    model: &str,
+    max_mode: bool,
+    model_params_val: Option<&Value>,
+    preferred_client: Option<&str>,
+) -> Result<Value, String> {
+    reject_unsafe_cursor_workspace(workspace)?;
+    let (client_id, selected_raw) =
+        resolve_group_session_target(bridge, workspace, preferred_client)?;
+    use crate::client_accounts::cursor;
+    let (client_id, account) =
+        cursor::route_create(store, bridge, client_id, selected_raw.as_deref())?;
+    let wrapped = model_params_val.map(|v| json!({ "modelParams": v }));
+    let model_params = model_params_from_payload(&wrapped);
+    let create_body =
+        cursor_compose_create_payload("", mode, model, max_mode, &model_params, false);
+    let (created, selected, wrote) =
+        crate::mobile::compose_after_ensuring_rule(selected_raw.as_deref(), || {
+            bridge.send_command(
+                &client_id,
+                "composer.create",
+                cursor::payload(create_body, account.as_ref()),
+                Some(std::time::Duration::from_secs(20)),
+            )
+        })?;
+    let composer_id = created
+        .get("composerId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if composer_id.is_empty() {
+        return Err("Cursor 建了对话但没回 composerId，去窗口里看一眼".into());
+    }
+    let stamp = crate::mobile::compose_stamp_workspace(&composer_id, selected.as_deref());
+    cursor::seed(store, account.as_ref(), &composer_id, || {
+        crate::mobile::seed_draft_session(store, &composer_id, stamp.as_deref())
+    })?;
+    crate::bridge::request_state_push();
+    eprintln!(
+        "[handoff] create cursor draft session={composer_id} via {client_id} workspace={} ruleWrote={wrote}",
+        stamp.as_deref().unwrap_or("none")
+    );
+    Ok(json!({
+        "sessionId": composer_id,
+        "composerId": composer_id,
+        "clientId": client_id,
+        "workspace": stamp,
+    }))
 }
 
 /// 桌面 Cursor 新建：项目、模式、模型、旋钮，以及可选的第一句和图片。

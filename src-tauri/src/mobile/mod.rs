@@ -4026,6 +4026,7 @@ fn dispatch_context(state:&MobileState,host:&Arc<dyn MobileHost>,request:&Reques
             "/format-assets/linger-format.js" => return asset_response("text/javascript; charset=utf-8", include_bytes!("../../../frontend/assets/linger-format.js")),
             "/format-assets/linger-format.css" => return asset_response("text/css; charset=utf-8", include_bytes!("../../../frontend/assets/linger-format.css")),
             "/format-assets/linger-chatgpt-mirror.js" => return asset_response("text/javascript; charset=utf-8", include_bytes!("../../../frontend/assets/linger-chatgpt-mirror.js")),
+            "/format-assets/linger-antigravity-mirror.js" => return asset_response("text/javascript; charset=utf-8", include_bytes!("../../../frontend/assets/linger-antigravity-mirror.js")),
             "/format-assets/linger-chatgpt-resume.js" => return asset_response("text/javascript; charset=utf-8", include_bytes!("../../../frontend/assets/linger-chatgpt-resume.js")),
             "/format-assets/linger-chatgpt-lifecycle.js" => return asset_response("text/javascript; charset=utf-8", include_bytes!("../../../frontend/assets/linger-chatgpt-lifecycle.js")),
             "/format-assets/linger-chatgpt-resume.css" => return asset_response("text/css; charset=utf-8", include_bytes!("../../../frontend/assets/linger-chatgpt-resume.css")),
@@ -10313,6 +10314,8 @@ mod tests {
         assert_eq!(status_of(dispatch(&state, &host, &action, Transport::Local)), 409);
         for body in [
             json!({"action":"register","path":"/some/profile"}),
+            json!({"action":"detectCurrent","revision":0}),
+            json!({"action":"registerCurrent","revision":0,"candidateId":"test"}),
             json!({"action":"select","id":"test","path":"/some/profile"}),
             json!({"action":"select","clientId":"claude","id":"test","path":"/some/profile"}),
             json!({"action":"login"}),

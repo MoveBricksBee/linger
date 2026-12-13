@@ -14,6 +14,15 @@ pub(crate) const ADAPTER: Adapter = Adapter {
     login: false,
 };
 
+pub(super) fn current_identity() -> Result<(u16, Identity), String> {
+    let port = desktop::cdp_port();
+    let identity = parse_identity(&desktop::current_account_identity(port)?)?;
+    if desktop::cdp_port() != port {
+        return Err("Antigravity 实例已变化，请重新检测".into());
+    }
+    Ok((port, identity))
+}
+
 fn register(_: &Store, input: Option<&str>) -> Result<(Option<PathBuf>, Identity), String> {
     let directory = input
         .map(str::trim)

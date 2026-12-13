@@ -21,13 +21,14 @@ const INVALID_ORDER: &str = "请提交全部备用账号的新顺序";
 pub(crate) mod antigravity;
 pub(crate) mod claude;
 pub(crate) mod codex_home;
+mod current;
 pub(crate) mod cursor;
 pub(crate) mod grok;
 pub(crate) mod grok_bot;
 pub(crate) mod kiro;
 pub(crate) mod managed;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Client {
     Codex,
     Claude,
@@ -140,6 +141,10 @@ impl DesktopLogin {
         self.user_id == profile.user_id && self.account_id == profile.account_id
     }
 
+    fn same_account(&self, other: &Self) -> bool {
+        self.user_id == other.user_id && self.account_id == other.account_id
+    }
+
     fn profile<'a>(&self, profiles: &'a [Profile]) -> Option<&'a Profile> {
         profiles.iter().find(|profile| self.matches(profile))
     }
@@ -160,6 +165,26 @@ struct Registry {
     exhausted_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "current::Ignored::is_empty")]
+    ignored_current: current::Ignored,
+}
+
+impl current::Registry for Registry {
+    type Profile = Profile;
+
+    fn revision(&self) -> u64 { self.revision }
+    fn automatic(&self) -> bool { self.automatic }
+    fn ignored(&self) -> &current::Ignored { &self.ignored_current }
+    fn len(&self) -> usize { self.accounts.len() }
+
+    fn insert_current(&mut self, profile: Profile, digest: &str) -> Result<String, String> {
+        self.revision = current::next_revision(self.revision)?;
+        self.selection_version = 1;
+        self.ignored_current.remove(digest);
+        let id = profile.id.clone();
+        self.accounts.push(profile);
+        Ok(id)
+    }
 }
 
 impl Registry {
@@ -455,22 +480,8 @@ fn capacity(usage: &Value, model: &str) -> Availability {
     }
 }
 
-fn register(state: &mut Registry, directory: PathBuf, usage: &Value) -> Result<(), String> {
+fn registration_profile(directory: PathBuf, usage: &Value) -> Result<Profile, String> {
     let (user, account) = identity(usage)?;
-    if let Some(existing) = state.accounts.iter().find(|profile| {
-        profile.directory == directory || (profile.user_id == user && profile.account_id == account)
-    }) {
-        if existing.directory == directory
-            && existing.user_id == user
-            && existing.account_id == account
-        {
-            return Ok(());
-        }
-        return Err("目录或账号已登记，请选择另一份已登录配置".into());
-    }
-    if state.accounts.len() >= MAX_ACCOUNTS {
-        return Err("已达到账号数量上限".into());
-    }
     let email = usage["email"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -479,15 +490,83 @@ fn register(state: &mut Registry, directory: PathBuf, usage: &Value) -> Result<(
         .as_str()
         .filter(|s| !s.trim().is_empty());
     let label = name.map_or_else(|| email.to_owned(), |name| format!("{email} · {name}"));
-    state.accounts.push(Profile {
+    Ok(Profile {
         id: crate::store::gen_id("codex-profile-"),
         directory,
         user_id: user.into(),
         account_id: account.into(),
         label,
-    });
+    })
+}
+
+fn codex_digest(profile: &Profile) -> String {
+    current::identity_digest(Client::Codex, (&profile.user_id, &profile.account_id))
+}
+
+fn register(state: &mut Registry, directory: PathBuf, usage: &Value) -> Result<(), String> {
+    let candidate = registration_profile(directory, usage)?;
+    if let Some(existing) = state.accounts.iter().find(|profile| {
+        profile.directory == candidate.directory
+            || (profile.user_id == candidate.user_id && profile.account_id == candidate.account_id)
+    }) {
+        if existing.directory == candidate.directory
+            && existing.user_id == candidate.user_id
+            && existing.account_id == candidate.account_id
+        {
+            state.ignored_current.remove(&codex_digest(&candidate));
+            return Ok(());
+        }
+        return Err("目录或账号已登记，请选择另一份已登录配置".into());
+    }
+    if state.accounts.len() >= MAX_ACCOUNTS {
+        return Err("已达到账号数量上限".into());
+    }
+    state.ignored_current.remove(&codex_digest(&candidate));
+    state.accounts.push(candidate);
     state.note = "已添加客户端账号".into();
     Ok(())
+}
+
+fn observe_codex_current(state: &Registry) -> Result<current::Observed<Profile>, String> {
+    observe_codex_with(
+        state,
+        DesktopLogin::current,
+        || home(None),
+        |directory| crate::quota::registered_profile_usage(
+            directory, "", Instant::now() + Duration::from_secs(12),
+        ),
+    )
+}
+
+fn observe_codex_with(
+    state: &Registry,
+    desktop: impl Fn() -> Option<DesktopLogin>,
+    directory: impl FnOnce() -> Result<PathBuf, String>,
+    usage: impl FnOnce(&Path) -> Result<Value, String>,
+) -> Result<current::Observed<Profile>, String> {
+    let login = desktop().ok_or("请打开已登录的 ChatGPT 主窗口后重试")?;
+    if let Some(profile) = login.profile(&state.accounts) {
+        return Ok(current::Observed::Registered { id: profile.id.clone(), label: profile.label.clone() });
+    }
+    let directory = directory()?;
+    let profile = registration_profile(directory.clone(), &usage(&directory)?)?;
+    if !desktop().is_some_and(|after| login.same_account(&after)) {
+        return Err("ChatGPT 桌面端登录已变化，请重新检测".into());
+    }
+    if !login.matches(&profile) {
+        return Err("默认 Codex 配置与 ChatGPT 桌面端账号或工作区不一致，请导入对应配置".into());
+    }
+    if state.accounts.iter().any(|other| {
+        other.directory == directory || same_file::is_same_file(&other.directory, &directory).unwrap_or(false)
+    }) {
+        return Err(current::DIRECTORY_CHANGED.into());
+    }
+    Ok(current::Observed::Candidate {
+        digest: codex_digest(&profile),
+        source: serde_json::to_value(directory).map_err(|_| "Codex 配置目录无法保存")?,
+        label: profile.label.clone(),
+        profile,
+    })
 }
 
 pub(crate) fn handle(store: &Store, request: Value, desktop: bool) -> Result<Value, String> {
@@ -501,11 +580,19 @@ pub(crate) fn handle_checked<G>(
     check: impl Fn() -> Result<G, String>,
 ) -> Result<Value, String> {
     match Client::from_request(&request)? {
-        Client::Codex => (),
-        Client::Claude => return claude::handle(store, &request, desktop, &check),
-        client => return managed::handle(store, client, &request, desktop, &check),
+        Client::Codex => handle_codex(store, &request, desktop, &check),
+        Client::Claude => claude::handle(store, &request, desktop, &check),
+        client => managed::handle(store, client, &request, desktop, &check),
     }
+}
+
+fn handle_codex<G>(
+    store: &Store, request: &Value, desktop: bool, check: &impl Fn() -> Result<G, String>,
+) -> Result<Value, String> {
     let root = store.dir();
+    if current::is_action(request) {
+        return current::handle(root, Client::Codex, request, desktop, check, || load(root), observe_codex_current);
+    }
     check()?;
     let action = request["action"].as_str().ok_or("缺少账号操作")?;
     let observed = std::cell::OnceCell::new();
@@ -563,11 +650,8 @@ pub(crate) fn handle_checked<G>(
                 .and_then(|value| value["id"].as_str()) == Some(id)) {
                 return Err("已有静默会话绑定此账号，无法移除".into());
             }
-            let old = state.accounts.len();
-            state.accounts.retain(|p| p.id != id);
-            if old == state.accounts.len() {
-                return Err("找不到目标账号".into());
-            }
+            let index = state.accounts.iter().position(|p| p.id == id).ok_or("找不到目标账号")?;
+            state.ignored_current.insert(codex_digest(&state.accounts.remove(index)));
             state.note = "已从 Linger 移除此账号配置".into();
             if state.automatic && state.accounts.len() < 2 {
                 state.automatic = false;
@@ -577,7 +661,7 @@ pub(crate) fn handle_checked<G>(
         _ => return Err("此设备不支持该账号操作".into()),
     }
     let login = desktop_login();
-    let state = commit(root, state, &check)?;
+    let state = commit(root, state, check)?;
     Ok(state.view(login))
 }
 
@@ -833,6 +917,30 @@ mod tests {
             state.bound("", Some(&desktop)).unwrap().unwrap()["id"],
             b_id
         );
+    }
+
+    #[test]
+    fn client_account_current_codex_checks_workspace_and_rereads_desktop() {
+        let state = Registry::default();
+        let observed = usage("person", "work", 0);
+        let desktop = || DesktopLogin::from_usage(&observed);
+        let directory = || Ok(PathBuf::from("default"));
+        let wrong_workspace = observe_codex_with(&state, desktop, directory, |_| {
+            Ok(usage("person", "personal", 0))
+        });
+        assert!(wrong_workspace.err().unwrap().contains("工作区不一致"));
+
+        let reads = std::cell::Cell::new(0);
+        let switching_desktop = || {
+            let attempt = reads.replace(reads.get() + 1);
+            DesktopLogin::from_usage(&usage("person", if attempt == 0 { "work" } else { "personal" }, 0))
+        };
+        assert!(observe_codex_with(&state, switching_desktop, directory, |_| Ok(observed.clone()))
+            .err().unwrap().contains("登录已变化"));
+        assert!(matches!(
+            observe_codex_with(&state, desktop, directory, |_| Ok(observed.clone())),
+            Ok(current::Observed::Candidate { .. })
+        ));
     }
 
     #[test]

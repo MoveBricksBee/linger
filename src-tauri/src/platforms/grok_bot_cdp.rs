@@ -144,7 +144,11 @@ pub fn eval_on_port(port: u16, expression: &str) -> Result<Value, String> {
 }
 
 pub(super) fn account_menu_action(action: &str, target: &Value) -> Result<Value, String> {
-    let _guard = cdp_ui_lock().lock().map_err(|_| "Grok Bot 窗口暂不可用")?;
+    let _guard = if action == "readSilent" {
+        cdp_ui_lock().try_lock().map_err(|_| "Grok Bot 窗口忙，请稍后重新检测")?
+    } else {
+        cdp_ui_lock().lock().map_err(|_| "Grok Bot 窗口暂不可用")?
+    };
     let port = cdp_port();
     let expression = silent_page_expr(&format!(
         "{}\nreturn await lingerBotAccount({}, {});",

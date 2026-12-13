@@ -148,7 +148,14 @@ function renderer(clicking, pauseAttachment, replacementTurn) {
     }
     log({ kind: 'add-before-fallback-click', source: addBeforeFallbackClick, draft });
   }
-  const trigger = element({ 'aria-label': 'Account menu' }, '', () => { menuOpen = !menuOpen; switchOpen = false; });
+  const trigger = element({
+    'aria-label': 'Account menu',
+    ...(control().visibleAccountEmail ? { 'data-account-email': label(slot) } : {}),
+  }, '', () => {
+    menuOpen = !menuOpen;
+    switchOpen = false;
+    log({ kind: 'toggle-account-menu', open: menuOpen });
+  });
   const profile = element({ 'data-current-account-email': label(slot) });
   const switcher = element({}, 'Switch account', () => { switchOpen = true; });
   const menu = element({}, '', () => {}, selector => selector.includes('current-account-email') ? [profile] : [switcher]);

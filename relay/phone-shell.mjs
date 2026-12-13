@@ -12,7 +12,7 @@ export function phoneSourceFiles() {
   for (const name of ['index.html', 'app.js', 'app.css', 'secure-channel.js', 'account-store.js', 'accounts.js', 'push.js', 'sw.js', 'manifest.webmanifest', 'qrcodegen.js', 'markdown-it.umd.min.js']) files.set('/' + name, path.join(web, name));
   for (const ext of ['js','css']) files.set('/automation.'+ext,path.join(assets,'linger-automation.'+ext));
   for (const ext of ['js','css']) files.set('/format-assets/linger-session-list.'+ext,path.join(assets,'linger-session-list.'+ext));
-  const shared = ['linger-format.js', 'linger-format.css', 'linger-chatgpt-mirror.js', 'linger-interactions.js', 'linger-interactions.css'];
+  const shared = ['linger-format.js', 'linger-format.css', 'linger-chatgpt-mirror.js', 'linger-antigravity-mirror.js', 'linger-interactions.js', 'linger-interactions.css'];
   for (const name of shared) files.set('/format-assets/' + name, path.join(assets, name));
   for (const ext of ['js', 'css']) files.set('/format-assets/linger-chatgpt-resume.' + ext, path.join(assets, 'linger-chatgpt-resume.' + ext));
   files.set('/format-assets/linger-chatgpt-lifecycle.js', path.join(assets, 'linger-chatgpt-lifecycle.js'));

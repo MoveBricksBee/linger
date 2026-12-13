@@ -1215,7 +1215,7 @@ fn queue_offline_grok_cli_reply(
 
 /// 会话已经建好后再写模式和模型。失败不撤销会话，调用方看 `modeError` / `modelError`。
 /// 与手机 `POST /api/grok/create` 同一套：空模式、空模型表示沿用 Grok 自己的默认。
-fn apply_grok_create_prefs(
+pub(crate) fn apply_grok_create_prefs(
     store: &Store,
     result: &mut Value,
     mode: Option<&str>,
@@ -2241,7 +2241,7 @@ fn owned_model_snapshot(store: &Store, session_id: &str) -> Result<Value, String
         "effort":effort,"effortLabel":effort_label,"models":models,"params":params}))
 }
 
-fn apply_owned_session_params(store: &Store, session_id: &str, params: &Value) -> Result<(), String> {
+pub(crate) fn apply_owned_session_params(store: &Store, session_id: &str, params: &Value) -> Result<(), String> {
     crate::workflows::runtime::guard_send(session_id)?;
     let spec = session_acp_spec(store, session_id).ok_or("此客户端未提供独立模型参数")?;
     let runtime = crate::platforms::acp_cli::runtime_for_session(spec, store, session_id)?;

@@ -1063,7 +1063,7 @@ fn looks_like_file_path(arg: &str) -> bool {
 fn stream_tool_facet(name: &str, arg: &str, tool_result: &str) -> Option<Value> {
     // [linger-mirror-ui-20260930] parse Grok tool titles into name+arg
     match name {
-        "run_terminal_command_v2" | "Execute" | "Shell" | "Bash" | "execute" | "shell" | "bash" => {
+        "run_terminal_command_v2" | "run_command" | "Execute" | "Shell" | "Bash" | "execute" | "shell" | "bash" => {
             let command = arg.trim();
             let command = if command.is_empty() {
                 String::new()
@@ -1625,8 +1625,13 @@ pub fn step_from_stream(bubble: &Value, frame_at: &str) -> Option<Step> {
             .unwrap_or("running")
             .to_string();
         let arg = tool.get("arg").and_then(Value::as_str).unwrap_or("");
+        let display = tool
+            .get("display")
+            .filter(|d| matches!(d["type"].as_str(), Some("chatgpt" | "antigravity")));
         let head = if arg.trim().is_empty() {
             String::new()
+        } else if display.is_some() {
+            clip(arg, PARAMS_LIMIT)
         } else if arg.contains('\\') || arg.contains('/') {
             short_path(arg)
         } else {
@@ -1647,9 +1652,8 @@ pub fn step_from_stream(bubble: &Value, frame_at: &str) -> Option<Step> {
         let preview = tool
             .get("preview")
             .cloned()
-            .filter(|body| matches!(body.get("kind").and_then(Value::as_str), Some("diff" | "term")));
-        let mut facet = tool.get("display")
-            .filter(|display| display["type"] == "chatgpt")
+            .filter(|body| matches!(body.get("kind").and_then(Value::as_str), Some("diff" | "term" | "markdown")));
+        let mut facet = display
             .cloned()
             .or_else(|| stream_tool_facet(name, arg, &tool_result));
         if preview.is_some() {
@@ -1683,12 +1687,22 @@ pub fn step_from_stream(bubble: &Value, frame_at: &str) -> Option<Step> {
             &thinking,
             duration_ms,
         );
-        step.live = duration_ms.is_none();
+        step.live = bubble
+            .get("live")
+            .and_then(Value::as_bool)
+            .unwrap_or(duration_ms.is_none());
+        step.facet = bubble
+            .get("display")
+            .filter(|v| matches!(v["type"].as_str(), Some("chatgpt" | "antigravity")))
+            .cloned();
         return Some(step);
     }
     if !text.trim().is_empty() {
         let mut step = base(StepKind::Text, "回复", clip(&crate::artifacts::enrich(&text), REPLY_TEXT_LIMIT));
-        step.facet = bubble.get("display").filter(|v| v["type"] == "chatgpt").cloned();
+        step.facet = bubble
+            .get("display")
+            .filter(|v| matches!(v["type"].as_str(), Some("chatgpt" | "antigravity")))
+            .cloned();
         return Some(step);
     }
     None

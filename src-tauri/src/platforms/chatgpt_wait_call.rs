@@ -204,6 +204,59 @@ fn apply_literal_replace(object: &mut Value, name: &str, key: &str, rhs: &[Token
     Some(())
 }
 
+// Only inspect a saved string when the exec actually invokes it. Require
+// unconditional forwarding of the unchanged parameter before any other work.
+// No JS is evaluated, and an optional store keeps renewals resolvable.
+fn forwarded_wait(
+    call: &[Token],
+    vars: &HashMap<String, Value>,
+    saved: &mut HashMap<String, Value>,
+) -> Option<Value> {
+    use Token::{P, Text, Word};
+    let [Word(wait), Word(eval), P('('), Word(load), P('('), Text(key), P(')'), P(')'), P('('), args @ ..] = call else {
+        return None;
+    };
+    if wait != "await" || eval != "eval" || load != "load" {
+        return None;
+    }
+    let helper = tokens(saved.get(key)?.as_str()?);
+    let [Word(kind), P('('), Word(param), P(')'), P('='), P('>'), P('{'), body @ .., P('}')] = helper.as_slice() else {
+        return None;
+    };
+    if kind != "async" {
+        return None;
+    }
+    let (save_as, body) = match body {
+        [Word(store), P('('), Text(name), P(','), Word(arg), P(')'), P(';'), rest @ ..]
+            if store == "store" && arg == param => (Some(name), rest),
+        _ => (None, body),
+    };
+    let body = match body {
+        [Word(kind), Word(_), P('='), rest @ ..] if kind == "const" => rest,
+        _ => body,
+    };
+    let [Word(wait), Word(tools), P('.'), Word(method), P('('), Word(arg), P(')'), tail @ ..] = body else {
+        return None;
+    };
+    if wait != "await" || tools != "tools" || method != "mcp__linger__wait_for_user_input"
+        || arg != param || !matches!(tail.first(), None | Some(P(';'))) {
+        return None;
+    }
+    let mut at = 0;
+    let data = value(args, &mut at, vars, saved, 0);
+    if let Some(name) = save_as {
+        saved.remove(name);
+    }
+    let data = data?;
+    if !data.is_object() || !matches!(&args[at..], [P(')')] | [P(')'), P(';'), ..]) {
+        return None;
+    }
+    if let Some(name) = save_as {
+        saved.insert(name.clone(), data.clone());
+    }
+    Some(data)
+}
+
 pub(super) fn arguments(code: &str, saved: &mut HashMap<String, Value>) -> Vec<Value> {
     let ts = tokens(code);
     let mut vars = HashMap::new();
@@ -253,6 +306,11 @@ pub(super) fn arguments(code: &str, saved: &mut HashMap<String, Value>) -> Vec<V
                 }
             }
         }
+        if nesting == 0 && (i == 0 || ts[i - 1] == Token::P(';')) && word(Some(token), "await") {
+            if let Some(args) = forwarded_wait(&ts[i..], &vars, saved) {
+                calls.push(args);
+            }
+        }
         if word(ts.get(i), "tools")
             && ts.get(i + 1) == Some(&Token::P('.'))
             && word(ts.get(i + 2), "mcp__linger__wait_for_user_input")
@@ -273,6 +331,21 @@ pub(super) fn arguments(code: &str, saved: &mut HashMap<String, Value>) -> Vec<V
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn stored_wait_helper_requires_an_unconditional_call_and_unchanged_arguments() {
+        let mut saved = HashMap::new();
+        let invoke = "await eval(load('helper'))({message:'answer'})";
+        for prefix in ["if(flag)", "args.message='changed';", "return;"] {
+            let code = format!("store('helper', `async (args)=>{{{prefix}await tools.mcp__linger__wait_for_user_input(args)}}`);{invoke}");
+            assert!(arguments(&code, &mut saved).is_empty());
+        }
+        let define = "store('helper', `async (args)=>{await tools.mcp__linger__wait_for_user_input(args)}`)";
+        assert!(arguments(define, &mut saved).is_empty());
+        assert!(arguments(&format!("if(flag) {invoke}"), &mut saved).is_empty());
+        assert!(arguments("await eval(load('helper'))(compute())", &mut saved).is_empty());
+        assert!(arguments(&format!("store('helper', other);{invoke}"), &mut saved).is_empty());
+    }
+
     #[test]
     fn chatgpt_exec_wait_arguments_support_literals_variables_and_saved_renewals() {
         let mut saved = HashMap::new();

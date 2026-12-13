@@ -795,9 +795,18 @@ pub(crate) fn compose_models_for_transport(store: &Store, transport: &str) -> Re
     Ok(catalog)
 }
 
+fn bound_profile_model_error(error: String) -> String {
+    match error.as_str() {
+        super::chatgpt_auth::SIGNED_OUT | super::chatgpt_models::SIGNED_OUT =>
+            "静默后台所选的 Codex 账号需要重新登录。请重新登录该账号，或在 Linger 的「客户端账号」中为新会话选择一个可用的账号。".into(),
+        _ => error,
+    }
+}
+
 fn read_profile_models(store: &Store, binding: &Value, need_default: bool) -> Result<(Value, Option<String>), String> {
-    let mut rpc = readonly_session_rpc(None, Some((store, binding)))?;
-    let catalog = super::chatgpt_models::read_with(|method, params| readonly_request(&mut rpc, method, params))?;
+    let mut rpc = readonly_session_rpc(None, Some((store, binding))).map_err(bound_profile_model_error)?;
+    let catalog = super::chatgpt_models::read_with(|method, params| readonly_request(&mut rpc, method, params))
+        .map_err(bound_profile_model_error)?;
     let default = if need_default {
         let config = readonly_request(&mut rpc, "config/read", json!({"includeLayers":false}))?;
         Some(config["config"]["model"].as_str().filter(|value| !value.is_empty())

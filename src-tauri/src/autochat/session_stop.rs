@@ -150,6 +150,9 @@ pub(crate) fn stop_session_for_turn(
             Some(Duration::from_secs(5)),
         )
         .map_err(|e| format!("停止失败：{e}"))?;
+    if result["ok"] != true {
+        return Err("Cursor 未确认中止，已保留等待状态".into());
+    }
     wait.abort_session_waits(session_id);
     wait.end_replying(session_id);
     eprintln!("[stop] session={session_id} composer={composer_id} via {client}");
@@ -312,7 +315,7 @@ mod tests {
                 bridge.resolve_result(&json!({
                     "id": parsed["id"],
                     "ok": true,
-                    "result": { "echo": "composer.stop", "method": "test" }
+                    "result": { "ok": true, "echo": "composer.stop", "method": "test" }
                 }));
             }
         });
@@ -340,6 +343,30 @@ mod tests {
             wait.snapshot(Some(sid))["sessionRuntimeStatuses"][sid].is_null(),
             "停止之后侧栏不该还写着等待回复"
         );
+    }
+
+    #[test]
+    fn stop_cursor_failure_ack_preserves_wait() {
+        let wait = WaitState::default();
+        let sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        wait.enqueue(request("r1", sid, Some(sid)), None, None);
+        let bridge = LingerBridge::default();
+        let (_gen, rx) = bridge.register_sse("c1");
+        let reply = bridge.clone();
+        let worker = std::thread::spawn(move || {
+            let frame = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+            let command: Value = serde_json::from_str(
+                frame.lines().find_map(|line| line.strip_prefix("data: ")).unwrap()
+            ).unwrap();
+            assert_eq!(command["payload"]["composerId"], sid);
+            reply.resolve_result(&json!({
+                "id": command["id"], "ok": true, "result": {"ok":false}
+            }));
+        });
+        let error = stop_session(&wait, &bridge, sid).unwrap_err();
+        worker.join().unwrap();
+        assert!(error.contains("未确认"), "{error}");
+        assert_eq!(wait.pending_request_ids(sid), ["r1"]);
     }
 
     #[test]

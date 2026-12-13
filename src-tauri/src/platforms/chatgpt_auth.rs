@@ -2,6 +2,8 @@
 //! Account metadata is sufficient; never inspect or export the credentials.
 use serde_json::Value;
 
+pub(crate) const SIGNED_OUT: &str = "ChatGPT 未登录，请在官方客户端登录";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalAuth {
     Chatgpt,

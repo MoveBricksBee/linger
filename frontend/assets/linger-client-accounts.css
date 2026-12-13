@@ -289,6 +289,16 @@
 
 .linger-account-section { margin-top: 22px; }
 .linger-account-section-head { margin-bottom: 6px; }
+.linger-account-list-actions,
+.linger-account-detection {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.linger-client-accounts-page .linger-account-detection .linger-account-scope { margin: 0; }
+.linger-account-detection .linger-account-scope:empty { display: none; }
+.linger-account-detection:has(.linger-account-scope:not(:empty)) { margin: 6px 0 10px; }
 .linger-client-accounts-page :is(.linger-account-list-heading, .linger-account-section-title) {
   font-size: var(--accounts-size-label);
   font-weight: 600;

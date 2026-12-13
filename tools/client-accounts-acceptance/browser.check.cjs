@@ -125,3 +125,66 @@ for (const [clientId, name] of clients.slice(2)) {
     }
   });
 }
+
+test('desktop discovery adds each current account once and confirms before adding a backup', async () => {
+  const discovery = await openFixture({ discoverCurrent: true });
+  try {
+    const { desktop, phone, states, requests } = discovery;
+    const waitForNewAccount = clientId => desktop.waitForFunction(
+      id => [...document.querySelectorAll('.linger-account-identity strong')].some(
+        row => row.textContent === id + ' fixture D'), {}, clientId);
+    await waitForNewAccount('chatgpt');
+    assert.deepEqual(requests.filter(row => row.command.action === 'detectCurrent').map(row => row.clientId), ['chatgpt']);
+    assert.equal(await current(desktop), 'chatgpt fixture A');
+    assert.equal(await visible(phone, '.linger-account-detection'), false);
+    await click(phone, '.linger-account-refresh');
+    assert.equal(await phone.$eval('.linger-account-count', row => row.textContent), '4 个');
+    for (const [clientId, name] of clients.slice(1)) {
+      await choose(desktop, name);
+      await waitForNewAccount(clientId);
+      assert.equal(await current(desktop), clientId + ' fixture A');
+    }
+    await desktop.evaluate(() => Array.from(document.querySelectorAll('button'))
+      .find(button => button.textContent.trim() === '重新检测').click());
+    await desktop.waitForFunction(() => document.querySelector('.linger-account-detection').textContent.includes('已登记'));
+    assert.equal(requests.filter(row => row.command.action === 'registerCurrent').length, clients.length);
+
+    const codex = states.get('chatgpt');
+    codex.automatic = true;
+    codex.accounts.pop();
+    delete codex.desktopAccount;
+    codex.revision++;
+    await choose(desktop, 'ChatGPT');
+    await desktop.waitForFunction(() => document.querySelector('.linger-account-detection button').textContent === '添加并加入备用顺序');
+    assert.equal(codex.accounts.length, 3);
+    await click(desktop, '.linger-account-detection button');
+    await waitForNewAccount('chatgpt');
+    assert.equal(requests.findLast(row => row.command.action === 'registerCurrent').command.confirmed, true);
+    assert.ok(requests.filter(row => /Current$/.test(row.command.action)).every(row => row.surface === 'desktop'));
+
+    const cursor = states.get('cursor');
+    cursor.accounts.pop();
+    cursor.revision++;
+    let finishDetection;
+    discovery.detectionDelays.set('cursor', new Promise(resolve => { finishDetection = resolve; }));
+    const lateReply = desktop.waitForResponse(async response => {
+      if (!response.url().includes('/accounts')) return false;
+      const payload = JSON.parse(response.request().postData());
+      return payload.clientId === 'cursor' && payload.action === 'detectCurrent';
+    });
+    try {
+      await choose(desktop, 'Cursor');
+      await desktop.waitForFunction(() => document.querySelector('.linger-account-detection').textContent.includes('正在检测'));
+      await choose(desktop, 'Kiro CLI');
+    } finally {
+      finishDetection();
+    }
+    await lateReply;
+    // Wait for the late response's browser handler and the new client's marker.
+    await desktop.waitForFunction(() => document.querySelector('.linger-account-detection').textContent.includes('已登记'));
+    assert.equal(cursor.accounts.length, 3);
+    assert.equal(await current(desktop), 'kiro fixture A');
+  } finally {
+    await discovery.close();
+  }
+});

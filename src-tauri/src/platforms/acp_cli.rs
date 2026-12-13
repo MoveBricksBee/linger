@@ -1303,26 +1303,29 @@ impl AcpCli {
     }
 
     pub fn cancel(&self, linger_id: &str) -> Result<(), String> {
-        let (acp, generation) = {
+        let (acp, generation, active, connected) = {
             let inner = self.inner.lock().expect("ACP lock");
             let id = inner.linger_of.iter().find(|(_, id)| id.as_str() == linger_id).map(|(acp, _)| acp.clone());
-            (id, inner.agent_gen)
+            (id, inner.agent_gen, inner.generating.contains(linger_id), inner.initialized)
         };
         if self.spec.engine == kiro_ide::PLATFORM && self.kiro_ide.is_none() {
             return Err("Kiro IDE 原会话的运行连接已断开，停止结果待核对".into());
         }
-        if self.kiro_ide.is_some() && self.is_generating(linger_id) && acp.is_none() {
-            return Err("Kiro IDE 尚未确认原生会话，请稍后再停止".into());
+        if active && acp.is_none() {
+            return Err(format!("{} 尚未确认原生会话，请稍后再停止", self.spec.label));
         }
-        for response in self.decisions.cancel_responses(linger_id) { let _=self.write_json(&response); }
-        self.invalidate_turn(linger_id);
-        if let Some(acp) = acp {
-            let outcome = self.write_json_for(&json!({
+        // Cancel the original native session before releasing permissions or
+        // changing local state. A failed write is never a successful stop.
+        if let Some(acp) = acp.filter(|_| active || connected || self.kiro_ide.is_some()) {
+            self.write_json_for(&json!({
                 "jsonrpc": "2.0",
                 "method": "session/cancel",
                 "params": { "sessionId": acp }
-            }), Some(generation), None);
-            if self.kiro_ide.is_some() { outcome?; }
+            }), Some(generation), None)?;
+        }
+        self.invalidate_turn(linger_id);
+        for response in self.decisions.cancel_responses(linger_id) {
+            let _ = self.write_json_for(&response, Some(generation), None);
         }
         self.end_prompt(linger_id);
         self.settle_process(linger_id);
@@ -1515,6 +1518,15 @@ fn kiro_runtime(profile: managed::Profile) -> Result<Arc<AcpCli>, String> {
 pub(crate) fn probe_kiro_account(directory: &Path) -> Result<managed::Identity, String> {
     let probe = Arc::new(AcpCli::with_managed_kiro(directory.to_owned(), None));
     kiro::identity(&probe.read_kiro_usage()?)
+}
+
+pub(crate) fn probe_current_kiro_account(directory: &Path) -> Result<managed::Identity, String> {
+    let probe = Arc::new(AcpCli::with_managed_kiro(directory.to_owned(), None));
+    probe.ensure_initialized_for(Duration::from_secs(7))
+        .map_err(|_| "无法读取 Kiro CLI V3 登录，请检查安装后重新检测")?;
+    let reading = probe.rpc_wait("_kiro/account/getUsage", json!({}), Some(Duration::from_secs(4)))
+        .map_err(|_| "Kiro CLI 未返回登录身份，请检查版本或登录后重试")?;
+    kiro::identity(&reading)
 }
 
 pub(crate) fn probe_kiro_quota(profile: &managed::Profile, query: managed::QuotaQuery<'_>) -> Option<managed::QuotaWindow> {
@@ -3026,6 +3038,19 @@ mod tests {
     }
     use crate::cursor_identity::looks_like_composer_id;
     use std::path::PathBuf;
+
+    #[test]
+    fn stop_disconnected_active_acp_preserves_turn_for_claude_and_kiro() {
+        for spec in [&CLAUDE_SPEC, &KIRO_SPEC] {
+            let runtime = AcpCli::with_spec(spec);
+            let id = format!("{}fixture", spec.prefix);
+            let turn = runtime.begin_prompt(&id).unwrap();
+            runtime.inner.lock().unwrap().linger_of.insert("native-session".into(), id.clone());
+            assert!(runtime.cancel(&id).is_err());
+            assert!(runtime.is_generating(&id));
+            assert!(runtime.turn_is(&id, turn));
+        }
+    }
 
     #[test]
     fn permission_decisions_wait_for_both_acp_clients_and_cancel_cleanly() {

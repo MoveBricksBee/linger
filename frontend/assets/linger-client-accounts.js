@@ -320,7 +320,7 @@
       importPanel.append(trigger, reveal);
     }
 
-    let picker, scope, settings;
+    let picker, scope, settings, detectButton, detectStatus, confirmCurrent;
     if (management) {
       if (desktop) {
         const header = element("header", null, "linger-account-page-head");
@@ -340,7 +340,23 @@
       const listHeading = element("h3", "已登记账号", "linger-account-list-heading");
       listHeading.append(count);
       listHead.append(listHeading, retry);
-      accounts.append(listHead, desktopStatus, list, feedback);
+      accounts.append(listHead, desktopStatus);
+      if (desktop) {
+        const detection = element("div", null, "linger-account-detection");
+        detectStatus = element("p", null, "linger-account-scope");
+        detectStatus.setAttribute("aria-live", "polite");
+        detectButton = button("重新检测", () => detectCurrent(), "linger-account-refresh");
+        confirmCurrent = button("", () => {
+          if (candidate) run({ action: "registerCurrent", candidateId: candidate.candidateId, confirmed: true });
+        }, "linger-account-secondary");
+        detectButton.hidden = confirmCurrent.hidden = true;
+        detection.append(detectStatus, confirmCurrent);
+        const listActions = element("div", null, "linger-account-list-actions");
+        listActions.append(retry, detectButton);
+        listHead.append(listActions);
+        accounts.append(detection);
+      }
+      accounts.append(list, feedback);
       if (desktop) accounts.append(importPanel);
       content.append(accounts);
 
@@ -370,6 +386,12 @@
     let disposed = false;
     let timer = 0;
     let readVersion = 0;
+    let detectionVersion = 0;
+    let detectionSupported = false;
+    let detectionQueued = Boolean(detectButton);
+    let detecting = false;
+    let candidate = null;
+    let detectedId = null;
     const alive = () => !disposed && surface.isConnected;
     const backups = () => snapshot?.accounts.filter(account => account.id !== snapshot.activeId) || [];
     const labelOf = account => account.label || account.id;
@@ -396,6 +418,10 @@
     function switchClient(id) {
       clientId = id;
       readVersion++;
+      resetDetection();
+      detectedId = null;
+      detectionSupported = false;
+      detectionQueued = Boolean(detectButton);
       snapshot = null;
       readFailed = false;
       observedLogin = false;
@@ -451,6 +477,11 @@
       retry.disabled = blocked;
       if (add) add.disabled = blocked || !snapshot || observedLogin || !canLogin();
       if (usePath) usePath.disabled = blocked || !snapshot || !canRegister();
+      if (detectButton) {
+        detectButton.hidden = !detectionSupported;
+        detectButton.disabled = blocked || !snapshot || detecting || observedLogin;
+        confirmCurrent.disabled = blocked || !candidate || candidate.revision !== snapshot?.revision;
+      }
       picker?.setDisabled(Boolean(draft) || (value && activeWrite));
       automatic.disabled = blocked || !snapshot || !canAuto() || (!snapshot.automatic && snapshot.accounts.length < 2);
       for (const action of list.querySelectorAll("button")) action.disabled = blocked || !canSelect();
@@ -509,6 +540,13 @@
       if (!result || !Array.isArray(result.accounts) || result.revision == null) {
         throw new Error("此电脑未返回客户端账号列表");
       }
+      if (snapshot && result.revision < snapshot.revision) return;
+      if (typeof result.currentDetection === "boolean") detectionSupported = result.currentDetection;
+      if (candidate && candidate.revision !== result.revision) {
+        candidate = null;
+        confirmCurrent.hidden = true;
+        detectStatus.textContent = "账号列表已变化，请重新检测。";
+      }
       const changedSelection = animateSelection && snapshot?.activeId !== result.activeId;
       snapshot = result;
       updateOperations();
@@ -530,7 +568,10 @@
         if (account === loggedIn) {
           row.dataset.desktopCurrent = "true";
           name.append(element("span", "桌面端使用中", "linger-account-priority"));
-        } else if (management && canOrder() && active && !selected) {
+        } else if (!codex() && account.id === detectedId) {
+          name.append(element("span", "当前登录", "linger-account-priority"));
+        }
+        if (account !== loggedIn && management && canOrder() && active && !selected) {
           name.append(element("span", "备用 " + (standby.indexOf(account) + 1), "linger-account-priority"));
         }
         const action = selected ? element("span", codex() ? "静默会话默认" : "当前默认", "is-current")
@@ -598,6 +639,68 @@
       return result?.state;
     }
 
+    function resetDetection() {
+      detectionVersion++;
+      detecting = false;
+      candidate = null;
+      if (confirmCurrent) {
+        confirmCurrent.hidden = true;
+        detectStatus.textContent = "";
+      }
+    }
+
+    async function detectCurrent() {
+      if (!detectButton || !detectionSupported || !snapshot || !alive() ||
+          pending || draft || observedLogin || detecting) return;
+      detectionQueued = false;
+      resetDetection();
+      const version = detectionVersion;
+      const revision = snapshot.revision;
+      const fresh = () => alive() && detectionVersion === version;
+      detecting = true;
+      setPending(false);
+      detectStatus.textContent = "正在检测当前登录账号…";
+      try {
+        const result = await requestClient({ action: "detectCurrent", revision });
+        if (!fresh()) return;
+        if (snapshot?.revision !== revision || pending || draft || observedLogin) {
+          detectStatus.textContent = "账号状态已变化，请重新检测。";
+          return;
+        }
+        if (result.status === "available") {
+          await run({ action: "registerCurrent", candidateId: result.candidateId });
+          return;
+        }
+        detectedId = result.currentId || null;
+        display(snapshot);
+        if (result.status === "registered") {
+          detectStatus.textContent = "当前登录账号已登记。";
+        } else if (result.status === "ignored" || result.status === "confirmBackup") {
+          candidate = result;
+          const restore = result.status === "ignored";
+          const backup = !restore || snapshot.automatic;
+          detectStatus.textContent = restore
+            ? "「" + result.label + "」此前已移除。"
+            : "已检测到「" + result.label + "」。添加后将加入备用顺序。";
+          confirmCurrent.textContent = backup ? "添加并加入备用顺序" : "重新添加";
+          confirmCurrent.hidden = false;
+        } else {
+          detectStatus.textContent = result.message || "暂时无法确认当前登录账号。";
+        }
+      } catch (err) {
+        if (fresh()) {
+          const message = String(err?.message || err);
+          detectStatus.textContent = message;
+          if (message.includes("账号列表已改变")) await run({ action: "list" }, true);
+        }
+      } finally {
+        if (fresh()) {
+          detecting = false;
+          setPending(pending);
+        }
+      }
+    }
+
     function scheduleRefresh() {
       clearTimeout(timer);
       if (!alive() || draft) return;
@@ -610,6 +713,7 @@
       const write = command.action !== "list";
       if (write && !snapshot) return;
       const { action } = command;
+      if (detectButton && write) resetDetection();
       const version = ++readVersion;
       const fresh = () => alive() && readVersion === version;
       const focusBefore = document.activeElement;
@@ -619,7 +723,8 @@
         activeWrite = write;
         setPending(true);
         const messages = { select: "正在核对目标账号…", auto: "正在保存设置…",
-          register: "正在核对登录身份…", login: "正在打开官方登录…", reorder: "正在保存备用顺序…",
+          register: "正在核对登录身份…", registerCurrent: "正在核对并添加账号…",
+          login: "正在打开官方登录…", reorder: "正在保存备用顺序…",
           remove: "正在移除账号登记…" };
         showStatus(messages[action] || "正在读取账号…", "pending");
       }
@@ -633,6 +738,14 @@
             const added = await requestClient({ action: "list" });
             if (canDisplay()) display(added);
           }
+        } else if (action === "registerCurrent") {
+          const updated = await requestClient({ action: "list" });
+          if (!canDisplay()) return;
+          detectedId = result.currentId;
+          display(updated);
+          const follows = codex() && !updated.silentDefaultId && updated.activeId === detectedId;
+          detectStatus.textContent = "已添加「" + result.label + "」。" +
+            (follows ? "新静默会话将跟随桌面账号。" : "");
         } else {
           if (!background || !snapshot || JSON.stringify(snapshot) !== JSON.stringify(result)) {
             display(result, action === "select");
@@ -642,6 +755,7 @@
             await refreshLoginStatus(canDisplay);
           }
           if (action === "register") pathInput.value = "";
+          if (action === "remove" && detectedId === command.id) detectedId = null;
           if (action === "reorder" && result.exhausted) showStatus("已保存备用账号顺序。 " + result.note, "warning");
         }
       } catch (err) {
@@ -715,6 +829,7 @@
             }
           }
           scheduleRefresh();
+          if (action === "list" && !readFailed && detectionQueued) void detectCurrent();
         }
       }
     }

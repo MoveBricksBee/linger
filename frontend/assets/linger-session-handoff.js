@@ -23,6 +23,7 @@
     summary_requested: '等待写摘要',
     summary_needs_confirm: '待确认摘要',
     summary_ready: '摘要已就绪',
+    creating_target: '正在新建会话',
     waiting_target: '等待目标就绪',
     delivering: '正在投递',
     delivered: '已投递',
@@ -172,9 +173,9 @@
   function jumpToTarget(handoff) {
     if (!handoff?.targetId) return;
     if (desktopHooks?.openTarget) {
-      desktopHooks.openTarget(handoff.targetId, handoff.targetEngine);
+      desktopHooks.openTarget(handoff.targetId, handoff.targetEngine, handoff.targetTitle);
     } else if (phoneHooks?.openTarget) {
-      phoneHooks.openTarget(handoff.targetId, handoff.targetEngine);
+      phoneHooks.openTarget(handoff.targetId, handoff.targetEngine, handoff.targetTitle);
     }
   }
 
@@ -200,7 +201,9 @@
       return;
     }
     const relevant = activeHandoffs.find(
-      h => (h.sourceId === sid || h.targetId === sid) && !isTerminalPhase(h.phase)
+      h =>
+        (h.sourceId === sid || (h.targetId && h.targetId === sid)) &&
+        (!isTerminalPhase(h.phase) || (h.phase === 'failed' && h.targetCreateFailed && !h.targetId))
     );
     if (!relevant) {
       el.hidden = true;
@@ -215,8 +218,9 @@
           : ''
     );
     const copy = make('div', 'lsh-banner__copy');
+    const targetDisplay = relevant.targetTitle || (relevant.targetEngine + '（将自动新建会话）');
     const dirLabel = relevant.sourceId === sid
-      ? '正在转移至「' + relevant.targetTitle + '」(' + relevant.targetEngine + ')'
+      ? '正在转移至「' + targetDisplay + '」(' + relevant.targetEngine + ')'
       : '正接收来自「' + relevant.sourceTitle + '」(' + relevant.sourceEngine + ') 的转移';
     copy.append(
       make('div', 'lsh-banner__title', dirLabel + ' · ' + formatPhase(relevant.phase)),
@@ -254,7 +258,12 @@
       addBtn('确认已送达', '', () => runReconcile(handoff, 'mark_delivered'));
       addBtn('未送达，重试', '', () => runReconcile(handoff, 'retry_send'));
     }
-    if (handoff.phase === 'completed') {
+    if (handoff.phase === 'failed' && handoff.targetCreateFailed && !handoff.targetId) {
+      addBtn('重试创建目标会话', 'lsh-btn--primary', () =>
+        runReconcile(handoff, 'retry_create_target')
+      );
+    }
+    if (handoff.phase === 'completed' && handoff.targetId) {
       addBtn('前往目标会话', 'lsh-btn--primary', () => {
         closeModal();
         jumpToTarget(handoff);
@@ -404,6 +413,112 @@
     schedulePolling();
   }
 
+  function buildCreateSpecPayload(state) {
+    const c = state?.targetCreate;
+    if (!c || !c.engine) return undefined;
+    const out = { engine: c.engine };
+    if (c.workspace) out.workspace = c.workspace;
+    if (c.transport) out.transport = c.transport;
+    if (c.agentId) out.agentId = c.agentId;
+    if (c.agentName) out.agentName = c.agentName;
+    if (c.mode) out.mode = c.mode;
+    if (c.model) out.model = c.model;
+    if (c.effort) out.effort = c.effort;
+    if (c.maxMode) out.maxMode = true;
+    if (Array.isArray(c.modelParams) && c.modelParams.length) out.modelParams = c.modelParams;
+    return out;
+  }
+
+  function normalizeComposeCatalog(raw) {
+    const models = [];
+    const rawModels = Array.isArray(raw?.models) ? raw.models : [];
+    for (const item of rawModels) {
+      if (typeof item === 'string') {
+        if (item.trim()) models.push({ id: item.trim(), label: item.trim(), efforts: [] });
+        continue;
+      }
+      if (!item || typeof item !== 'object') continue;
+      const id = String(item.id || item.modelId || item.slug || item.model || item.name || '').trim();
+      if (!id) continue;
+      const label = String(item.displayName || item.label || item.name || id).trim();
+      const rawEfforts = item.reasoningEfforts || item.efforts || item.supportedReasoningEfforts || [];
+      const efforts = [];
+      if (Array.isArray(rawEfforts)) {
+        for (const ef of rawEfforts) {
+          if (typeof ef === 'string' && ef.trim()) {
+            efforts.push({ id: ef.trim(), label: ef.trim() });
+          } else if (ef && typeof ef === 'object') {
+            const eid = String(ef.effort || ef.id || ef.value || '').trim();
+            if (eid) efforts.push({ id: eid, label: String(ef.label || ef.name || eid).trim() });
+          }
+        }
+      }
+      models.push({ id, label, efforts });
+    }
+    const modes = [];
+    const rawModes = Array.isArray(raw?.modes) ? raw.modes : [];
+    for (const item of rawModes) {
+      if (typeof item === 'string') {
+        if (item.trim()) modes.push({ id: item.trim(), label: item.trim() });
+        continue;
+      }
+      if (!item || typeof item !== 'object') continue;
+      const id = String(item.id || item.modeId || item.value || '').trim();
+      if (!id) continue;
+      const label = String(item.name || item.label || id).trim();
+      modes.push({ id, label });
+    }
+    const topEfforts = [];
+    if (Array.isArray(raw?.efforts)) {
+      for (const ef of raw.efforts) {
+        if (typeof ef === 'string' && ef.trim()) topEfforts.push({ id: ef.trim(), label: ef.trim() });
+        else if (ef && typeof ef === 'object') {
+          const eid = String(ef.effort || ef.id || ef.value || '').trim();
+          if (eid) topEfforts.push({ id: eid, label: String(ef.label || ef.name || eid).trim() });
+        }
+      }
+    }
+    return {
+      loading: false,
+      error: raw?.reason || raw?.catalogError || '',
+      models,
+      modes,
+      efforts: topEfforts,
+    };
+  }
+
+  async function ensureModelCatalog() {
+    if (!openState || !openState.advancedOpen || openState.targetMode !== 'create_new') return;
+    const spec = openState.targetCreate;
+    if (!spec?.engine || spec.engine === 'grok-bot') return;
+    const key = [spec.engine, spec.transport || '', spec.workspace || ''].join('|');
+    if (openState.modelCatalogKey === key && openState.modelCatalog) return;
+    openState.modelCatalogKey = key;
+    openState.modelCatalog = { loading: true, error: '', models: [], modes: [], efforts: [] };
+    renderModal();
+    try {
+      const raw = await callBackend({
+        op: 'compose_models',
+        engine: spec.engine,
+        transport: spec.transport || undefined,
+        workspace: spec.workspace || undefined,
+      });
+      if (!openState || openState.modelCatalogKey !== key) return;
+      openState.modelCatalog = normalizeComposeCatalog(raw);
+      renderModal();
+    } catch (err) {
+      if (!openState || openState.modelCatalogKey !== key) return;
+      openState.modelCatalog = {
+        loading: false,
+        error: err?.message || String(err),
+        models: [],
+        modes: [],
+        efforts: [],
+      };
+      renderModal();
+    }
+  }
+
   async function loadPreview() {
     if (!openState) return;
     const ticket = ++openState.ticket;
@@ -411,19 +526,34 @@
     openState.error = '';
     renderModal();
     try {
-      const preview = await callBackend({
+      const payload = {
         op: 'preview',
         sourceId: openState.sourceId,
-        targetId: openState.targetId || undefined,
+        targetId: openState.targetMode === 'create_new' ? undefined : (openState.targetId || undefined),
+        targetMode: openState.targetMode || undefined,
+        targetCreate: openState.targetMode === 'create_new' ? buildCreateSpecPayload(openState) : undefined,
         mode: openState.mode || undefined,
         exportDir: openState.exportDir || undefined,
-      });
+      };
+      const preview = await callBackend(payload);
       if (!openState || openState.ticket !== ticket) return;
       openState.preview = preview;
       openState.mode = preview.selectedMode || openState.mode;
-      if (preview.selectedTargetId) openState.targetId = preview.selectedTargetId;
+      openState.targetMode = preview.targetMode || openState.targetMode || 'existing';
+      if (openState.targetMode === 'existing' && preview.selectedTargetId) {
+        openState.targetId = preview.selectedTargetId;
+      }
+      if (openState.targetMode === 'create_new' && preview.selectedCreateSpec) {
+        openState.targetCreate = {
+          ...(openState.targetCreate || {}),
+          ...preview.selectedCreateSpec,
+        };
+      }
       openState.loading = false;
       renderModal();
+      if (openState.advancedOpen && openState.targetMode === 'create_new') {
+        ensureModelCatalog();
+      }
     } catch (err) {
       if (!openState || openState.ticket !== ticket) return;
       openState.loading = false;
@@ -474,8 +604,33 @@
     }
   }
 
+  async function pickTargetWorkspaceDir() {
+    if (!isDesktop() || !openState) return;
+    try {
+      const startDir = openState.targetCreate?.workspace || openState.preview?.defaultWorkspace || null;
+      const picked = await window.__TAURI_INTERNALS__.invoke('pick_folder', {
+        title: '选择自动新建目标会话的项目目录',
+        startDir,
+      });
+      if (!picked || !openState) return;
+      openState.targetCreate = {
+        ...(openState.targetCreate || {}),
+        workspace: picked,
+      };
+      openState.modelCatalogKey = '';
+      openState.modelCatalog = null;
+      await loadPreview();
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (!/cancel/i.test(msg)) showToast('选择目录失败：' + msg, 'error');
+    }
+  }
+
   async function handleStartTransfer() {
-    if (!openState?.preview || !openState.targetId) return;
+    if (!openState?.preview) return;
+    const isCreateNew = openState.targetMode === 'create_new';
+    if (!isCreateNew && !openState.targetId) return;
+    if (isCreateNew && (!openState.preview.selectedCreateAvailable || !openState.targetCreate?.engine)) return;
     let exportDir = openState.exportDir || openState.preview.exportDir || '';
     if (isDesktop() && !exportDir) {
       try {
@@ -492,14 +647,17 @@
     openState.error = '';
     renderModal();
     try {
-      const res = await callBackend({
+      const payload = {
         op: 'start',
         operationId: genOpId('handoff-start'),
         sourceId: openState.sourceId,
-        targetId: openState.targetId,
+        targetMode: isCreateNew ? 'create_new' : 'existing',
+        targetId: isCreateNew ? undefined : openState.targetId,
+        targetCreate: isCreateNew ? buildCreateSpecPayload(openState) : undefined,
         mode: openState.mode,
         exportDir: exportDir || undefined,
-      });
+      };
+      const res = await callBackend(payload);
       const handoff = res?.handoff;
       if (handoff) {
         upsertHandoff(handoff);
@@ -588,14 +746,26 @@
         for (const h of activeHandoffs) {
           const card = make('div', 'lsh-history-card');
           const top = make('div', 'lsh-history-card__top');
-          top.append(
-            make(
-              'div',
-              'lsh-history-card__route',
-              h.sourceTitle + ' (' + h.sourceEngine + ') → ' + h.targetTitle + ' (' + h.targetEngine + ')'
-            ),
+          const routeWrap = make(
+            'div',
+            'lsh-history-card__route',
+            h.sourceTitle +
+              ' (' +
+              h.sourceEngine +
+              ') → ' +
+              (h.targetTitle || h.targetEngine + '（新会话）') +
+              ' (' +
+              h.targetEngine +
+              ')'
+          );
+          const badges = make('div', 'lsh-client-card__badges');
+          if (h.targetCreated || h.targetMode === 'create_new') {
+            badges.append(make('span', 'lsh-pill lsh-pill--new', '自动新建'));
+          }
+          badges.append(
             make('span', 'lsh-pill' + (h.phase === 'completed' ? ' lsh-pill--online' : ''), formatPhase(h.phase))
           );
+          top.append(routeWrap, badges);
           const msg = make('div', 'lsh-history-card__msg', h.statusMessage || '');
           card.append(top, msg);
           if (h.archivePath) {
@@ -694,103 +864,447 @@
       }
       body.append(dirTitle, dirCard);
 
-      // 3. 按客户端分组的目标会话列表
+      // 3. 目标会话选择（支持「选择已有会话」与「自动新建会话」双模式）
+      const totalExisting = (preview.groups || []).reduce((n, g) => n + g.sessions.length, 0);
+      const isCreateNew = state.targetMode === 'create_new';
       const targetTitle = make('p', 'lsh-section-title');
-      targetTitle.append(
-        make('span', '', '3. 选择目标会话（支持跨客户端）'),
-        make('span', '', '共 ' + (preview.groups || []).reduce((n, g) => n + g.sessions.length, 0) + ' 个会话')
+      const seg = make('div', 'lsh-seg');
+      seg.setAttribute('role', 'tablist');
+      const segExisting = make(
+        'button',
+        'lsh-seg__btn' + (!isCreateNew ? ' is-active' : ''),
+        '选择已有会话 (' + totalExisting + ')'
       );
-      const groupsWrap = make('div', 'lsh-groups');
-      if (!preview.groups?.length) {
-        groupsWrap.append(make('div', 'lsh-empty', '没有其他可用的目标会话'));
-      } else {
-        for (const group of preview.groups) {
-          const gEl = make('div', 'lsh-group');
-          const gHead = make('div', 'lsh-group__head');
-          gHead.append(
-            clientIconNode(group.id),
-            make('span', '', group.label),
-            make('span', 'lsh-group__count', '(' + group.sessions.length + ')')
-          );
-          gEl.append(gHead);
-          for (const target of group.sessions) {
-            const row = make(
-              'div',
-              'lsh-target' +
-                (state.targetId === target.id ? ' is-active' : '') +
-                (target.available ? '' : ' is-disabled')
-            );
-            row.dataset.targetId = target.id;
-            row.dataset.engine = target.engine;
-            row.setAttribute('role', 'radio');
-            row.setAttribute('aria-checked', state.targetId === target.id ? 'true' : 'false');
-            row.setAttribute('aria-disabled', target.available ? 'false' : 'true');
+      segExisting.type = 'button';
+      segExisting.dataset.targetMode = 'existing';
+      segExisting.addEventListener('click', () => {
+        if (state.targetMode !== 'existing') {
+          state.targetMode = 'existing';
+          loadPreview();
+        }
+      });
+      const segCreate = make(
+        'button',
+        'lsh-seg__btn' + (isCreateNew ? ' is-active' : ''),
+        '自动新建会话'
+      );
+      segCreate.type = 'button';
+      segCreate.dataset.targetMode = 'create_new';
+      segCreate.addEventListener('click', () => {
+        if (state.targetMode !== 'create_new') {
+          state.targetMode = 'create_new';
+          loadPreview();
+        }
+      });
+      seg.append(segExisting, segCreate);
+      targetTitle.append(make('span', '', '3. 选择目标（支持跨客户端）'), seg);
+      body.append(targetTitle);
 
-            const radio = document.createElement('input');
-            radio.type = 'radio';
-            radio.className = 'lsh-mode__radio';
-            radio.checked = state.targetId === target.id;
-            radio.disabled = !target.available;
-            radio.tabIndex = -1;
-
-            const info = make('div', 'lsh-target__info');
-            const top = make('div', 'lsh-target__top');
-            top.append(
-              make('span', 'lsh-target__title', target.title),
-              make('span', 'lsh-pill', target.engineLabel),
-              make(
-                'span',
-                'lsh-pill' +
-                  (target.statusKind === 'online'
-                    ? ' lsh-pill--online'
-                    : target.statusKind === 'replying'
-                      ? ' lsh-pill--replying'
-                      : ''),
-                target.statusText
-              ),
-              make(
-                'span',
-                'lsh-pill ' + (target.deliveryFormat === 'inline' ? 'lsh-pill--inline' : 'lsh-pill--file'),
-                target.deliveryFormat === 'inline' ? '已内联' : '文件引用'
-              )
+      if (!isCreateNew) {
+        const groupsWrap = make('div', 'lsh-groups');
+        if (!preview.groups?.length) {
+          const empty = make('div', 'lsh-empty', '没有其他可用的已有会话');
+          groupsWrap.append(empty);
+        } else {
+          for (const group of preview.groups) {
+            const gEl = make('div', 'lsh-group');
+            const gHead = make('div', 'lsh-group__head');
+            gHead.append(
+              clientIconNode(group.id),
+              make('span', '', group.label),
+              make('span', 'lsh-group__count', '(' + group.sessions.length + ')')
             );
-            info.append(top);
-            if (target.workspace) {
-              info.append(make('div', 'lsh-target__meta', target.workspace));
-            }
-            if (!target.available && target.unavailableReason) {
-              const reasonRow = make('div', 'lsh-target__reason');
-              reasonRow.append(make('span', '', target.unavailableReason));
-              if (target.canWriteRules && target.fixableRulesWorkspace) {
-                const fixBtn = make('button', 'lsh-btn lsh-btn--sm', '写入规则');
-                fixBtn.type = 'button';
-                fixBtn.addEventListener('click', e => {
-                  e.stopPropagation();
-                  handleWriteTargetRules(target.fixableRulesWorkspace);
-                });
-                reasonRow.append(fixBtn);
+            gEl.append(gHead);
+            for (const target of group.sessions) {
+              const row = make(
+                'div',
+                'lsh-target' +
+                  (state.targetId === target.id ? ' is-active' : '') +
+                  (target.available ? '' : ' is-disabled')
+              );
+              row.dataset.targetId = target.id;
+              row.dataset.engine = target.engine;
+              row.setAttribute('role', 'radio');
+              row.setAttribute('aria-checked', state.targetId === target.id ? 'true' : 'false');
+              row.setAttribute('aria-disabled', target.available ? 'false' : 'true');
+
+              const radio = document.createElement('input');
+              radio.type = 'radio';
+              radio.className = 'lsh-mode__radio';
+              radio.checked = state.targetId === target.id;
+              radio.disabled = !target.available;
+              radio.tabIndex = -1;
+
+              const info = make('div', 'lsh-target__info');
+              const top = make('div', 'lsh-target__top');
+              top.append(
+                make('span', 'lsh-target__title', target.title),
+                make('span', 'lsh-pill', target.engineLabel),
+                make(
+                  'span',
+                  'lsh-pill' +
+                    (target.statusKind === 'online'
+                      ? ' lsh-pill--online'
+                      : target.statusKind === 'replying'
+                        ? ' lsh-pill--replying'
+                        : ''),
+                  target.statusText
+                ),
+                make(
+                  'span',
+                  'lsh-pill ' + (target.deliveryFormat === 'inline' ? 'lsh-pill--inline' : 'lsh-pill--file'),
+                  target.deliveryFormat === 'inline' ? '已内联' : '文件引用'
+                )
+              );
+              info.append(top);
+              if (target.workspace) {
+                info.append(make('div', 'lsh-target__meta', target.workspace));
               }
-              info.append(reasonRow);
-            }
-
-            row.append(radio, info);
-            if (target.available) {
-              row.addEventListener('click', () => {
-                if (state.targetId !== target.id) {
-                  state.targetId = target.id;
-                  loadPreview();
+              if (!target.available && target.unavailableReason) {
+                const reasonRow = make('div', 'lsh-target__reason');
+                reasonRow.append(make('span', '', target.unavailableReason));
+                if (target.canWriteRules && target.fixableRulesWorkspace) {
+                  const fixBtn = make('button', 'lsh-btn lsh-btn--sm', '写入规则');
+                  fixBtn.type = 'button';
+                  fixBtn.addEventListener('click', e => {
+                    e.stopPropagation();
+                    handleWriteTargetRules(target.fixableRulesWorkspace);
+                  });
+                  reasonRow.append(fixBtn);
                 }
-              });
+                info.append(reasonRow);
+              }
+
+              row.append(radio, info);
+              if (target.available) {
+                row.addEventListener('click', () => {
+                  if (state.targetId !== target.id) {
+                    state.targetId = target.id;
+                    loadPreview();
+                  }
+                });
+              }
+              gEl.append(row);
             }
-            gEl.append(row);
+            groupsWrap.append(gEl);
           }
-          groupsWrap.append(gEl);
+        }
+        const switchHint = make('div', 'lsh-switch-hint');
+        const switchBtn = make('button', 'lsh-btn lsh-btn--sm', '自动新建目标会话');
+        switchBtn.type = 'button';
+        switchBtn.addEventListener('click', () => {
+          state.targetMode = 'create_new';
+          loadPreview();
+        });
+        switchHint.append(make('span', '', '想转移到新客户端？可直接自动创建新会话'), switchBtn);
+        body.append(groupsWrap, switchHint);
+      } else {
+        const newClients = preview.newClients || [];
+        const currentSpec = state.targetCreate || preview.selectedCreateSpec || {};
+        const selectedClient =
+          newClients.find(
+            c =>
+              c.defaultEngine === currentSpec.engine ||
+              (c.variants || []).some(v => v.engine === currentSpec.engine)
+          ) || newClients[0];
+
+        const grid = make('div', 'lsh-client-grid');
+        for (const client of newClients) {
+          const isSelected = selectedClient && selectedClient.id === client.id;
+          const card = make(
+            'button',
+            'lsh-client-card' +
+              (isSelected ? ' is-active' : '') +
+              (client.available ? '' : ' is-unavailable')
+          );
+          card.type = 'button';
+          card.dataset.newClient = client.id;
+          card.dataset.engine = client.defaultEngine;
+          const head = make('div', 'lsh-client-card__head');
+          head.append(clientIconNode(client.id), make('span', '', client.label));
+          const badges = make('div', 'lsh-client-card__badges');
+          badges.append(
+            make(
+              'span',
+              'lsh-pill ' + (client.available ? 'lsh-pill--online' : 'lsh-pill--warn'),
+              client.available ? '可新建' : '需调整'
+            ),
+            make(
+              'span',
+              'lsh-pill ' + (client.deliveryFormat === 'inline' ? 'lsh-pill--inline' : 'lsh-pill--file'),
+              client.deliveryFormat === 'inline' ? '已内联' : '文件引用'
+            )
+          );
+          card.append(head, badges);
+          card.addEventListener('click', () => {
+            const nextAgent = (client.agents || []).find(a => !a.hasExistingSession);
+            state.targetCreate = {
+              engine: client.defaultEngine,
+              workspace: state.targetCreate?.workspace || preview.defaultWorkspace || '',
+              transport: client.defaultTransport || '',
+              agentId: nextAgent?.agentId || '',
+              agentName: nextAgent?.name || '',
+              mode: '',
+              model: '',
+              effort: '',
+              maxMode: false,
+              modelParams: [],
+            };
+            state.modelCatalogKey = '';
+            state.modelCatalog = null;
+            loadPreview();
+          });
+          grid.append(card);
+        }
+        body.append(grid);
+
+        if (selectedClient) {
+          const cfg = make('div', 'lsh-create-card');
+
+          if (!preview.selectedCreateAvailable && preview.selectedCreateReason) {
+            cfg.append(make('div', 'lsh-alert', preview.selectedCreateReason));
+          }
+
+          // 客户端形态 / 通道切换（ChatGPT 桌面/静默、Kiro CLI/IDE）
+          if (Array.isArray(selectedClient.variants) && selectedClient.variants.length > 1) {
+            const vField = make('div', 'lsh-field');
+            vField.append(make('span', 'lsh-field__label', selectedClient.id === 'chatgpt' ? 'ChatGPT 通道' : '客户端形态'));
+            const pills = make('div', 'lsh-variant-pills');
+            for (const v of selectedClient.variants) {
+              const active =
+                currentSpec.engine === v.engine &&
+                (!v.transport || (currentSpec.transport || 'desktop') === v.transport);
+              const pill = make(
+                'button',
+                'lsh-variant-pill' + (active ? ' is-active' : '') + (v.available ? '' : ' is-disabled'),
+                v.label
+              );
+              pill.type = 'button';
+              pill.dataset.variantId = v.id;
+              if (v.unavailableReason) pill.title = v.unavailableReason;
+              pill.addEventListener('click', () => {
+                state.targetCreate = {
+                  ...(state.targetCreate || {}),
+                  engine: v.engine,
+                  transport: v.transport || '',
+                  mode: '',
+                  model: '',
+                  effort: '',
+                };
+                state.modelCatalogKey = '';
+                state.modelCatalog = null;
+                loadPreview();
+              });
+              pills.append(pill);
+            }
+            vField.append(pills);
+            cfg.append(vField);
+          }
+
+          // 目标项目目录（cwd）
+          if (selectedClient.requiresWorkspace) {
+            const wsField = make('div', 'lsh-field');
+            wsField.append(make('span', 'lsh-field__label', '目标项目目录'));
+            const wsRow = make('div', 'lsh-field__row');
+            const select = make('select', 'lsh-select');
+            select.dataset.role = 'target-workspace';
+            const choices = preview.workspaceChoices || [];
+            const currentWs = currentSpec.workspace || preview.defaultWorkspace || '';
+            const hasCurrentInChoices = choices.some(c => c.path === currentWs);
+            if (!choices.length && !currentWs) {
+              const emptyOpt = make('option', '', '暂无已知项目目录');
+              emptyOpt.value = '';
+              select.append(emptyOpt);
+            }
+            if (currentWs && !hasCurrentInChoices) {
+              const customOpt = make('option', '', currentWs);
+              customOpt.value = currentWs;
+              customOpt.selected = true;
+              select.append(customOpt);
+            }
+            for (const ch of choices) {
+              const suffix = currentSpec.engine === 'cursor' && ch.hasCursorWindow ? ' [Cursor 在线]' : '';
+              const opt = make('option', '', ch.name + ' — ' + ch.path + suffix);
+              opt.value = ch.path;
+              if (ch.path === currentWs) opt.selected = true;
+              select.append(opt);
+            }
+            select.value = currentWs;
+            select.addEventListener('change', () => {
+              state.targetCreate = {
+                ...(state.targetCreate || {}),
+                workspace: select.value,
+              };
+              state.modelCatalogKey = '';
+              state.modelCatalog = null;
+              loadPreview();
+            });
+            wsRow.append(select);
+            if (isDesktop()) {
+              const pickWsBtn = make('button', 'lsh-btn lsh-btn--sm', '选择目录');
+              pickWsBtn.type = 'button';
+              pickWsBtn.addEventListener('click', pickTargetWorkspaceDir);
+              wsRow.append(pickWsBtn);
+            }
+            wsField.append(wsRow);
+            cfg.append(wsField);
+          }
+
+          // Grok Bot Agent 选择（仅未绑定会话的 Agent 可新建）
+          if (selectedClient.id === 'grok-bot') {
+            const unbound = (selectedClient.agents || []).filter(a => !a.hasExistingSession);
+            if (unbound.length) {
+              const aField = make('div', 'lsh-field');
+              aField.append(make('span', 'lsh-field__label', '选择要创建会话的 Bot Agent'));
+              const sel = make('select', 'lsh-select');
+              sel.dataset.role = 'target-agent';
+              for (const a of unbound) {
+                const opt = make('option', '', a.name + ' (' + a.agentId + ')');
+                opt.value = a.agentId;
+                if (a.agentId === currentSpec.agentId) opt.selected = true;
+                sel.append(opt);
+              }
+              sel.value = currentSpec.agentId || unbound[0].agentId;
+              sel.addEventListener('change', () => {
+                const hit = unbound.find(a => a.agentId === sel.value);
+                state.targetCreate = {
+                  ...(state.targetCreate || {}),
+                  agentId: sel.value,
+                  agentName: hit?.name || '',
+                };
+                loadPreview();
+              });
+              aField.append(sel);
+              cfg.append(aField);
+            } else {
+              const backBtn = make('button', 'lsh-btn lsh-btn--sm', '切回「选择已有会话」');
+              backBtn.type = 'button';
+              backBtn.addEventListener('click', () => {
+                state.targetMode = 'existing';
+                loadPreview();
+              });
+              cfg.append(backBtn);
+            }
+          }
+
+          if (selectedClient.autoWritesRules && preview.selectedCreateAvailable) {
+            cfg.append(make('div', 'lsh-create-hint', '自动新建会话时将同步补齐目标工作区的 Linger 规则文件。'));
+          }
+
+          // 折叠高级选项：模型 / 模式 / 思考强度
+          if (selectedClient.supportsModelOptions) {
+            const advBtn = make(
+              'button',
+              'lsh-advanced-toggle',
+              (state.advancedOpen ? '▾ 收起高级选项' : '▸ 高级创建选项（模型 / 模式，可选，默认沿用客户端配置）')
+            );
+            advBtn.type = 'button';
+            advBtn.addEventListener('click', () => {
+              state.advancedOpen = !state.advancedOpen;
+              renderModal();
+              if (state.advancedOpen) ensureModelCatalog();
+            });
+            cfg.append(advBtn);
+
+            if (state.advancedOpen) {
+              const cat = state.modelCatalog;
+              if (!cat || cat.loading) {
+                cfg.append(make('div', 'lsh-create-hint', '正在读取目标客户端可选模型…'));
+              } else {
+                if (cat.error && !cat.models.length && !cat.modes.length) {
+                  cfg.append(make('div', 'lsh-create-hint', '未读到可选模型（将沿用客户端默认）：' + cat.error));
+                }
+                const advGrid = make('div', 'lsh-advanced-grid');
+                if (cat.models.length) {
+                  const mField = make('div', 'lsh-field');
+                  mField.append(make('span', 'lsh-field__label', '模型'));
+                  const mSel = make('select', 'lsh-select');
+                  mSel.dataset.role = 'target-model';
+                  const defOpt = make('option', '', '沿用客户端默认');
+                  defOpt.value = '';
+                  mSel.append(defOpt);
+                  for (const m of cat.models) {
+                    const opt = make('option', '', m.label);
+                    opt.value = m.id;
+                    if (m.id === currentSpec.model) opt.selected = true;
+                    mSel.append(opt);
+                  }
+                  mSel.value = currentSpec.model || '';
+                  mSel.addEventListener('change', () => {
+                    state.targetCreate = {
+                      ...(state.targetCreate || {}),
+                      model: mSel.value,
+                      effort: '',
+                    };
+                    renderModal();
+                  });
+                  mField.append(mSel);
+                  advGrid.append(mField);
+                }
+                if (cat.modes.length) {
+                  const modeField = make('div', 'lsh-field');
+                  modeField.append(make('span', 'lsh-field__label', '模式'));
+                  const modeSel = make('select', 'lsh-select');
+                  modeSel.dataset.role = 'target-mode';
+                  const defOpt = make('option', '', '沿用客户端默认');
+                  defOpt.value = '';
+                  modeSel.append(defOpt);
+                  for (const md of cat.modes) {
+                    const opt = make('option', '', md.label);
+                    opt.value = md.id;
+                    if (md.id === currentSpec.mode) opt.selected = true;
+                    modeSel.append(opt);
+                  }
+                  modeSel.value = currentSpec.mode || '';
+                  modeSel.addEventListener('change', () => {
+                    state.targetCreate = {
+                      ...(state.targetCreate || {}),
+                      mode: modeSel.value,
+                    };
+                  });
+                  modeField.append(modeSel);
+                  advGrid.append(modeField);
+                }
+                const chosenModel = cat.models.find(m => m.id === currentSpec.model);
+                const effortChoices = chosenModel?.efforts?.length ? chosenModel.efforts : cat.efforts;
+                if (effortChoices && effortChoices.length) {
+                  const eField = make('div', 'lsh-field');
+                  eField.append(make('span', 'lsh-field__label', '思考强度'));
+                  const eSel = make('select', 'lsh-select');
+                  eSel.dataset.role = 'target-effort';
+                  const defOpt = make('option', '', '沿用默认');
+                  defOpt.value = '';
+                  eSel.append(defOpt);
+                  for (const ef of effortChoices) {
+                    const opt = make('option', '', ef.label);
+                    opt.value = ef.id;
+                    if (ef.id === currentSpec.effort) opt.selected = true;
+                    eSel.append(opt);
+                  }
+                  eSel.value = currentSpec.effort || '';
+                  eSel.addEventListener('change', () => {
+                    state.targetCreate = {
+                      ...(state.targetCreate || {}),
+                      effort: eSel.value,
+                    };
+                  });
+                  eField.append(eSel);
+                  advGrid.append(eField);
+                }
+                if (advGrid.childNodes.length) {
+                  cfg.append(advGrid);
+                }
+              }
+            }
+          }
+
+          body.append(cfg);
         }
       }
-      body.append(targetTitle, groupsWrap);
 
       // 4. 目标消息预览（后端同一函数生成）
-      if (state.targetId && preview.previewPrompt) {
+      const hasPreviewTarget = isCreateNew ? !!preview.selectedCreateSpec : !!state.targetId;
+      if (hasPreviewTarget && preview.previewPrompt) {
         const prevWrap = make('div', 'lsh-preview');
         const prevTitle = make('p', 'lsh-section-title');
         prevTitle.append(
@@ -829,12 +1343,16 @@
       }
     }
 
+    const isCreateMode = state.targetMode === 'create_new';
     const selectedTarget = (preview?.groups || [])
       .flatMap(g => g.sessions)
       .find(t => t.id === state.targetId);
+    const targetReady = isCreateMode
+      ? !!preview?.selectedCreateAvailable && !!state.targetCreate?.engine
+      : !!selectedTarget?.available;
     const canStart =
       !!preview?.sourceAvailable &&
-      !!selectedTarget?.available &&
+      targetReady &&
       !state.submitting &&
       !state.loading;
 
@@ -845,7 +1363,9 @@
     const confirmBtn = make(
       'button',
       'lsh-btn lsh-btn--primary',
-      state.submitting ? '正在处理…' : '开始转移'
+      state.submitting
+        ? (isCreateMode ? '正在新建并转移…' : '正在处理…')
+        : (isCreateMode ? '新建会话并转移' : '开始转移')
     );
     confirmBtn.type = 'button';
     confirmBtn.disabled = !canStart;
@@ -869,6 +1389,11 @@
     openState = {
       sourceId,
       targetId: '',
+      targetMode: '',
+      targetCreate: null,
+      advancedOpen: false,
+      modelCatalogKey: '',
+      modelCatalog: null,
       mode: 'native_archive',
       exportDir: '',
       tab: 'compose',

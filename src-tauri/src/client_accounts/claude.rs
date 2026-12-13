@@ -17,6 +17,7 @@ use super::{
 use crate::client_account_commands::AccountChild;
 use crate::platforms::acp_cli;
 use crate::store::Store;
+use super::current;
 
 pub(crate) const SESSION_ACCOUNT: &str = "claudeClientAccountId";
 pub(crate) const SESSION_CWD: &str = "claudeSessionCwd";
@@ -40,6 +41,14 @@ impl Identity {
         self.email.eq_ignore_ascii_case(&other.email)
             && self.org_id == other.org_id
             && (self.org_id.is_some() || self.organization == other.organization)
+    }
+
+    fn digest(&self) -> String {
+        current::identity_digest(CLIENT, (
+            self.email.to_ascii_lowercase(),
+            &self.org_id,
+            self.org_id.is_none().then_some(self.organization.as_deref()).flatten(),
+        ))
     }
 }
 
@@ -133,6 +142,52 @@ struct Registry {
     active_id: Option<String>,
     accounts: Vec<Profile>,
     note: String,
+    #[serde(default, skip_serializing_if = "current::Ignored::is_empty")]
+    ignored_current: current::Ignored,
+}
+
+impl current::Registry for Registry {
+    type Profile = Profile;
+
+    fn revision(&self) -> u64 { self.revision }
+    fn automatic(&self) -> bool { false }
+    fn ignored(&self) -> &current::Ignored { &self.ignored_current }
+    fn len(&self) -> usize { self.accounts.len() }
+
+    fn insert_current(&mut self, profile: Profile, digest: &str) -> Result<String, String> {
+        self.revision = current::next_revision(self.revision)?;
+        self.ignored_current.remove(digest);
+        let id = profile.id.clone();
+        self.accounts.push(profile);
+        Ok(id)
+    }
+}
+
+fn observed_profile(path: Option<&str>) -> Result<Profile, String> {
+    let executable = executable()?;
+    let location = profile_location(path)?;
+    let identity = observe(&executable, &location, &location.directory)?;
+    Ok(Profile { id: crate::store::gen_id("claude-profile-"), location, identity })
+}
+
+fn observe_current(state: &Registry) -> Result<current::Observed<Profile>, String> {
+    let profile = observed_profile(None)?;
+    if let Some(existing) = state.accounts.iter().find(|p| p.identity.matches(&profile.identity)) {
+        return Ok(current::Observed::Registered { id: existing.id.clone(), label: existing.label() });
+    }
+    if state.accounts.iter().any(|p| {
+        same_file::is_same_file(p.directory(), profile.directory()).unwrap_or(false)
+    }) {
+        return Err(current::DIRECTORY_CHANGED.into());
+    }
+    let canonical = dunce::canonicalize(profile.directory()).map_err(|_| "无法打开 Claude Code 配置目录")?;
+    Ok(current::Observed::Candidate {
+        digest: profile.identity.digest(),
+        source: serde_json::to_value((&profile.location, canonical))
+            .map_err(|_| "Claude Code 配置目录无法保存")?,
+        label: profile.label(),
+        profile,
+    })
 }
 
 impl Registry {
@@ -192,11 +247,14 @@ pub(super) fn handle<G>(
     desktop: bool,
     check: &impl Fn() -> Result<G, String>,
 ) -> Result<Value, String> {
+    let root = store.dir();
+    if current::is_action(request) {
+        return current::handle(root, CLIENT, request, desktop, check, || read_registry(root, CLIENT), observe_current);
+    }
     check()?;
     if !desktop && request.get("path").is_some() {
         return Err("请在电脑上登记登录配置".into());
     }
-    let root = store.dir();
     let mut state: Registry = read_registry(root, CLIENT)?;
     let action = request["action"].as_str().ok_or("缺少账号操作")?;
     if action == "list" {
@@ -212,18 +270,16 @@ pub(super) fn handle<G>(
     let id = request["id"].as_str().unwrap_or_default();
     match action {
         "register" => {
-            let executable = executable()?;
-            let location = profile_location(request["path"].as_str())?;
-            let identity = observe(&executable, &location, &location.directory)?;
+            let profile = observed_profile(request["path"].as_str())?;
             let same_directory = |p: &Profile| {
-                same_file::is_same_file(p.directory(), &location.directory).unwrap_or(false)
+                same_file::is_same_file(p.directory(), profile.directory()).unwrap_or(false)
             };
             if let Some(existing) = state
                 .accounts
                 .iter()
-                .find(|p| same_directory(p) || p.identity.matches(&identity))
+                .find(|p| same_directory(p) || p.identity.matches(&profile.identity))
             {
-                if same_directory(existing) && existing.identity.matches(&identity) {
+                if same_directory(existing) && existing.identity.matches(&profile.identity) {
                     check()?;
                     let mut view = state.view();
                     view["note"] = json!("此 Claude Code 账号已登记");
@@ -234,11 +290,8 @@ pub(super) fn handle<G>(
             if state.accounts.len() >= MAX_ACCOUNTS {
                 return Err("已达到账号数量上限".into());
             }
-            state.accounts.push(Profile {
-                id: crate::store::gen_id("claude-profile-"),
-                location,
-                identity,
-            });
+            state.ignored_current.remove(&profile.identity.digest());
+            state.accounts.push(profile);
             state.note = "已添加 Claude Code 账号".into();
         }
         "select" => {
@@ -248,11 +301,12 @@ pub(super) fn handle<G>(
             state.active_id = Some(id.to_owned());
         }
         "remove" => {
-            state.profile(id)?;
+            let digest = state.profile(id)?.identity.digest();
             if state.active_id.as_deref() == Some(id) {
                 return Err("请先选用其他默认账号".into());
             }
             state.accounts.retain(|profile| profile.id != id);
+            state.ignored_current.insert(digest);
             state.note = "已移除 Claude Code 账号登记".into();
         }
         _ => unreachable!(),
@@ -303,6 +357,7 @@ mod tests {
             active_id: Some("active".into()),
             accounts: ["active", "history", "unused"].map(profile).to_vec(),
             note: String::new(),
+            ..Default::default()
         };
         write_registry(&dir, CLIENT, &state).unwrap();
         let archived = "claude-archived-registry-test";

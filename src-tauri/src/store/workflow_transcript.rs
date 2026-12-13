@@ -38,7 +38,7 @@ impl Message {
         transcript_question(&self.body, dispatch_id).or_else(|| self.workflow_title_source())
     }
 
-    pub(super) fn workflow_title_source(&self) -> Option<Cow<'_, str>> {
+    pub(crate) fn workflow_title_source(&self) -> Option<Cow<'_, str>> {
         self.workflow_dispatch_id()?;
         // Before the fields were separated, workflowQuestion held the run requirement.
         if let Some(requirement) = self

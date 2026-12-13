@@ -207,7 +207,24 @@ pub(crate) async fn linger_client_accounts(
             Err(_) => Ok(Login::Idle.status()),
         },
         _ => tauri::async_runtime::spawn_blocking(move || {
-            client_accounts::handle(&app.state::<Store>(), request, true)
+            let discovering = matches!(request["action"].as_str(), Some("detectCurrent" | "registerCurrent"));
+            let listing = request["action"] == "list";
+            let mut result = client_accounts::handle_checked(&app.state::<Store>(), request, true, || {
+                if discovering {
+                    if let Ok(slot) = login_slot(client) {
+                        let state = slot.lock().map_err(|_| "登录状态不可用")?;
+                        if matches!(*state, Login::Pending) {
+                            return Err("请先完成正在进行的登录，再重新检测".into());
+                        }
+                        return Ok(Some(state));
+                    }
+                }
+                Ok(None)
+            })?;
+            if listing {
+                result["currentDetection"] = json!(true);
+            }
+            Ok(result)
         })
         .await
         .map_err(|e| e.to_string())?,

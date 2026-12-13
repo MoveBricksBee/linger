@@ -33,6 +33,14 @@ pub enum ReconcileCheck {
     StillUnknown { detail: String, raw: Option<Value> },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedTarget {
+    pub session_id: String,
+    pub title: String,
+    pub engine: String,
+    pub workspace: Option<String>,
+}
+
 /// 抽象投递与收尾后端，生产环境走 Tauri 状态，单测可注入假后端。
 pub trait DeliveryBackend: Send + Sync {
     fn send_message(
@@ -59,6 +67,15 @@ pub trait DeliveryBackend: Send + Sync {
         wait: &WaitState,
         record: &HandoffRecord,
     ) -> Result<()>;
+
+    fn create_target_session(
+        &self,
+        _store: &Store,
+        _wait: &WaitState,
+        _spec: &TargetCreateSpec,
+    ) -> Result<CreatedTarget> {
+        Err("当前后端不支持自动创建目标会话".into())
+    }
 
     fn emit_changed(&self, _handoff: &HandoffRecord) {}
 }
@@ -150,6 +167,10 @@ fn close_source_default(store: &Store, wait: &WaitState, record: &HandoffRecord)
                 .insert("handoffReceivedAt".into(), json!(now));
             tgt.extra
                 .insert("handoffId".into(), json!(record.id));
+            if record.target_created {
+                tgt.extra
+                    .insert("handoffCreatedByHandoff".into(), json!(true));
+            }
         }
     });
     let _ = store.mutate_settings(|settings| {
@@ -334,6 +355,197 @@ impl DeliveryBackend for LiveDeliveryBackend {
         close_source_default(store, wait, record)
     }
 
+    fn create_target_session(
+        &self,
+        store: &Store,
+        wait: &WaitState,
+        spec: &TargetCreateSpec,
+    ) -> Result<CreatedTarget> {
+        let spec = spec.clone().normalized();
+        let model = spec.model.as_deref().unwrap_or("");
+        let effort = spec.effort.as_deref().unwrap_or("");
+
+        let created_id: String = match spec.engine.as_str() {
+            "chatgpt" => {
+                let cwd = spec
+                    .workspace
+                    .as_deref()
+                    .ok_or_else(|| "创建 ChatGPT 新会话缺少项目目录".to_string())?;
+                let created = match crate::platforms::chatgpt_native::transport(spec.transport.as_deref())? {
+                    "silent" => crate::platforms::chatgpt_native::create_session(
+                        store,
+                        cwd,
+                        model,
+                        effort,
+                        spec.model_params.as_ref(),
+                    )?,
+                    _ => crate::platforms::chatgpt_desktop::create_session_with_options(
+                        store,
+                        cwd,
+                        model,
+                        effort,
+                        spec.model_params.as_ref(),
+                    )?,
+                };
+                created
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "ChatGPT 未返回新会话编号".to_string())?
+                    .to_string()
+            }
+            "cursor" => {
+                let cwd = spec
+                    .workspace
+                    .as_deref()
+                    .ok_or_else(|| "创建 Cursor 新会话缺少项目目录".to_string())?;
+                let bridge = self.app.state::<LingerBridge>();
+                let created = crate::commands::create_cursor_draft_session(
+                    store,
+                    &bridge,
+                    cwd,
+                    spec.mode.as_deref(),
+                    model,
+                    spec.max_mode,
+                    spec.model_params.as_ref(),
+                    None,
+                )?;
+                created
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Cursor 未返回新会话编号".to_string())?
+                    .to_string()
+            }
+            "antigravity" => {
+                let cwd = spec
+                    .workspace
+                    .as_deref()
+                    .ok_or_else(|| "创建 Antigravity 新会话缺少项目目录".to_string())?;
+                let created = crate::platforms::antigravity_desktop::create_session(
+                    store,
+                    cwd,
+                    spec.model.as_deref(),
+                )?;
+                created
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Antigravity 未返回新会话编号".to_string())?
+                    .to_string()
+            }
+            "grok" => {
+                let cwd = spec
+                    .workspace
+                    .as_deref()
+                    .ok_or_else(|| "创建 Grok CLI 新会话缺少项目目录".to_string())?;
+                let mut created = crate::commands::open_grok_cli_session(store, wait, cwd, model)?;
+                crate::commands::apply_grok_create_prefs(
+                    store,
+                    &mut created,
+                    spec.mode.as_deref(),
+                    model,
+                    effort,
+                );
+                created
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Grok CLI 未返回新会话编号".to_string())?
+                    .to_string()
+            }
+            "claude" | "kiro" | "kiro-ide" => {
+                let cwd = spec
+                    .workspace
+                    .as_deref()
+                    .ok_or_else(|| format!("创建 {} 新会话缺少项目目录", spec.engine))?;
+                let acp_spec = crate::platforms::acp_cli::spec_for_engine(&spec.engine)
+                    .ok_or_else(|| format!("不支持的 ACP 客户端：{}", spec.engine))?;
+                let mut created = crate::commands::open_acp_session(
+                    acp_spec,
+                    store,
+                    wait,
+                    cwd,
+                    spec.mode.as_deref(),
+                    spec.model.as_deref(),
+                    spec.effort.as_deref(),
+                )?;
+                let session_id = created
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("{} 未返回新会话编号", acp_spec.label))?
+                    .to_string();
+                if let Some(params) = spec
+                    .model_params
+                    .as_ref()
+                    .filter(|v| v.as_array().is_some_and(|rows| !rows.is_empty()))
+                {
+                    if created.get("modelError").is_none() {
+                        if let Err(err) =
+                            crate::commands::apply_owned_session_params(store, &session_id, params)
+                        {
+                            created["modelError"] = json!(err);
+                        }
+                    }
+                }
+                session_id
+            }
+            "grok-bot" => {
+                let agent_id = spec
+                    .agent_id
+                    .as_deref()
+                    .ok_or_else(|| "请选择可用的 Grok Bot Agent".to_string())?;
+                let cwd = spec.workspace.as_deref().unwrap_or("");
+                if !cwd.is_empty() {
+                    let _ = crate::commands::ensure_workspace_rule(cwd);
+                }
+                let linger_id = crate::platforms::grok_bot::bind_agent_session(
+                    store,
+                    cwd,
+                    agent_id,
+                    spec.agent_name.as_deref(),
+                )?;
+                let _ = crate::platforms::grok_bot::focus_agent(agent_id);
+                crate::bridge::request_state_push();
+                linger_id
+            }
+            other => return Err(format!("不支持自动新建目标客户端：{other}")),
+        };
+
+        let created_row = store.read(|d| {
+            d.sessions
+                .sessions
+                .iter()
+                .find(|s| s.id == created_id)
+                .cloned()
+        });
+        let (title, engine, workspace) = if let Some(row) = created_row {
+            let eng = detect_engine(&row).to_string();
+            let title = if row.title.trim().is_empty() {
+                format!("{}（新会话）", engine_label(&eng, session_is_silent_chatgpt(&row)))
+            } else {
+                row.title.clone()
+            };
+            (title, eng, session_workspace(&row).or(spec.workspace))
+        } else {
+            let title = format!("{}（新会话）", engine_label(&spec.engine, spec.is_silent_chatgpt()));
+            (title, spec.engine, spec.workspace)
+        };
+        crate::bridge::request_state_push();
+        Ok(CreatedTarget {
+            session_id: created_id,
+            title,
+            engine,
+            workspace,
+        })
+    }
+
     fn emit_changed(&self, handoff: &HandoffRecord) {
         let payload = json!({
             "handoff": handoff,
@@ -496,6 +708,43 @@ impl Runtime {
         grok_bot_account: Option<&str>,
         check_default_mcp_peers: bool,
     ) -> Result<HandoffPreview> {
+        let env = CreateEnvironment::default();
+        self.preview_with_env(
+            store,
+            wait,
+            source_id,
+            target_id,
+            None,
+            None,
+            mode,
+            explicit_export_dir,
+            allow_fallback_dir,
+            fallback_workspace,
+            chatgpt_signed_out,
+            grok_bot_account,
+            check_default_mcp_peers,
+            &env,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_with_env(
+        &self,
+        store: &Store,
+        wait: &WaitState,
+        source_id: &str,
+        target_id: Option<&str>,
+        requested_target_mode: Option<HandoffTargetMode>,
+        requested_create_spec: Option<TargetCreateSpec>,
+        mode: Option<HandoffMode>,
+        explicit_export_dir: Option<&str>,
+        allow_fallback_dir: bool,
+        fallback_workspace: Option<&str>,
+        chatgpt_signed_out: bool,
+        grok_bot_account: Option<&str>,
+        check_default_mcp_peers: bool,
+        create_env: &CreateEnvironment,
+    ) -> Result<HandoffPreview> {
         let sessions = store.read(|d| d.sessions.sessions.clone());
         let source = sessions
             .iter()
@@ -532,15 +781,97 @@ impl Runtime {
             });
 
         let groups = build_target_groups(&ctx, &sessions, source_id);
-        let selected_target = target_id
-            .filter(|id| !id.trim().is_empty())
-            .and_then(|id| {
-                groups
+        let has_any_available_existing = groups
+            .iter()
+            .flat_map(|g| g.sessions.iter())
+            .any(|s| s.available);
+
+        let workspace_choices = collect_workspace_choices(
+            &sessions,
+            source_ws.as_deref(),
+            fallback_workspace,
+            grok_bot_account,
+            create_env,
+        );
+        let default_workspace = source_ws
+            .clone()
+            .or_else(|| {
+                fallback_workspace
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(normalize_path_str)
+            })
+            .or_else(|| workspace_choices.first().map(|w| w.path.clone()));
+
+        let target_mode = requested_target_mode.unwrap_or_else(|| {
+            if target_id.is_some_and(|id| !id.trim().is_empty()) {
+                HandoffTargetMode::Existing
+            } else if requested_create_spec.is_some() || !has_any_available_existing {
+                HandoffTargetMode::CreateNew
+            } else {
+                HandoffTargetMode::Existing
+            }
+        });
+
+        let selected_ws_for_eval = requested_create_spec
+            .as_ref()
+            .and_then(|s| s.workspace.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_path_str)
+            .or_else(|| default_workspace.clone());
+
+        let new_clients = evaluate_new_clients(
+            &ctx,
+            &sessions,
+            create_env,
+            selected_ws_for_eval.as_deref(),
+        );
+
+        let selected_target = if target_mode == HandoffTargetMode::Existing {
+            target_id
+                .filter(|id| !id.trim().is_empty())
+                .and_then(|id| {
+                    groups
+                        .iter()
+                        .flat_map(|g| g.sessions.iter())
+                        .find(|t| t.id == id)
+                        .cloned()
+                })
+        } else {
+            None
+        };
+
+        let validated_create = if target_mode == HandoffTargetMode::CreateNew {
+            let raw_spec = requested_create_spec.or_else(|| {
+                let picked = new_clients
                     .iter()
-                    .flat_map(|g| g.sessions.iter())
-                    .find(|t| t.id == id)
-                    .cloned()
+                    .find(|c| c.available && c.id != source_caps.group_id)
+                    .or_else(|| new_clients.iter().find(|c| c.available))
+                    .or_else(|| new_clients.first());
+                picked.map(|c| TargetCreateSpec {
+                    engine: c.default_engine.clone(),
+                    workspace: default_workspace.clone(),
+                    transport: c.default_transport.clone(),
+                    agent_id: c
+                        .agents
+                        .iter()
+                        .find(|a| !a.has_existing_session)
+                        .map(|a| a.agent_id.clone()),
+                    agent_name: c
+                        .agents
+                        .iter()
+                        .find(|a| !a.has_existing_session)
+                        .map(|a| a.name.clone()),
+                    ..Default::default()
+                })
             });
+            raw_spec.map(|spec| {
+                validate_create_spec(&ctx, &sessions, create_env, spec, default_workspace.as_deref())
+            })
+        } else {
+            None
+        };
 
         let mut preview_prompt = String::new();
         let mut summary_prompt_preview = None;
@@ -558,12 +889,35 @@ impl Runtime {
             ));
         }
 
-        if let Some(ref target) = selected_target {
-            delivery_format = Some(target.delivery_format);
-            rules_path = target.rules_path.clone();
+        let prompt_target: Option<(ClientCapabilities, DeliveryFormat, Option<String>)> =
+            if let Some(ref target) = selected_target {
+                Some((
+                    target.capabilities.clone(),
+                    target.delivery_format,
+                    target.rules_path.clone(),
+                ))
+            } else if let Some(ref vc) = validated_create {
+                let effective_rules = vc.rules.path.clone().or_else(|| {
+                    (vc.spec.engine == "cursor")
+                        .then(|| {
+                            vc.spec
+                                .workspace
+                                .as_deref()
+                                .map(|w| format!("{w}/.cursor/rules/linger.mdc"))
+                        })
+                        .flatten()
+                });
+                Some((vc.capabilities.clone(), vc.delivery_format, effective_rules))
+            } else {
+                None
+            };
+
+        if let Some((target_caps, target_delivery_format, target_rules_path)) = prompt_target {
+            delivery_format = Some(target_delivery_format);
+            rules_path = target_rules_path.clone();
 
             // 预估内联正文大小（快速基于本地消息估算，不扫大库）
-            let estimated_inline = if target.delivery_format == DeliveryFormat::Inline {
+            let estimated_inline = if target_delivery_format == DeliveryFormat::Inline {
                 if selected_mode == HandoffMode::ContextFileSummarize {
                     Some("（确认转移后将在此内联源会话生成的结构化摘要正文）".to_string())
                 } else {
@@ -596,9 +950,9 @@ impl Runtime {
                 source_label: &source_caps.label,
                 source_title: &source.title,
                 source_workspace: source_ws.as_deref(),
-                target_caps: &target.capabilities,
-                rules_path: target.rules_path.as_deref(),
-                delivery_format: target.delivery_format,
+                target_caps: &target_caps,
+                rules_path: target_rules_path.as_deref(),
+                delivery_format: target_delivery_format,
                 context_path: Some(placeholder_path),
                 inline_content: estimated_inline.as_deref(),
             });
@@ -606,7 +960,7 @@ impl Runtime {
             inline_char_count = built.total_inline_chars;
             inline_chunk_count = built.chunks.len();
             inline_recommend_summary = built.recommend_summary;
-            delivery_badge = Some(match target.delivery_format {
+            delivery_badge = Some(match target_delivery_format {
                 DeliveryFormat::FileRef => "文件引用".into(),
                 DeliveryFormat::Inline if built.chunks.len() > 1 => {
                     format!("已内联（约分 {} 段，建议改用「先摘要」）", built.chunks.len())
@@ -615,6 +969,12 @@ impl Runtime {
             });
             preview_prompt = built.chunks.into_iter().next().unwrap_or_default();
         }
+
+        let (selected_create_spec, selected_create_available, selected_create_reason) =
+            match validated_create {
+                Some(vc) => (Some(vc.spec), vc.available, vc.unavailable_reason),
+                None => (None, false, None),
+            };
 
         Ok(HandoffPreview {
             source_id: source.id.clone(),
@@ -634,6 +994,13 @@ impl Runtime {
             modes,
             groups,
             selected_target_id: selected_target.map(|t| t.id.clone()),
+            target_mode,
+            selected_create_spec,
+            selected_create_available,
+            selected_create_reason,
+            new_clients,
+            workspace_choices,
+            default_workspace,
             selected_mode,
             delivery_format,
             delivery_badge,
@@ -661,20 +1028,56 @@ impl Runtime {
         grok_bot_account: Option<&str>,
         check_default_mcp_peers: bool,
     ) -> Result<(HandoffRecord, bool)> {
+        let env = CreateEnvironment::default();
+        self.start_with_create(
+            store,
+            wait,
+            operation_id,
+            source_id,
+            HandoffTargetMode::Existing,
+            Some(target_id),
+            None,
+            mode,
+            explicit_export_dir,
+            allow_fallback_dir,
+            fallback_workspace,
+            chatgpt_signed_out,
+            grok_bot_account,
+            check_default_mcp_peers,
+            &env,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_create(
+        &self,
+        store: &Store,
+        wait: &WaitState,
+        operation_id: &str,
+        source_id: &str,
+        target_mode: HandoffTargetMode,
+        target_id: Option<&str>,
+        target_create: Option<TargetCreateSpec>,
+        mode: HandoffMode,
+        explicit_export_dir: Option<&str>,
+        allow_fallback_dir: bool,
+        fallback_workspace: Option<&str>,
+        chatgpt_signed_out: bool,
+        grok_bot_account: Option<&str>,
+        check_default_mcp_peers: bool,
+        create_env: &CreateEnvironment,
+    ) -> Result<(HandoffRecord, bool)> {
         let operation_id = operation_id.trim();
         if operation_id.is_empty() {
             return Err("缺少稳定的 operationId".into());
         }
-        // 幂等回放直接返回已有记录，不重复校验/写文件/发消息。
+        // 幂等回放直接返回已有记录，不重复校验/建会话/写文件/发消息。
         if let Some(existing) = self.with_repo(|repo| repo.get_by_operation(operation_id))? {
             return Ok((existing, false));
         }
 
-        if source_id.trim().is_empty() || target_id.trim().is_empty() {
-            return Err("缺少源会话或目标会话".into());
-        }
-        if source_id == target_id {
-            return Err("源会话和目标会话不能相同".into());
+        if source_id.trim().is_empty() {
+            return Err("缺少源会话".into());
         }
 
         let sessions = store.read(|d| d.sessions.sessions.clone());
@@ -682,10 +1085,6 @@ impl Runtime {
             .iter()
             .find(|s| s.id == source_id)
             .ok_or_else(|| format!("源会话不存在：{source_id}"))?;
-        let target = sessions
-            .iter()
-            .find(|s| s.id == target_id)
-            .ok_or_else(|| format!("目标会话不存在：{target_id}"))?;
 
         let active_sessions = self.active_sessions();
         let (export_dir, _) = self.resolve_export_dir(store, explicit_export_dir, allow_fallback_dir);
@@ -703,15 +1102,6 @@ impl Runtime {
         if let Some(reason) = check_session_blockers(&ctx, source, false) {
             return Err(format!("源会话不可转移：{reason}"));
         }
-        let target_info = evaluate_target(&ctx, target);
-        if !target_info.available {
-            return Err(format!(
-                "目标会话不可用：{}",
-                target_info
-                    .unavailable_reason
-                    .unwrap_or_else(|| "未知原因".into())
-            ));
-        }
 
         let source_caps = capabilities_for_session(source);
         let source_ws = session_workspace(source);
@@ -726,6 +1116,73 @@ impl Runtime {
             }
         }
 
+        let (
+            resolved_target_id,
+            resolved_target_title,
+            resolved_target_engine,
+            resolved_target_workspace,
+            resolved_target_caps,
+            resolved_delivery_format,
+            resolved_rules_path,
+            resolved_create_spec,
+        ) = match target_mode {
+            HandoffTargetMode::Existing => {
+                let tid = target_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "缺少目标会话".to_string())?;
+                if source_id == tid {
+                    return Err("源会话和目标会话不能相同".into());
+                }
+                let target = sessions
+                    .iter()
+                    .find(|s| s.id == tid)
+                    .ok_or_else(|| format!("目标会话不存在：{tid}"))?;
+                let target_info = evaluate_target(&ctx, target);
+                if !target_info.available {
+                    return Err(format!(
+                        "目标会话不可用：{}",
+                        target_info
+                            .unavailable_reason
+                            .unwrap_or_else(|| "未知原因".into())
+                    ));
+                }
+                (
+                    target.id.clone(),
+                    target_info.title,
+                    target_info.engine,
+                    target_info.workspace,
+                    target_info.capabilities,
+                    target_info.delivery_format,
+                    target_info.rules_path,
+                    None,
+                )
+            }
+            HandoffTargetMode::CreateNew => {
+                let spec = target_create.ok_or_else(|| "缺少自动新建目标会话的配置".to_string())?;
+                let default_ws = source_ws.as_deref().or(fallback_workspace);
+                let validated = validate_create_spec(&ctx, &sessions, create_env, spec, default_ws);
+                if !validated.available {
+                    return Err(format!(
+                        "无法自动新建目标会话：{}",
+                        validated
+                            .unavailable_reason
+                            .unwrap_or_else(|| "目标客户端当前不可用".into())
+                    ));
+                }
+                (
+                    String::new(),
+                    validated.provisional_title,
+                    validated.capabilities.engine.clone(),
+                    validated.spec.workspace.clone(),
+                    validated.capabilities,
+                    validated.delivery_format,
+                    validated.rules.path,
+                    Some(validated.spec),
+                )
+            }
+        };
+
         // 决策 3：始终写入固定导出目录（若桌面未设且未选，需要一个有效目录；手机端自动回退 app_data/handoff-exports）。
         let dir_str = export_dir.ok_or_else(|| {
             "请先选择或配置上下文导出目录后再开始转移".to_string()
@@ -734,7 +1191,7 @@ impl Runtime {
 
         let handoff_id = crate::store::gen_id("handoff");
         let now = crate::store::now_ms();
-        let mut record = HandoffRecord {
+        let record = HandoffRecord {
             id: handoff_id.clone(),
             operation_id: operation_id.to_string(),
             revision: 1,
@@ -746,13 +1203,17 @@ impl Runtime {
             },
             source_engine: source_caps.engine.clone(),
             source_workspace: source_ws.clone(),
-            target_id: target.id.clone(),
-            target_title: target_info.title.clone(),
-            target_engine: target_info.engine.clone(),
-            target_workspace: target_info.workspace.clone(),
+            target_id: resolved_target_id,
+            target_title: resolved_target_title,
+            target_engine: resolved_target_engine,
+            target_workspace: resolved_target_workspace,
+            target_mode,
+            target_create: resolved_create_spec,
+            target_created: false,
+            target_create_failed: false,
             mode,
             phase: HandoffPhase::Prepared,
-            delivery_format: target_info.delivery_format,
+            delivery_format: resolved_delivery_format,
             delivery_id: format!("handoff:{handoff_id}"),
             summary_delivery_id: (mode == HandoffMode::ContextFileSummarize)
                 .then(|| format!("handoff-summary:{handoff_id}")),
@@ -764,7 +1225,7 @@ impl Runtime {
             summary_via_file: source_caps.summary_via_file,
             transcript_source: None,
             transcript_segment_count: 0,
-            rules_path: target_info.rules_path.clone(),
+            rules_path: resolved_rules_path,
             chunks: Vec::new(),
             chunk_index: 0,
             source_baseline_messages: source.messages.len(),
@@ -895,12 +1356,47 @@ impl Runtime {
                             return Err(err);
                         }
                     };
+                let rev = record.revision;
+                record.archive_path = Some(archive_path.clone());
+                record.archive_sha256 = Some(file_sha);
+                record.transcript_source = Some(exported.source_kind.clone());
+                record.transcript_segment_count = exported.segment_count;
+                record.status_message = format!(
+                    "已导出 {}（{} 段）",
+                    exported.source_kind, exported.segment_count
+                );
+                record = self.with_repo(|repo| {
+                    repo.update(rev, &mut record, Some("exported"), "")
+                })?;
+
+                let mut effective_target_caps = resolved_target_caps;
+                if record.target_mode == HandoffTargetMode::CreateNew
+                    && record.target_id.trim().is_empty()
+                {
+                    record = self.ensure_target_session_created(
+                        store,
+                        wait,
+                        record,
+                        fallback_workspace,
+                        check_default_mcp_peers,
+                    )?;
+                    if let Some(created_row) = store.read(|d| {
+                        d.sessions
+                            .sessions
+                            .iter()
+                            .find(|s| s.id == record.target_id)
+                            .cloned()
+                    }) {
+                        effective_target_caps = capabilities_for_session(&created_row);
+                    }
+                }
+
                 let built = build_target_prompts(TargetPromptInput {
                     mode,
                     source_label: &source_caps.label,
                     source_title: &record.source_title,
                     source_workspace: record.source_workspace.as_deref(),
-                    target_caps: &target_info.capabilities,
+                    target_caps: &effective_target_caps,
                     rules_path: record.rules_path.as_deref(),
                     delivery_format: record.delivery_format,
                     context_path: Some(&archive_path),
@@ -908,19 +1404,15 @@ impl Runtime {
                         .then_some(exported.markdown.as_str()),
                 });
                 let rev = record.revision;
-                record.archive_path = Some(archive_path);
-                record.archive_sha256 = Some(file_sha);
-                record.transcript_source = Some(exported.source_kind.clone());
-                record.transcript_segment_count = exported.segment_count;
                 record.chunks = built.chunks;
                 record.chunk_index = 0;
                 record.phase = HandoffPhase::WaitingTarget;
                 record.status_message = format!(
-                    "已导出 {}（{} 段），正在投递至目标会话",
-                    exported.source_kind, exported.segment_count
+                    "已导出 {}（{} 段），正在投递至目标会话「{}」",
+                    exported.source_kind, exported.segment_count, record.target_title
                 );
                 record = self.with_repo(|repo| {
-                    repo.update(rev, &mut record, Some("exported"), "")
+                    repo.update(rev, &mut record, Some("ready_to_deliver"), "")
                 })?;
 
                 // 立即尝试一次投递；若目标忙碌或 MCP 离线则保留在 WaitingTarget 由后台续投。
@@ -933,6 +1425,143 @@ impl Runtime {
         }
         self.notify_worker();
         Ok((record, true))
+    }
+
+    fn ensure_target_session_created(
+        &self,
+        store: &Store,
+        wait: &WaitState,
+        mut record: HandoffRecord,
+        fallback_workspace: Option<&str>,
+        check_default_mcp_peers: bool,
+    ) -> Result<HandoffRecord> {
+        let _guard = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(latest) = self.with_repo(|repo| repo.get(&record.id))? {
+            record = latest;
+        }
+        if !record.target_id.trim().is_empty() {
+            return Ok(record);
+        }
+        let Some(spec) = record.target_create.clone() else {
+            return self.mark_target_create_failed(&mut record, "缺少自动新建目标会话的配置".into());
+        };
+        let Some(backend) = self.backend() else {
+            return self.mark_target_create_failed(&mut record, "投递后端尚未初始化，无法新建目标会话".into());
+        };
+
+        let target_label = engine_label(&spec.engine, spec.is_silent_chatgpt());
+        let rev = record.revision;
+        record.phase = HandoffPhase::CreatingTarget;
+        record.error = None;
+        record.target_create_failed = false;
+        record.status_message = format!("正在为「{target_label}」自动创建新会话");
+        record = self.with_repo(|repo| {
+            repo.update(rev, &mut record, Some("creating_target"), "")
+        })?;
+        backend.emit_changed(&record);
+
+        match backend.create_target_session(store, wait, &spec) {
+            Ok(created) => {
+                if created.session_id.trim().is_empty() {
+                    return self.mark_target_create_failed(
+                        &mut record,
+                        format!("{target_label} 未返回有效的新会话编号"),
+                    );
+                }
+                if created.session_id == record.source_id {
+                    return self.mark_target_create_failed(
+                        &mut record,
+                        "新建目标会话与源会话相同，已中止转移".into(),
+                    );
+                }
+                let created_row = store.read(|d| {
+                    d.sessions
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == created.session_id)
+                        .cloned()
+                });
+                let real_ws = created
+                    .workspace
+                    .clone()
+                    .or_else(|| created_row.as_ref().and_then(session_workspace))
+                    .or_else(|| spec.workspace.clone());
+                let real_caps = created_row
+                    .as_ref()
+                    .map(capabilities_for_session)
+                    .unwrap_or_else(|| {
+                        capabilities_for_engine(
+                            &created.engine,
+                            real_ws.is_some(),
+                            spec.is_silent_chatgpt(),
+                        )
+                    });
+                let real_rules = resolve_rules_for_target(
+                    &real_caps.engine,
+                    real_ws.as_deref(),
+                    fallback_workspace,
+                    check_default_mcp_peers,
+                );
+                let (real_delivery_format, _) = resolve_delivery_format(
+                    &real_caps,
+                    real_ws.as_deref(),
+                    record.export_dir.as_deref(),
+                );
+
+                let rev = record.revision;
+                record.target_id = created.session_id.clone();
+                record.target_title = created.title.clone();
+                record.target_engine = created.engine.clone();
+                record.target_workspace = real_ws;
+                record.target_created = true;
+                record.target_create_failed = false;
+                record.rules_path = real_rules.path.or(record.rules_path);
+                record.delivery_format = real_delivery_format;
+                record.error = None;
+                record.status_message = format!("已新建目标会话「{}」，准备投递上下文", record.target_title);
+                let created_detail = format!("{} ({})", record.target_engine, record.target_id);
+                record = self.with_repo(|repo| {
+                    repo.update(
+                        rev,
+                        &mut record,
+                        Some("target_created"),
+                        &created_detail,
+                    )
+                })?;
+                backend.emit_changed(&record);
+                Ok(record)
+            }
+            Err(err) => {
+                let msg = if record.mode == HandoffMode::ContextFileSummarize
+                    && record.summary_path.is_some()
+                {
+                    format!("摘要已保存，但自动创建 {target_label} 新会话失败：{err}；排查后可点击「重试创建目标会话」")
+                } else {
+                    format!("自动创建 {target_label} 新会话失败：{err}")
+                };
+                let _ = self.mark_target_create_failed(&mut record, msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    fn mark_target_create_failed(
+        &self,
+        record: &mut HandoffRecord,
+        reason: String,
+    ) -> Result<HandoffRecord> {
+        let rev = record.revision;
+        record.phase = HandoffPhase::Failed;
+        record.target_create_failed = true;
+        record.error = Some(reason.clone());
+        record.status_message = reason.clone();
+        let saved = self.with_repo(|repo| {
+            repo.update(rev, record, Some("target_create_failed"), &reason)
+        })?;
+        if let Some(backend) = self.backend() {
+            backend.emit_changed(&saved);
+        }
+        Ok(saved)
     }
 
     fn mark_failed(&self, record: &mut HandoffRecord, reason: String) -> Result<HandoffRecord> {
@@ -1222,6 +1851,44 @@ impl Runtime {
         summary_content: String,
         summary_sha: String,
     ) -> Result<HandoffRecord> {
+        let rev = record.revision;
+        record.archive_path = record.summary_path.clone();
+        record.archive_sha256 = Some(summary_sha);
+        record.transcript_source = Some("源会话结构化摘要".into());
+        record.transcript_segment_count = 1;
+        record.error = None;
+        record.status_message = if record.target_mode == HandoffTargetMode::CreateNew
+            && record.target_id.trim().is_empty()
+        {
+            "摘要已校验通过，准备自动创建目标会话".into()
+        } else {
+            "摘要文件已校验通过，准备投递至目标会话".into()
+        };
+        record = self.with_repo(|repo| {
+            repo.update(rev, &mut record, Some("summary_ready"), "")
+        })?;
+
+        if record.target_mode == HandoffTargetMode::CreateNew
+            && record.target_id.trim().is_empty()
+        {
+            let record_id = record.id.clone();
+            let fallback_ws = crate::commands::workspace::active_workspace_path();
+            record = match self.ensure_target_session_created(
+                store,
+                wait,
+                record,
+                fallback_ws.as_deref(),
+                false,
+            ) {
+                Ok(created) => created,
+                Err(_) => {
+                    return self
+                        .with_repo(|repo| repo.get(&record_id))?
+                        .ok_or_else(|| "找不到对应的会话转移记录".to_string());
+                }
+            };
+        }
+
         let target = store.read(|d| {
             d.sessions
                 .sessions
@@ -1248,17 +1915,13 @@ impl Runtime {
                 .then_some(summary_content.as_str()),
         });
         let rev = record.revision;
-        record.archive_path = record.summary_path.clone();
-        record.archive_sha256 = Some(summary_sha);
-        record.transcript_source = Some("源会话结构化摘要".into());
-        record.transcript_segment_count = 1;
         record.chunks = built.chunks;
         record.chunk_index = 0;
         record.phase = HandoffPhase::SummaryReady;
         record.error = None;
-        record.status_message = "摘要文件已校验通过，准备投递至目标会话".into();
+        record.status_message = format!("摘要已就绪，正在投递至目标会话「{}」", record.target_title);
         record = self.with_repo(|repo| {
-            repo.update(rev, &mut record, Some("summary_ready"), "")
+            repo.update(rev, &mut record, Some("summary_prompts_built"), "")
         })?;
         self.attempt_deliver(store, wait, record)
     }
@@ -1441,6 +2104,102 @@ impl Runtime {
                         raw_receipt: None,
                     });
                 }
+                "retry_create_target" => {
+                    if record.target_mode != HandoffTargetMode::CreateNew
+                        || !record.target_id.trim().is_empty()
+                        || !record.target_create_failed
+                        || record.phase != HandoffPhase::Failed
+                    {
+                        return Err("当前任务无需重试创建目标会话".into());
+                    }
+                    let saved_path = record
+                        .archive_path
+                        .clone()
+                        .or_else(|| record.summary_path.clone())
+                        .ok_or_else(|| "缺少已归档的上下文或摘要文件，请重新发起转移".to_string())?;
+                    let saved_content = fs::read_to_string(&saved_path)
+                        .map_err(|e| format!("无法读取已保存的交接文件：{e}"))?;
+                    if saved_content.trim().is_empty() {
+                        return Err("已保存的交接文件为空，请重新发起转移".into());
+                    }
+                    let (next, changed) = self.with_repo(|repo| {
+                        repo.apply_idempotent_action(
+                            operation_id,
+                            handoff_id,
+                            "retry_create_target",
+                            expected_revision,
+                            |rec| {
+                                rec.phase = HandoffPhase::SummaryReady;
+                                rec.target_create_failed = false;
+                                rec.error = None;
+                                rec.status_message = "正在重试自动创建目标会话".into();
+                                Ok("用户触发重试创建目标会话".into())
+                            },
+                        )
+                    })?;
+                    let final_rec = if changed {
+                        let fallback_ws = crate::commands::workspace::active_workspace_path();
+                        let created = self.ensure_target_session_created(
+                            store,
+                            wait,
+                            next,
+                            fallback_ws.as_deref(),
+                            false,
+                        )?;
+                        let target = store.read(|d| {
+                            d.sessions
+                                .sessions
+                                .iter()
+                                .find(|s| s.id == created.target_id)
+                                .cloned()
+                        });
+                        let target_caps = target
+                            .as_ref()
+                            .map(capabilities_for_session)
+                            .unwrap_or_else(|| {
+                                capabilities_for_engine(
+                                    &created.target_engine,
+                                    created.target_workspace.is_some(),
+                                    created
+                                        .target_create
+                                        .as_ref()
+                                        .is_some_and(TargetCreateSpec::is_silent_chatgpt),
+                                )
+                            });
+                        let source_label = engine_label(&created.source_engine, false);
+                        let built = build_target_prompts(TargetPromptInput {
+                            mode: created.mode,
+                            source_label,
+                            source_title: &created.source_title,
+                            source_workspace: created.source_workspace.as_deref(),
+                            target_caps: &target_caps,
+                            rules_path: created.rules_path.as_deref(),
+                            delivery_format: created.delivery_format,
+                            context_path: Some(&saved_path),
+                            inline_content: (created.delivery_format == DeliveryFormat::Inline)
+                                .then_some(saved_content.as_str()),
+                        });
+                        let mut ready = created;
+                        let rev = ready.revision;
+                        ready.chunks = built.chunks;
+                        ready.chunk_index = 0;
+                        ready.phase = HandoffPhase::WaitingTarget;
+                        ready.status_message =
+                            format!("目标会话「{}」已创建，正在投递上下文", ready.target_title);
+                        ready = self.with_repo(|repo| {
+                            repo.update(rev, &mut ready, Some("retry_create_ready"), "")
+                        })?;
+                        self.attempt_deliver(store, wait, ready)?
+                    } else {
+                        next
+                    };
+                    return Ok(ReconcileOutcome {
+                        handoff: final_rec,
+                        status: "target_created".into(),
+                        detail: "已重新创建目标会话并继续投递".into(),
+                        raw_receipt: None,
+                    });
+                }
                 other => return Err(format!("不支持的核对操作：{other}")),
             }
         }
@@ -1606,6 +2365,10 @@ impl Runtime {
                 target_title: target_row.title.clone(),
                 target_engine: target_caps.engine,
                 target_workspace: session_workspace(&target_row),
+                target_mode: HandoffTargetMode::Existing,
+                target_create: None,
+                target_created: false,
+                target_create_failed: false,
                 mode: if item.requires_source_wait {
                     HandoffMode::ContextFileSummarize
                 } else {
@@ -1676,12 +2439,27 @@ impl Runtime {
                     let _ = self.check_summary_progress(store, wait, record, None, false);
                 }
                 HandoffPhase::SummaryReady | HandoffPhase::WaitingTarget => {
+                    if record.target_id.trim().is_empty() {
+                        continue;
+                    }
                     // 目标空闲或有等待时再尝试投递
                     let has_wait = !wait.pending_request_ids(&record.target_id).is_empty()
                         && !wait.only_parked_waits(&record.target_id);
                     if has_wait || !wait.is_replying(&record.target_id) {
                         let _ = self.attempt_deliver(store, wait, record);
                     }
+                }
+                HandoffPhase::CreatingTarget => {
+                    // 进程在创建目标会话中途崩溃/重启，结果不可知：转为失败并允许用户核对后重试，避免死循环重复建会话。
+                    let mut rec = record;
+                    let rev = rec.revision;
+                    rec.phase = HandoffPhase::Failed;
+                    rec.target_create_failed = true;
+                    rec.error = Some("重启前正在创建目标会话，请核对目标客户端后重试".into());
+                    rec.status_message = "应用重启前创建目标会话尚未落定，请核对后重试".into();
+                    let _ = self.with_repo(|repo| {
+                        repo.update(rev, &mut rec, Some("restart_creating_target"), "")
+                    });
                 }
                 HandoffPhase::Delivering => {
                     // 若进程在 Delivering 中途崩溃/重启，结果不可知：转为 DeliveryUnknown 等待核对，绝不自动重发！
@@ -1739,7 +2517,7 @@ pub fn attach(app: AppHandle) {
     if APP.set(app.clone()).is_err() {
         return;
     }
-    // 启动恢复：先将崩溃前停留在 Delivering 的任务收敛为 DeliveryUnknown，绝不自动重发。
+    // 启动恢复：先将崩溃前停留在 Delivering / CreatingTarget 的任务收敛，绝不自动重发或重复建会话。
     let _ = runtime.with_repo(|repo| {
         for mut record in repo.list_active()? {
             if record.phase == HandoffPhase::Delivering {
@@ -1750,6 +2528,18 @@ pub fn attach(app: AppHandle) {
                     rev,
                     &mut record,
                     Some("restart_delivery_unknown"),
+                    "",
+                );
+            } else if record.phase == HandoffPhase::CreatingTarget {
+                let rev = record.revision;
+                record.phase = HandoffPhase::Failed;
+                record.target_create_failed = true;
+                record.error = Some("重启前正在创建目标会话，请核对目标客户端后重试".into());
+                record.status_message = "重启后发现未完成的目标会话创建，请核对后重试".into();
+                let _ = repo.update(
+                    rev,
+                    &mut record,
+                    Some("restart_creating_target"),
                     "",
                 );
             }
@@ -1804,6 +2594,7 @@ pub fn handle_request(app: &AppHandle, body: Value, from_mobile: bool) -> Result
 
     let fallback_ws = crate::commands::workspace::active_workspace_path();
     let grok_account = crate::platforms::grok_bot::cached_signed_in_account();
+    let bridge = app.state::<LingerBridge>();
 
     match op {
         "preview" => {
@@ -1814,17 +2605,31 @@ pub fn handle_request(app: &AppHandle, body: Value, from_mobile: bool) -> Result
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "缺少 sourceId".to_string())?;
             let target_id = body.get("targetId").and_then(Value::as_str);
+            let target_mode = body
+                .get("targetMode")
+                .and_then(Value::as_str)
+                .map(HandoffTargetMode::parse)
+                .transpose()?;
+            let target_create: Option<TargetCreateSpec> = match body.get("targetCreate") {
+                Some(v) if !v.is_null() => {
+                    Some(serde_json::from_value(v.clone()).map_err(|e| format!("新建目标参数无效：{e}"))?)
+                }
+                _ => None,
+            };
             let mode = body
                 .get("mode")
                 .and_then(Value::as_str)
                 .map(HandoffMode::parse)
                 .transpose()?;
             let export_dir = body.get("exportDir").and_then(Value::as_str);
-            let preview = runtime.preview_with(
+            let create_env = CreateEnvironment::from_live(&store, &bridge);
+            let preview = runtime.preview_with_env(
                 &store,
                 &wait,
                 source_id,
                 target_id,
+                target_mode,
+                target_create,
                 mode,
                 export_dir,
                 from_mobile,
@@ -1832,6 +2637,7 @@ pub fn handle_request(app: &AppHandle, body: Value, from_mobile: bool) -> Result
                 chatgpt_is_signed_out(),
                 grok_account.as_deref(),
                 true,
+                &create_env,
             )?;
             serde_json::to_value(preview).map_err(|e| e.to_string())
         }
@@ -1849,24 +2655,40 @@ pub fn handle_request(app: &AppHandle, body: Value, from_mobile: bool) -> Result
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "缺少 sourceId".to_string())?;
+            let target_create: Option<TargetCreateSpec> = match body.get("targetCreate") {
+                Some(v) if !v.is_null() => {
+                    Some(serde_json::from_value(v.clone()).map_err(|e| format!("新建目标参数无效：{e}"))?)
+                }
+                _ => None,
+            };
+            let target_mode = match body.get("targetMode").and_then(Value::as_str) {
+                Some(raw) => HandoffTargetMode::parse(raw)?,
+                None if target_create.is_some() => HandoffTargetMode::CreateNew,
+                None => HandoffTargetMode::Existing,
+            };
             let target_id = body
                 .get("targetId")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "缺少 targetId".to_string())?;
+                .filter(|s| !s.is_empty());
+            if target_mode == HandoffTargetMode::Existing && target_id.is_none() {
+                return Err("缺少 targetId".to_string());
+            }
             let mode_raw = body
                 .get("mode")
                 .and_then(Value::as_str)
                 .unwrap_or("native_archive");
             let mode = HandoffMode::parse(mode_raw)?;
             let export_dir = body.get("exportDir").and_then(Value::as_str);
-            let (handoff, created) = runtime.start_with(
+            let create_env = CreateEnvironment::from_live(&store, &bridge);
+            let (handoff, created) = runtime.start_with_create(
                 &store,
                 &wait,
                 &operation_id,
                 source_id,
+                target_mode,
                 target_id,
+                target_create,
                 mode,
                 export_dir,
                 from_mobile,
@@ -1874,12 +2696,45 @@ pub fn handle_request(app: &AppHandle, body: Value, from_mobile: bool) -> Result
                 chatgpt_is_signed_out(),
                 grok_account.as_deref(),
                 true,
+                &create_env,
             )?;
             Ok(json!({
                 "ok": true,
                 "created": created,
                 "handoff": handoff,
             }))
+        }
+        "compose_models" => {
+            let engine = body
+                .get("engine")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let transport = body.get("transport").and_then(Value::as_str);
+            let workspace = body
+                .get("workspace")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            match engine.as_str() {
+                "chatgpt" => {
+                    let tr = crate::platforms::chatgpt_native::transport(transport)?;
+                    crate::platforms::chatgpt_native::compose_models_for_transport(&store, tr)
+                }
+                "cursor" => Ok(crate::commands::cursor_compose_models_for_workspace(
+                    &store, &bridge, workspace,
+                )),
+                "claude" | "kiro" | "kiro-ide" => {
+                    let spec = crate::platforms::acp_cli::spec_for_engine(&engine)
+                        .ok_or_else(|| "不支持此客户端".to_string())?;
+                    Ok(crate::platforms::acp_cli::compose_models(spec, &store))
+                }
+                "antigravity" => crate::platforms::antigravity_desktop::models_for_account(&store, None),
+                "grok" => Ok(crate::commands::grok_compose_models_for_accounts(&store)),
+                "grok-bot" => Ok(json!({ "ok": true, "models": [], "modes": [] })),
+                other => Err(format!("不支持查询此客户端的创建模型清单：{other}")),
+            }
         }
         "status" => {
             let session_id = body.get("sessionId").and_then(Value::as_str);

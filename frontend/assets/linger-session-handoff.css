@@ -485,3 +485,171 @@
   font-size: 12.5px;
   color: var(--linger-ui-text-secondary, var(--muted, #64748b));
 }
+
+/* Segmented switch & auto-create target client UI */
+.lsh-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9px;
+  border: 1px solid var(--linger-ui-border-subtle, var(--line, rgba(128, 128, 128, 0.24)));
+  background: var(--linger-ui-surface-2, var(--card, rgba(128, 128, 128, 0.08)));
+}
+.lsh-seg__btn {
+  border: 0;
+  background: transparent;
+  color: var(--linger-ui-text-secondary, var(--muted, #64748b));
+  padding: 4px 10px;
+  border-radius: 7px;
+  font-size: 11.8px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.lsh-seg__btn.is-active {
+  background: var(--linger-ui-surface-elevated, var(--bg, #ffffff));
+  color: var(--linger-ui-text-primary, var(--ink, #111827));
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+.lsh-client-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 8px;
+}
+.lsh-dialog--mobile .lsh-client-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.lsh-client-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--linger-ui-border-subtle, var(--line, rgba(128, 128, 128, 0.22)));
+  background: var(--linger-ui-surface-2, var(--card, rgba(128, 128, 128, 0.04)));
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  width: 100%;
+}
+.lsh-client-card.is-active {
+  border-color: var(--linger-ui-accent, var(--accent, #2563eb));
+  background: color-mix(in srgb, var(--linger-ui-accent, var(--accent, #2563eb)) 9%, var(--linger-ui-surface-2, transparent));
+}
+.lsh-client-card.is-unavailable {
+  opacity: 0.72;
+}
+.lsh-client-card__head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.8px;
+  font-weight: 600;
+}
+.lsh-client-card__badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.lsh-create-card {
+  margin-top: 8px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--linger-ui-border-subtle, var(--line, rgba(128, 128, 128, 0.22)));
+  background: var(--linger-ui-surface-2, var(--card, rgba(128, 128, 128, 0.05)));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.lsh-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.lsh-field__label {
+  font-size: 11.8px;
+  font-weight: 600;
+  color: var(--linger-ui-text-secondary, var(--muted, #64748b));
+}
+.lsh-field__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.lsh-select {
+  flex: 1 1 200px;
+  min-width: 0;
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--linger-ui-border-subtle, var(--line, rgba(128, 128, 128, 0.26)));
+  background: var(--linger-ui-surface-elevated, var(--bg, #ffffff));
+  color: inherit;
+  font-size: 12.5px;
+}
+.lsh-variant-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.lsh-variant-pill {
+  border: 1px solid var(--linger-ui-border-subtle, var(--line, rgba(128, 128, 128, 0.26)));
+  background: var(--linger-ui-surface-elevated, var(--bg, transparent));
+  color: inherit;
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.lsh-variant-pill.is-active {
+  border-color: var(--linger-ui-accent, var(--accent, #2563eb));
+  background: color-mix(in srgb, var(--linger-ui-accent, var(--accent, #2563eb)) 12%, transparent);
+  color: var(--linger-ui-accent, var(--accent, #2563eb));
+  font-weight: 600;
+}
+.lsh-variant-pill.is-disabled {
+  opacity: 0.56;
+}
+.lsh-advanced-toggle {
+  border: 0;
+  background: transparent;
+  color: var(--linger-ui-accent, var(--accent, #2563eb));
+  padding: 0;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  align-self: flex-start;
+}
+.lsh-advanced-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 8px;
+}
+.lsh-create-hint {
+  font-size: 11.5px;
+  color: var(--linger-ui-text-secondary, var(--muted, #64748b));
+  line-height: 1.4;
+}
+.lsh-pill--warn {
+  background: color-mix(in srgb, var(--linger-ui-warning, #d97706) 16%, transparent);
+  color: var(--linger-ui-warning, #b45309);
+}
+.lsh-pill--new {
+  background: color-mix(in srgb, var(--linger-ui-success, #16a34a) 14%, transparent);
+  color: var(--linger-ui-success, #16a34a);
+}
+.lsh-switch-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px dashed var(--linger-ui-border-subtle, var(--line, rgba(128, 128, 128, 0.28)));
+  font-size: 12px;
+  color: var(--linger-ui-text-secondary, var(--muted, #64748b));
+}

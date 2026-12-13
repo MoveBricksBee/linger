@@ -293,7 +293,7 @@ pub fn set_default_client_variant(
     Ok(())
 }
 
-fn inventory_for_host(store: &Store) -> Result<Value, String> {
+pub(crate) fn inventory_for_host(store: &Store) -> Result<Value, String> {
     let mut inventory = crate::client_catalog::inventory().clone();
     inventory["sessionClients"] = crate::client_catalog::session_clients(store);
     let runtime = match env::consts::OS {
