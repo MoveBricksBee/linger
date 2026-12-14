@@ -802,11 +802,13 @@
     if (restore) trigger.focus?.({ preventScroll: true });
   }
 
-  function openPicker(trigger, field, snapshot = {}) {
+  function openPicker(trigger, field, snapshot) {
+    const restored = Boolean(snapshot);
+    snapshot ||= {};
     if (!openState || trigger.disabled || !trigger.isConnected) return;
     closePicker(false);
     const { label, items, value, icon, onPick, searchable } = field;
-    const tray = make('div', 'lsh-picker-tray');
+    const tray = make('div', 'lsh-picker-tray' + (restored ? '' : ' is-entering'));
     const panel = make('div', 'lsh-picker-panel');
     panel.id = 'lsh-picker-panel';
     panel.tabIndex = -1;
@@ -951,7 +953,7 @@
     return el;
   }
 
-  function renderModal() {
+  function renderModal(resetScroll = false) {
     if (!overlay || !dialog || !openState) return;
     overlay.hidden = false;
     const oldPicker = activePicker;
@@ -993,17 +995,53 @@
     const activeCount = activeHandoffs.filter(h => !isTerminalPhase(h.phase)).length;
     const tabCompose = make('button', 'lsh-tab' + (state.tab === 'compose' ? ' is-active' : ''), '发起转移');
     tabCompose.type = 'button';
-    tabCompose.addEventListener('click', () => { state.tab = 'compose'; renderModal(); });
+    tabCompose.dataset.role = 'handoff-compose-tab';
+    tabCompose.setAttribute('aria-pressed', String(state.tab === 'compose'));
+    tabCompose.addEventListener('click', () => {
+      if (state.tab === 'compose') return;
+      state.tab = 'compose';
+      renderModal(true);
+    });
     const tabHistory = make(
       'button',
       'lsh-tab' + (state.tab === 'history' ? ' is-active' : ''),
       '转移进度与记录' + (activeCount ? ' (' + activeCount + ')' : '')
     );
     tabHistory.type = 'button';
-    tabHistory.addEventListener('click', () => { state.tab = 'history'; refreshStatus(); renderModal(); });
+    tabHistory.dataset.role = 'handoff-history-tab';
+    tabHistory.setAttribute('aria-pressed', String(state.tab === 'history'));
+    tabHistory.addEventListener('click', () => {
+      if (state.tab === 'history') return;
+      state.tab = 'history';
+      renderModal(true);
+      refreshStatus();
+    });
     tabs.append(tabCompose, tabHistory);
 
     const body = make('div', 'lsh-body');
+
+    function replacePane(footer) {
+      dialog.replaceChildren(header, tabs, body, ...(footer ? [footer] : []));
+      if (!resetScroll) {
+        body.scrollTop = bodyScroll;
+        const groups = body.querySelector?.('.lsh-groups');
+        if (groups) groups.scrollTop = groupScroll;
+      }
+      if (!keepFocus) return;
+      const candidates = [...(dialog.querySelectorAll?.(focusableControls) || [])].filter(el => el.tabIndex >= 0);
+      const actionId = focused?.dataset?.lshHandoffId;
+      const action = focused?.dataset?.lshAction;
+      const replacement = candidates.find(el => {
+        if (actionId && action) return el.dataset.lshHandoffId === actionId && el.dataset.lshAction === action;
+        if (targetFocus) return el.dataset.targetId === targetFocus;
+        if (focused?.dataset?.role) return el.dataset.role === focused.dataset.role;
+        if (focused?.dataset?.variantId) return el.dataset.variantId === focused.dataset.variantId;
+        return el.tagName === focused.tagName && el.className === focused.className && el.textContent === focused.textContent;
+      });
+      if (pickerSnapshot && replacement?.lshOpenPicker) replacement.lshOpenPicker(pickerSnapshot);
+      else (focused === dialog ? dialog : replacement || closeBtn).focus?.({ preventScroll: true });
+    }
+
 
     if (state.error) {
       body.append(make('div', 'lsh-alert lsh-alert--error', state.error));
@@ -1054,26 +1092,13 @@
       closeFoot.type = 'button';
       closeFoot.addEventListener('click', closeModal);
       footer.append(closeFoot);
-      dialog.replaceChildren(header, tabs, body, footer);
-    body.scrollTop = bodyScroll;
-    const groups = body.querySelector?.('.lsh-groups');
-    if (groups) groups.scrollTop = groupScroll;
-    if (keepFocus) {
-      const candidates = [...(dialog.querySelectorAll?.(focusableControls) || [])].filter(el => el.tabIndex >= 0);
-      const actionId = focused?.dataset?.lshHandoffId;
-      const action = focused?.dataset?.lshAction;
-      const replacement = actionId && action
-        ? candidates.find(el => el.dataset.lshHandoffId === actionId && el.dataset.lshAction === action)
-        : candidates.find(el => el.tagName === focused.tagName && el.className === focused.className &&
-            el.dataset.role === focused.dataset.role && el.textContent === focused.textContent);
-      (focused === dialog ? dialog : replacement || closeBtn).focus?.({ preventScroll: true });
-    }
+      replacePane(footer);
       return;
     }
 
     if (!preview && state.loading) {
       body.append(make('div', 'lsh-empty', '正在检查各客户端能力与规则状态…'));
-      dialog.replaceChildren(header, tabs, body);
+      replacePane();
       return;
     }
 
@@ -1092,12 +1117,11 @@
         );
         btn.type = 'button';
         btn.disabled = !m.available;
-        const radio = document.createElement('input');
-        radio.type = 'radio';
-        radio.className = 'lsh-mode__radio';
-        radio.checked = state.mode === m.mode;
-        radio.disabled = !m.available;
-        radio.tabIndex = -1;
+        btn.dataset.role = 'handoff-compose-mode-' + m.mode;
+        btn.setAttribute('aria-pressed', String(state.mode === m.mode));
+        const radio = make('span', 'lsh-mode__radio');
+        radio.setAttribute('aria-hidden', 'true');
+        radio.append(pickerIcon('check'));
         const content = make('div', 'lsh-mode__content');
         content.append(
           make('div', 'lsh-mode__title', m.title),
@@ -1217,12 +1241,9 @@
               row.setAttribute('aria-checked', state.targetId === target.id ? 'true' : 'false');
               row.setAttribute('aria-disabled', target.available ? 'false' : 'true');
 
-              const radio = document.createElement('input');
-              radio.type = 'radio';
-              radio.className = 'lsh-mode__radio';
-              radio.checked = state.targetId === target.id;
-              radio.disabled = !target.available;
-              radio.tabIndex = -1;
+              const radio = make('span', 'lsh-mode__radio');
+              radio.setAttribute('aria-hidden', 'true');
+              radio.append(pickerIcon('check'));
 
               const info = make('div', 'lsh-target__info');
               const top = make('div', 'lsh-target__top');
@@ -1328,9 +1349,12 @@
           );
           card.type = 'button';
           card.dataset.newClient = client.id;
+          card.dataset.role = 'handoff-client-' + client.id;
+          card.setAttribute('aria-pressed', String(Boolean(isSelected)));
           card.dataset.engine = client.defaultEngine;
           const head = make('div', 'lsh-client-card__head');
           head.append(clientIconNode(client.id), make('span', '', client.label));
+          if (isSelected) head.append(pickerIcon('check', 'lsh-picker-icon lsh-client-card__selected'));
           const badges = make('div', 'lsh-client-card__badges');
           badges.append(
             make(
@@ -1606,23 +1630,7 @@
     confirmBtn.addEventListener('click', handleStartTransfer);
     footer.append(cancelBtn, confirmBtn);
 
-    dialog.replaceChildren(header, tabs, body, footer);
-    body.scrollTop = bodyScroll;
-    const groups = body.querySelector?.('.lsh-groups');
-    if (groups) groups.scrollTop = groupScroll;
-    if (keepFocus) {
-      const candidates = [...(dialog.querySelectorAll?.(focusableControls) || [])].filter(el => el.tabIndex >= 0);
-      const replacement = targetFocus
-        ? candidates.find(el => el.dataset.targetId === targetFocus)
-        : focused?.dataset?.role
-          ? candidates.find(el => el.dataset.role === focused.dataset.role)
-          : focused?.dataset?.variantId
-            ? candidates.find(el => el.dataset.variantId === focused.dataset.variantId)
-            : candidates.find(el => el.tagName === focused.tagName && el.className === focused.className &&
-                el.textContent === focused.textContent);
-      if (pickerSnapshot && replacement?.lshOpenPicker) replacement.lshOpenPicker(pickerSnapshot);
-      else (focused === dialog ? dialog : replacement || closeBtn).focus?.({ preventScroll: true });
-    }
+    replacePane(footer);
   }
 
   async function openForSession(sourceId) {

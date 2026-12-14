@@ -262,6 +262,44 @@ async function checkAdvanced(browser, desktop, size) {
       });
       await phone.close();
     }
+    // Pressed state and keyboard focus stay stable through a redraw, including when
+    // motion is disabled. No outlines on nested cards; retain the focus ring.
+    const steady = await pageFor(browser, true, {width: 950, height: 700});
+    try {
+      await steady.emulateMediaFeatures([{name: 'prefers-reduced-motion', value: 'reduce'}]);
+      await steady.click('#open-a');
+      await steady.waitForSelector('.lsh-mode.is-active');
+      const history = '[data-role=handoff-history-tab]';
+      const compose = '[data-role=handoff-compose-tab]';
+      await steady.focus(history);
+      await steady.keyboard.press('Enter');
+      await steady.waitForSelector(history + '[aria-pressed=true]');
+      assert.equal(await steady.$eval(history, n => n === document.activeElement),true,'history tab retains focus after replacement');
+      await steady.focus(compose);
+      await steady.keyboard.press('Enter');
+      await steady.waitForSelector(compose + '[aria-pressed=true]');
+      assert.equal(await steady.$eval(compose, n => n === document.activeElement),true,'compose tab retains focus after replacement');
+      const surface = await steady.evaluate(() => {
+        const css = (sel) => getComputedStyle(document.querySelector(sel));
+        const mode = document.querySelector('.lsh-mode.is-active');
+        return {
+          lines: ['.lsh-header','.lsh-tabs','.lsh-mode','.lsh-dir-card','.lsh-footer'].map(sel => css(sel).borderTopWidth + '/' + css(sel).borderBottomWidth),
+          motion: css('.lsh-dialog').animationName, focus: css('[data-role=handoff-compose-tab]').outlineWidth,
+          selected: mode.getAttribute('aria-pressed'), nestedInputs: mode.querySelectorAll('input').length
+        };
+      });
+      assert.deepEqual(surface.lines, Array(5).fill('0px/0px'));
+      assert.equal(surface.motion,'none');
+      assert.equal(surface.focus,'2px');
+      assert.equal(surface.selected,'true');
+      assert.equal(surface.nestedInputs,0);
+      await steady.keyboard.press('Escape');
+      assert.equal(await steady.$eval('#open-a', n=>n === document.activeElement),true);
+      await steady.keyboard.press('Enter');
+      await steady.waitForSelector(compose);
+      await steady.keyboard.press('Escape');
+      assert.equal(await steady.$eval('#open-a', n=>n === document.activeElement),true,'rapid reopen and Escape restore the opener');
+    } finally { await steady.close(); }
     console.log('Handoff modal: non-native directory and model pickers, filtering, keyboard/focus, exact transfer settings, stale preview, and responsive layouts passed.');
   } finally {
     await browser.close();
