@@ -929,8 +929,9 @@ async function checkReworkExhausted(browser, origin) {
         await page.waitForSelector(entry); await page.click(entry);
         await page.waitForSelector(panel, {visible:true,timeout:5000});
         const replaceRun = async next => {
-          if(phone)phoneRun=next;
-          else await page.evaluate(r=>{__runs=[r];},next);
+          // Carry forward the host revision after a simulated control action.
+          if(phone)phoneRun={...next,revision:Math.max(phoneRun.revision,next.revision)};
+          else await page.evaluate(r=>{__runs=[{...r,revision:Math.max(__runs[0].revision,r.revision)}];},next);
           await page.evaluate(()=>lingerWorkflows.refresh());
         };
 
