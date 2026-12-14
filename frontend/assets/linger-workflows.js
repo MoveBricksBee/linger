@@ -3494,6 +3494,7 @@
     const latestOutbox=run.attempts?.at(-1)?.outbox;
     const reconcileBeforeStop=run.status==='stopping'&&latestOutbox==='unknown'&&!run.manualReview?.snapshotPending;
     if(run.status==='needs_reconcile'||reconcileBeforeStop){
+      const reconcile=button('核对原客户端',()=>control('reconcile'),desktop?'wf-btn':'wf-btn wf-run-reconcile');
       reconcile.dataset.wfFocus='run-reconcile';
       if(desktop)actions.append(reconcile);else actions.prepend(reconcile);
     }

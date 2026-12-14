@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path'), http = require('node:http');
 const runtime = require('./decision-test-runtime.cjs');
 const source = fs.readFileSync(path.join(__dirname, 'settings-smoke.cjs'), 'utf8');
-const responses = new Function('retentionOnly', 'agentRulesOnly', source.slice(source.indexOf('const settingsJson ='), source.indexOf('const stubJs =')) + '\nreturn responses;')(false, false);
+const responses = new Function(source.slice(source.indexOf('const settingsJson ='), source.indexOf('const stubJs =')) + '\nreturn responses;')();
 const engine = process.env.LINGER_DECISION_ENGINE || 'chatgpt';
 const sid = engine === 'cursor' ? 'cursor:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' : engine.replace('grok-bot','grokbot')+'-decisions-fixture';
 const liveKey = engine === 'cursor' ? sid.split(':').at(-1) : sid;
