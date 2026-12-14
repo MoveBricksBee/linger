@@ -1,7 +1,7 @@
 // UI contract tests; model execution is separately covered by workflow-live-check.
 'use strict';
 const fs=require('fs'),path=require('path'),http=require('http'),assert=require('assert'),os=require('os');
-const puppeteer=require(path.join(os.tmpdir(),'linger-mobile-probe','node_modules','puppeteer-core'));
+const puppeteer=require(process.env.LINGER_PUPPETEER_MODULE||path.join(os.tmpdir(),'linger-mobile-probe','node_modules','puppeteer-core'));
 const root=path.join(__dirname,'..');const mobileHistorySource=fs.readFileSync(path.join(root,'src-tauri/src/mobile/web/app.js'),'utf8').match(/window\.addEventListener\('popstate', \(e\) => \{[\s\S]*?\n  \}\);/)[0].replace('const lightboxOpen','window.__underlyingPops++;const lightboxOpen');const out=path.join(os.tmpdir(),'linger-workflow-ui');fs.mkdirSync(out,{recursive:true});
 const template={schemaVersion:1,id:'fixture',revision:1,name:'计划与实现',workspace:'C:/project',runtimeFiles:[],verificationCommands:[],limits:{maxReworks:2,stepTimeoutMs:1800000,runTimeoutMs:7200000},steps:[
  {id:'plan',name:'ChatGPT 计划',role:'plan',target:{engine:'chatgpt',model:null,mode:null,sessionId:null},instruction:'写计划',inputs:[],repairTarget:null,confirmAfter:false},
@@ -15,7 +15,7 @@ const workflowCapabilities=['chatgpt','claude','grok','antigravity','kiro','kiro
  sessionModels:!['grok-bot','kiro-ide'].includes(engine),requiresExistingSession:engine==='grok-bot',
  executionTransport:engine==='chatgpt'?'silent':null,sessionModes:['grok','claude'].includes(engine)
 }));
-const hostCatalog={executionEnabled:true,projectBranchExecution:true,optionalTimeouts:true,chatgptTransports:['desktop','silent'],
+const hostCatalog={startReceipts:true,executionEnabled:true,projectBranchExecution:true,optionalTimeouts:true,chatgptTransports:['desktop','silent'],
  sessionClients:[{id:'kiro',engines:['kiro','kiro-ide'],defaultEngine:'kiro'}],
  capabilities:workflowCapabilities,unavailableClients:[]};
 const phoneModelCatalog={models:[
@@ -37,8 +37,11 @@ let phoneStartConflict=null;
 const server=http.createServer((req,res)=>{const url=new URL(req.url,'http://local');
  if(/^\/assets\/fonts\/pingfang\/(pingfang\.css|pingfang-sc-(regular|medium|semibold)(-ui)?\.woff2)$/.test(url.pathname)||/^\/assets\/client-icons\/[\w-]+\.svg$/.test(url.pathname)){
    const mime={'.css':'text/css','.woff2':'font/woff2','.svg':'image/svg+xml'};
+   const asset=path.join(root,'frontend',url.pathname);
+   // The standalone repository omits the desktop font and brand artwork.
+   if(!fs.existsSync(asset)){res.statusCode=404;res.end();return;}
    res.setHeader('content-type',mime[path.extname(url.pathname)]);
-   res.end(fs.readFileSync(path.join(root,'frontend',url.pathname)));return;
+   res.end(fs.readFileSync(asset));return;
  }
  if(/^\/assets\/[\w-]+\.(?:js|css)$/.test(url.pathname)){
    res.setHeader('content-type',url.pathname.endsWith('.js')?'text/javascript':'text/css');
@@ -287,8 +290,9 @@ async function loadMarkdownPreview(page,origin,phone){
     const app=fs.readFileSync(path.join(mobile,'app.js'),'utf8');
     await page.evaluate(svg=>document.body.insertAdjacentHTML('afterbegin',svg),sprite);
     await page.addScriptTag({content:app.slice(app.indexOf('const LINGER_MOBILE_CLIENT_ICONS'),app.indexOf('function lingerMobileNormalizeEngine'))});
-    await page.addScriptTag({url:origin+'/markdown-it.umd.min.js'});
   }
+  // Public standalone has the portable phone parser, not the private desktop vendor bundle.
+  await page.addScriptTag({url:origin+'/markdown-it.umd.min.js'});
   await page.addStyleTag({url:origin+'/assets/linger-artifacts.css'});
   await page.addScriptTag({url:origin+'/assets/linger-artifacts.js'});
 }
@@ -844,6 +848,15 @@ async function checkVerificationEvidence(browser,origin){
         await page.click(executor+' > details > summary');
         await page.waitForSelector(executor+' details details',{visible:true});
         assert.match(await previewText(),/smoke · 已通过/);
+        await closeDetails();
+
+        await refresh({...failedHost,snapshotId:'failed-next-snapshot'},'diff --git a/foreign b/foreign\n+not from accepted snapshot');
+        await openDetails();
+        assert.equal(await page.$eval(reportView+' .wf-verification-snapshot code',n=>n.textContent),host.snapshotId);
+        assert.deepEqual(await sourceStatuses(),[['宿主验证','快照不匹配']]);
+        assert.match(await previewText(),/差异未确认属于当前评审快照/);
+        assert.equal(await page.$(patch+' summary'),null,'a known foreign diff is not expandable under this snapshot');
+        assert.ok(!(await previewText()).includes('not from accepted snapshot'));
         await closeDetails();
 
         await refresh({...host,executorReportError:'executor_report_tree_mismatch'});
@@ -1532,8 +1545,12 @@ async function checkButtonFeedback(browser,origin){
         });
       };
     });
-    await clickText(desktop,'.wf-heading','保存模板');
+    await desktop.$$eval('.wf-heading button',buttons=>buttons.find(n=>n.textContent==='保存模板').focus());
+    await desktop.keyboard.press('Enter');
     await desktop.waitForSelector('.wf-heading button.linger-action-busy[aria-busy="true"]:disabled');
+    await desktop.keyboard.press('Tab');
+    assert.ok(await desktop.evaluate(()=>document.querySelector('.wf-panel').contains(document.activeElement)),
+      'Tab stays inside the busy workflow rather than reaching the underlying app');
     assert.ok(await toolbarIdle(desktop));
     assert.equal(await desktop.$eval('.wf-heading button.linger-action-busy',n=>getComputedStyle(n,'::before').animationName),'linger-action-spin');
     await desktop.evaluate(()=>__workflowWrites.at(-1).reject(Error('fixture_save_failed')));
@@ -1594,6 +1611,11 @@ async function checkButtonFeedback(browser,origin){
     phone.once('dialog',dialog=>dialog.accept());
     await phone.click(remove);
     await phone.waitForSelector(remove+'.linger-action-busy');
+    await phone.keyboard.down('Shift');
+    await phone.keyboard.press('Tab');
+    await phone.keyboard.up('Shift');
+    assert.ok(await phone.evaluate(()=>document.querySelector('.wf-action-sheet').contains(document.activeElement)),
+      'Shift+Tab stays inside the busy action sheet at 320 px');
     const initial=await phone.evaluate(()=>__workflowRequests.length);
     await phone.keyboard.press('Escape');
     assert.ok(await phone.$(remove+'.linger-action-busy'),'the sheet stays open during deletion');
@@ -1669,8 +1691,1495 @@ async function checkChoiceKeyboardLayout(browser,origin){
   }finally{await desktop.close();await phone?.close();}
 }
 
+async function checkScopedSessionPickerReceipt(browser,origin){
+  const page=await browser.newPage();let phone;
+  page.setDefaultTimeout(10000);
+  try{
+    await page.setViewport({width:1120,height:800});
+    await page.goto(origin+'/desktop');
+    await page.$eval('#workflow-launch',button=>button.click());
+    const trigger=step=>'[data-step-id="'+step+'"] [data-wf-focus="choice:会话"]';
+    await page.waitForSelector(trigger('execute'));
+    await page.evaluate(()=>{
+      const invoke=__TAURI_INTERNALS__.invoke;
+      window.__sessionChoiceReads={};
+      __TAURI_INTERNALS__.invoke=(command,args)=>command==='workflow_sessions'
+        ?new Promise(resolve=>__sessionChoiceReads[args.engine]=resolve):invoke(command,args);
+    });
+    await page.$eval(trigger('execute'),button=>button.click());
+    await page.waitForFunction(()=>typeof __sessionChoiceReads.grok==='function');
+    await page.$eval(trigger('plan'),button=>button.click());
+    await page.waitForFunction(()=>typeof __sessionChoiceReads.chatgpt==='function');
+    await page.evaluate(()=>__sessionChoiceReads.chatgpt([
+      {id:'chatgpt-newly-bound',title:'新绑定的静默会话',engine:'chatgpt',chatgptTransport:'silent'},
+    ]));
+    await page.waitForFunction(()=>[...document.querySelectorAll('.wf-menu [role="option"]')].some(n=>n.textContent.includes('新绑定的静默会话')));
+    // The earlier full snapshot was captured before the silent session existed,
+    // but takes longer to arrive.
+    await page.evaluate(async()=>{
+      __sessionChoiceReads.grok([{id:'grok-existing',title:'已有执行会话',engine:'grok'}]);
+      await new Promise(requestAnimationFrame);
+    });
+    await page.$$eval('.wf-menu [role="option"]',options=>options.find(n=>n.textContent.includes('新绑定的静默会话')).click());
+    const target=await page.evaluate(()=>lingerWorkflows.state.definition.steps[0].target);
+    assert.equal(target.sessionId,'chatgpt-newly-bound');
+    assert.equal(target.transport,'silent','selecting a shown session uses that option’s authoritative transport despite a late older snapshot');
+    phone=await browser.newPage();phone.setDefaultTimeout(10000);
+    await phone.setViewport({width:390,height:720,isMobile:true,hasTouch:true});
+    await phone.goto(origin+'/phone?k=fixture-token');await phone.$eval('#workflow-launch',button=>button.click());
+    await phone.waitForSelector('.wf-phone-list .wf-nav-item');await phone.$eval('.wf-phone-list .wf-nav-item',button=>button.click());
+    await phone.waitForSelector(trigger('execute'));
+    await phone.evaluate(()=>{
+      const fetcher=window.fetch;
+      window.__sessionChoiceReads={};
+      window.fetch=(url,options)=>{
+        const packet=options?.body&&JSON.parse(options.body);
+        if(packet?.action!=='sessions')return fetcher(url,options);
+        return new Promise(resolve=>__sessionChoiceReads[packet.engine]=rows=>resolve(new Response(JSON.stringify(rows))));
+      };
+    });
+    for(const [step,engine] of [['execute','grok'],['plan','chatgpt']]){
+      await phone.$eval(trigger(step),button=>{
+        const fold=button.closest('.wf-step-fold');
+        if(fold&&!fold.open)fold.querySelector('summary').click();
+      });
+      await phone.$eval(trigger(step),button=>button.click());
+      await phone.waitForFunction(key=>typeof __sessionChoiceReads[key]==='function',{},engine);
+    }
+    await phone.evaluate(()=>__sessionChoiceReads.chatgpt([{id:'chatgpt-phone-silent',title:'手机静默会话',engine:'chatgpt',chatgptTransport:'silent'}]));
+    await phone.waitForFunction(()=>document.querySelector('.wf-menu')?.textContent.includes('手机静默会话'));
+    await phone.evaluate(async()=>{
+      __sessionChoiceReads.grok([]);
+      await new Promise(requestAnimationFrame);
+    });
+    await phone.$$eval('.wf-menu [role="option"]',options=>options.find(n=>n.textContent.includes('手机静默会话')).click());
+    const phoneTarget=await phone.evaluate(()=>lingerWorkflows.state.definition.steps[0].target);
+    assert.equal(phoneTarget.sessionId,'chatgpt-phone-silent');
+    assert.equal(phoneTarget.transport,'silent');
+  }finally{await phone?.close();await page.close();}
+}
+
+async function checkStartReceiptRetry(browser,origin){
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    try{
+      await page.setViewport(desktop?{width:1120,height:800}:{width:390,height:740,isMobile:true,hasTouch:true});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(async config=>{
+        const receipts=new Map();
+        window.__startIds=[];window.__createdRuns=0;window.__startReceiptsSupported=true;
+        const invoke=desktop=>async (name,args={})=>{
+          if(name==='workflow_catalog')return {...config.catalog,startReceipts:__startReceiptsSupported};
+          if(name==='workflow_list')return [config.definition];
+          if(name==='workflow_runs')return [...receipts.values()];
+          if(name==='workflow_start'){
+            __startIds.push(args.requestId);
+            if(__startIds.length===2){const error=Error('fixture retry was throttled');error.status=429;throw error;}
+            if(!receipts.has(args.requestId)){
+              __createdRuns++;
+              receipts.set(args.requestId,{...config.run,id:'fixture-recovered-run-'+__createdRuns,definition:args.definition,
+                requirement:args.requirement});
+            }
+            if(__startIds.length===1)throw new TypeError('fixture lost the start response');
+            return structuredClone(receipts.get(args.requestId));
+          }
+          if(name==='workflow_get_run')return [...receipts.values()].find(r=>r.id===args.runId);
+          return [];
+        };
+        const fixture=invoke(config.desktop);
+        if(config.desktop)__TAURI_INTERNALS__.invoke=fixture;
+        else {
+          const clock=window.setTimeout;
+          window.setTimeout=(fn,delay,...args)=>clock(fn,delay===45000?30:delay,...args);
+          window.lingerMobileApi=async (_url,args,options)=>{
+          if(args?.action==='start'&&__startIds.length===2){
+            __startIds.push(args.requestId);
+            return new Promise((_,reject)=>options.signal.addEventListener('abort',()=>reject(new DOMException('Aborted','AbortError')),{once:true}));
+          }
+          if(args?.action==='start')return fixture('workflow_start',args);
+          if(args?.action==='get')return {run:await fixture('workflow_get_run',args)};
+          if(args)return [];
+          return {catalog:await fixture('workflow_catalog'),templates:await fixture('workflow_list'),
+            runs:await fixture('workflow_runs')};
+          };
+        }
+        await lingerWorkflows.open({skipTemplatePicker:true});
+      },{desktop,catalog:hostCatalog,definition:template,run:run(template)});
+      await page.$eval('.wf-nav-item',button=>button.click());
+      await page.waitForSelector('.wf-start');
+      await page.evaluate(()=>{
+        const field=document.querySelector('[aria-label="这次要完成的任务"]')||
+          [...document.querySelectorAll('label')].find(label=>label.textContent.includes('这次要完成的任务'))?.querySelector('textarea');
+        if(field){field.value='核对同一次启动';field.dispatchEvent(new Event('input',{bubbles:true}));}
+        else lingerWorkflows.state.requirement='核对同一次启动';
+      });
+      await page.$eval('.wf-start',button=>button.click());
+      await page.waitForFunction(()=>__startIds.length===1&&!lingerWorkflows.state.busy);
+      await page.evaluate(()=>__startReceiptsSupported=false);
+      await page.$eval('.wf-start',button=>button.click());
+      await page.waitForFunction(()=>!lingerWorkflows.state.busy&&document.querySelector('.wf-notice').textContent.includes('不支持安全重试'));
+      assert.equal(await page.evaluate(()=>__startIds.length),1,'legacy host must not start a second run');
+      await page.evaluate(()=>__startReceiptsSupported=true);
+      await page.$eval('.wf-start',button=>button.click());
+      await page.waitForFunction(()=>__startIds.length===2&&!lingerWorkflows.state.busy
+        &&document.querySelector('.wf-notice').textContent.includes('throttled'));
+      if(!desktop){
+        await page.$eval('.wf-start',button=>button.click());
+        await page.waitForFunction(()=>__startIds.length===3&&!lingerWorkflows.state.busy
+          &&document.querySelector('.wf-notice').textContent.includes('启动回执超时'));
+      }
+      await page.$eval('.wf-start',button=>button.click());
+      await page.waitForFunction(()=>lingerWorkflows.state.run?.id==='fixture-recovered-run-1'&&!lingerWorkflows.state.busy);
+      const state=await page.evaluate(()=>({requests:__startIds,count:__createdRuns}));
+      assert.equal(state.count,1);
+      assert.match(state.requests[0],/^workflow-[a-f0-9-]+$/);
+      assert.deepEqual(state.requests,Array(desktop?3:4).fill(state.requests[0]));
+    }finally{await page.close();}
+  }
+}
+
+async function checkStartReceiptAcrossReload(browser,origin){
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    const attempts=[],receipts=new Map();
+    const draft='关闭页面前的私有任务内容';
+    try{
+      await page.exposeFunction('fixtureWorkflowStart', input=>{
+        attempts.push(input.requestId);
+        if(!receipts.has(input.requestId)){
+          receipts.set(input.requestId,{...run(template),id:'fixture-reload-'+receipts.size,definition:input.definition,requirement:input.requirement});
+        }
+        if(attempts.length===1)throw Error('fixture dropped the first receipt');
+        return receipts.get(input.requestId);
+      });
+      const setup=async()=>{
+        await page.evaluate(async config=>{
+          const route=async (cmd,args)=>{
+            if(cmd==='workflow_start')return fixtureWorkflowStart(args);
+            if(cmd==='workflow_catalog')return config.catalog;
+            if(cmd==='workflow_list')return [config.definition];
+            if(cmd==='workflow_runs')return [];
+            return [];
+          };
+          if(config.desktop)__TAURI_INTERNALS__.invoke=route;
+          else {
+            const api=async (_url,args)=>{
+              if(args?.action==='start')return route('workflow_start',args);
+              if(args)return [];
+              return {catalog:config.catalog,templates:[config.definition],runs:[]};
+            };
+            api.workflowReceiptScope=()=> 'fixture-authenticated-workspace';
+            window.lingerMobileApi=api;
+          }
+          await lingerWorkflows.open({skipTemplatePicker:true});
+        },{desktop,catalog:hostCatalog,definition:template});
+        await page.$eval('.wf-nav-item',button=>button.click());
+        await page.waitForSelector('.wf-start');
+        await page.evaluate(text=>{lingerWorkflows.state.requirement=text;},draft);
+      };
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await setup();
+      await page.$eval('.wf-start',button=>button.click());
+      await page.waitForFunction(()=>!lingerWorkflows.state.busy&&document.querySelector('.wf-notice').textContent.includes('dropped'));
+      const rows=await page.evaluate(()=>Object.entries(sessionStorage).filter(([key])=>key.startsWith('linger.workflow.start.')));
+      assert.equal(rows.length,1);
+      assert.match(rows[0][0],/^linger[.]workflow[.]start[.][a-f0-9]{64}$/);
+      assert.equal(rows[0][1],attempts[0]);
+      assert.ok(!JSON.stringify(rows).includes(draft),'receipt storage contains no task content');
+      await page.reload();
+      await setup();
+      await page.$eval('.wf-start',button=>button.click());
+      await page.waitForFunction(()=>lingerWorkflows.state.run?.id==='fixture-reload-0');
+      assert.equal(receipts.size,1);
+      assert.deepEqual(attempts,[attempts[0],attempts[0]]);
+      assert.equal(await page.evaluate(()=>Object.keys(sessionStorage).some(key=>key.startsWith('linger.workflow.start.'))),false);
+    }finally{await page.close();}
+  }
+}
+
+async function checkRetargetRevisionFence(browser,origin,{deadline=false,catalogDeadline=false}={}){
+  const page=await browser.newPage();
+  const modal='.wf-retarget';
+  const editor='[data-wf-focus="run-retarget:execute"]';
+  try{
+    await page.setViewport({width:deadline?950:1120,height:800});
+    await page.goto(origin+'/desktop');
+    await page.evaluate(async ({fixture,deadline,catalogDeadline})=>{
+      __runs=[{...fixture,status:'paused'}];
+      const invoke=__TAURI_INTERNALS__.invoke;
+      window.__retargetRevisions=[];
+      if(deadline){
+        const timer=window.setTimeout;
+        window.setTimeout=(callback,delay,...args)=>{
+          if(delay===30000&&!__retargetRevisions.length){
+            window.__expireRetarget=()=>callback(...args);
+            return timer(callback,60000,...args);
+          }
+          return timer(callback,delay,...args);
+        };
+      }
+      if(catalogDeadline){
+        const timer=window.setTimeout;
+        window.setTimeout=(callback,delay,...args)=>{
+          if(delay===15000&&window.__holdCatalog){
+            window.__expireCatalog=()=>callback(...args);
+            return timer(callback,60000,...args);
+          }
+          return timer(callback,delay,...args);
+        };
+      }
+      __TAURI_INTERNALS__.invoke=async (command,args)=>{
+        if(command==='workflow_catalog'&&window.__holdCatalog){
+          window.__holdCatalog=false;
+          return new Promise(resolve=>window.__finishCatalog=async()=>resolve(await invoke(command,args)));
+        }
+        if(command==='workflow_get_run')return structuredClone(__runs[0]);
+        if(command!=='workflow_retarget')return invoke(command,args);
+        __retargetRevisions.push(args.revision);
+        const host=__runs[0];
+        if(args.revision!==host.revision)throw Error('workflow_revision_conflict');
+        const next=structuredClone(host);
+        next.revision++;
+        const step=next.definition.steps.find(step=>step.id===args.stepId);
+        step.instruction=args.instruction;
+        step.target=args.target;
+        __runs=[next];
+        if(deadline)return new Promise(resolve=>window.__finishOldRetarget=()=>resolve(structuredClone(next)));
+        return structuredClone(next);
+      };
+      await lingerWorkflows.openRun(fixture.id);
+    },{fixture:run(template),deadline,catalogDeadline});
+    await page.waitForSelector(editor);await page.$eval(editor,n=>n.click());
+    await page.waitForSelector(modal+' textarea');
+    await page.$eval(modal+' textarea',n=>{n.value='我的待执行步骤修改';n.dispatchEvent(new Event('input',{bubbles:true}));});
+    if(catalogDeadline){
+      await page.evaluate(()=>window.__holdCatalog=true);
+      await page.$eval(modal+' .wf-primary',n=>n.click());
+      await page.waitForFunction(()=>typeof __finishCatalog==='function');
+      assert.equal(await page.evaluate(()=>typeof __expireCatalog),'function','desktop catalog preflight has a deadline');
+      await page.evaluate(()=>__expireCatalog());
+      await page.waitForFunction(()=>document.querySelector('.wf-retarget .wf-action-error')?.textContent.includes('本次操作未提交'));
+      assert.deepEqual(await page.evaluate(()=>__retargetRevisions),[]);
+      assert.equal(await page.$eval(modal+' textarea',n=>n.value),'我的待执行步骤修改');
+      await page.evaluate(()=>__finishCatalog());
+      await page.$eval(modal+' .wf-primary',n=>n.click());
+      await page.waitForSelector(modal,{hidden:true});
+      assert.deepEqual(await page.evaluate(()=>__retargetRevisions),[1],'the expired preflight did not dispatch');
+      return;
+    }
+    if(deadline){
+      await page.$eval(modal+' .wf-primary',n=>n.click());
+      await page.waitForFunction(()=>typeof __finishOldRetarget==='function');
+      assert.equal(await page.evaluate(()=>typeof __expireRetarget),'function','retarget write has an acknowledgement deadline');
+      await page.evaluate(()=>__expireRetarget());
+      await page.waitForSelector(modal,{hidden:true});
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.run.definition.steps[1].instruction),'我的待执行步骤修改');
+      await page.evaluate(async()=>{__finishOldRetarget();await new Promise(resolve=>setTimeout(resolve,0));});
+      assert.deepEqual(await page.evaluate(()=>__retargetRevisions),[1],'exact receipt is accepted without a second write');
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.error),'');
+      return;
+    }
+    await page.evaluate(async()=>{
+      const latest=structuredClone(__runs[0]);
+      latest.revision++;
+      latest.definition.steps[1].instruction='另一端保存的修改';
+      __runs=[latest];
+      await lingerWorkflows.refresh();
+    });
+    assert.equal(await page.$eval(modal+' textarea',n=>n.value),'我的待执行步骤修改','background update must preserve the draft');
+    await page.$eval(modal+' .wf-primary',n=>n.click());
+    await page.waitForFunction(()=>__retargetRevisions.length===1&&!lingerWorkflows.state.busy);
+    const after=await page.evaluate(()=>({revision:__runs[0].revision,instruction:__runs[0].definition.steps[1].instruction,sent:__retargetRevisions[0]}));
+    assert.deepEqual(after,{revision:2,instruction:'另一端保存的修改',sent:1});
+    assert.equal(await page.$eval(modal+' textarea',n=>n.value),'我的待执行步骤修改','on conflict the earlier draft remains recoverable');
+    assert.match(await page.$eval(modal+' [role="alert"]',n=>n.textContent),/另一端|更新/);
+  }finally{await page.close();}
+}
+
+async function checkAnswerReceiptAfterLostResponse(browser,origin){
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    page.setDefaultTimeout(7000);
+    try{
+      await page.setViewport({width:desktop?1000:390,height:840,isMobile:!desktop});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(async ({desktop,fixture,catalog,template})=>{
+        const question=(revision,dispatchId)=>({...fixture,status:'needs_input',revision,reason:dispatchId,
+          attempts:[{...fixture.attempts[0],dispatchId}]});
+        window.__answerRun=question(1,'draft-only');
+        window.__answerQuestions=question;
+        window.__answerPosts=[];
+        const invoke=async (command,args)=>{
+          if(command==='workflow_catalog')return {...catalog,templates:[template]};
+          if(command==='workflow_list')return [template];
+          if(command==='workflow_runs')return [structuredClone(__answerRun)];
+          if(command==='workflow_get_run')return structuredClone(__answerRun);
+          if(command==='workflow_control'&&args.action==='answer'){
+            __answerPosts.push(args);
+            __answerRun={...question(3,'next-question'),userAnswers:[args.text],answerReceipts:{[args.revision]:0}};
+            throw new TypeError('fixture lost the committed answer response');
+          }
+          return [];
+        };
+        if(desktop)__TAURI_INTERNALS__.invoke=invoke;
+        else window.lingerMobileApi=async (_url,args)=>{
+          if(args?.action==='get')return {run:await invoke('workflow_get_run',args)};
+          if(args)return invoke('workflow_control',args);
+          return {catalog:await invoke('workflow_catalog'),templates:await invoke('workflow_list'),runs:await invoke('workflow_runs')};
+        };
+        await lingerWorkflows.openRun(fixture.id,{fromConversation:true});
+      },{desktop,fixture:run(template),catalog:hostCatalog,template});
+      const input='[data-wf-answer]';
+      const fill=text=>page.$eval(input,(n,value)=>{n.value=value;n.dispatchEvent(new Event('input',{bubbles:true}));},text);
+      await page.waitForSelector(input);
+      await fill('同一段文字');
+      await page.evaluate(async()=>{__answerRun=__answerQuestions(2,'submit-question');await lingerWorkflows.refresh();});
+      await page.waitForFunction(()=>lingerWorkflows.state.run.reason==='submit-question');
+      await fill('同一段文字');
+      await page.$$eval('button',buttons=>buttons.find(n=>n.textContent==='提交并重试当前步骤').click());
+      await page.waitForFunction(()=>__answerPosts.length===1&&!lingerWorkflows.state.busy);
+      await page.evaluate(()=>lingerWorkflows.refresh());
+      await page.waitForFunction(()=>lingerWorkflows.state.run.reason==='next-question');
+      const retained=await page.$$eval('.wf-answer-drafts details',nodes=>nodes.map(n=>n.dataset.wfDisclosure));
+      assert.equal(retained.length,1,'only the truly unsent draft survives a committed answer with a lost response');
+      assert.match(retained[0],/draft-only/);
+      assert.equal(await page.$eval(input,n=>n.value),'','accepted answer must not populate a different question');
+      assert.equal(await page.evaluate(()=>__answerPosts.length),1,'receipt reconciliation must not resend');
+    }finally{await page.close();}
+  }
+}
+
+async function checkClosedReviewWriterAttestation(browser,origin){
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    page.setDefaultTimeout(7000);
+    try{
+      await page.setViewport({width:desktop?1000:390,height:840,isMobile:!desktop});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(async ({desktop,fixture,catalog,template})=>{
+        window.__writerRun={...fixture,status:'stopped',currentStep:2,reason:'rework_limit_reached',
+          lastReview:'review-fixture',reviewFollowupClosed:true,writerCheck:'checking'};
+        window.__writerControls=[];
+        const invoke=async (command,args)=>{
+          if(command==='workflow_catalog')return {...catalog,templates:[template]};
+          if(command==='workflow_list')return [template];
+          if(command==='workflow_runs')return [structuredClone(__writerRun)];
+          if(command==='workflow_get_run')return structuredClone(__writerRun);
+          if(command==='workflow_control'){
+            __writerControls.push(args.action);
+            __writerRun={...__writerRun,writerCheck:'confirmed',revision:__writerRun.revision+1};
+            return structuredClone(__writerRun);
+          }
+          return [];
+        };
+        if(desktop)__TAURI_INTERNALS__.invoke=invoke;
+        else window.lingerMobileApi=async (_url,args)=>{
+          if(args?.action==='get')return {run:await invoke('workflow_get_run',args)};
+          if(args)return invoke('workflow_control',args);
+          return {catalog:await invoke('workflow_catalog'),templates:await invoke('workflow_list'),runs:await invoke('workflow_runs')};
+        };
+        await lingerWorkflows.openRun(fixture.id);
+      },{desktop,fixture:run(template),catalog:hostCatalog,template});
+      const confirm='[data-wf-focus="confirm-writers-stopped"]';
+      await page.waitForFunction(()=>document.querySelector('.wf-run-page')?.textContent.includes('正在检查后台任务是否已停止'));
+      assert.equal(await page.$(confirm),null);
+      await page.evaluate(async()=>{__writerRun={...__writerRun,writerCheck:'needs_confirmation'};await lingerWorkflows.refresh();});
+      await page.waitForSelector(confirm,{visible:true});
+      assert.equal(await page.$('.wf-review-handoff,.wf-rework-exhausted,.wf-review-retry'),null,'closing follow-up must leave review actions closed');
+      await page.evaluate(()=>{window.confirm=()=>true;});
+      await page.$eval(confirm,button=>button.click());
+      await page.waitForFunction(()=>!lingerWorkflows.state.busy&&lingerWorkflows.state.run?.writerCheck==='confirmed');
+      assert.deepEqual(await page.evaluate(()=>__writerControls),['confirm_writers_stopped']);
+      assert.equal(await page.$(confirm),null);
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.run.reviewFollowupClosed),true);
+    }finally{await page.close();}
+  }
+}
+
+async function checkWorkflowImeEscape(browser,origin){
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    page.setDefaultTimeout(7000);
+    try{
+      await page.setViewport({width:desktop?950:320,height:720,isMobile:!desktop});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.$eval('#workflow-launch',button=>button.click());
+      if(!desktop){
+        await page.waitForSelector('.wf-phone-list .wf-nav-item');
+        await page.$eval('.wf-phone-list .wf-nav-item',button=>button.click());
+      }
+      const input='.wf-brief textarea';
+      await page.waitForSelector(input);
+      await page.focus(input);
+      const result=await page.$eval(input,n=>{
+        const nativeDefaultAllowed=['Escape','Tab'].every(key=>
+          n.dispatchEvent(new KeyboardEvent('keydown',{key,isComposing:true,bubbles:true,cancelable:true})));
+        const root=document.querySelector('#linger-workflows');
+        return {nativeDefaultAllowed,open:!root.hidden,editing:n.isConnected&&document.activeElement===n};
+      });
+      assert.deepEqual(result,{nativeDefaultAllowed:true,open:true,editing:true},
+        'Escape while composing dismisses IME candidates, not the workflow editor');
+      await page.keyboard.press('Escape');
+      await page.waitForFunction(desktop=>{
+        const root=document.querySelector('#linger-workflows');
+        return desktop?root.hidden:root.dataset.phoneScreen==='list';
+      },{},desktop);
+    }finally{await page.close();}
+  }
+}
+
+async function checkWorkflowLinkedSessionRestore(browser,origin){
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    page.setDefaultTimeout(7000);
+    try{
+      await page.setViewport({width:desktop?950:320,height:720,isMobile:!desktop});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(async ({desktop,fixture,catalog,template})=>{
+        const session='chatgpt-fixture-trashed';
+        const run={...fixture,sessions:{plan:session}};
+        let restored=false;
+        window.__workflowRestores=[];
+        window.__workflowOpened=[];
+        window.lingerOpenListSession=id=>__workflowOpened.push(id);
+        const invoke=async (command,args)=>{
+          if(command==='workflow_catalog')return {...catalog,templates:[template]};
+          if(command==='workflow_list')return [template];
+          if(command==='workflow_runs')return [run];
+          if(command==='workflow_get_run')return run;
+          if(command==='session_link_states')return {[session]:{id:session,status:restored?'active':'trash'}};
+          if(command==='restore_deleted_session_exact'){
+            __workflowRestores.push(args.id??args.sessionId);
+            restored=true;
+            throw new TypeError('fixture lost the committed restore response');
+          }
+          return [];
+        };
+        if(desktop)__TAURI_INTERNALS__.invoke=invoke;
+        else window.lingerMobileApi=async (url,args)=>{
+          if(url==='/api/sessions/links')return invoke('session_link_states',args);
+          if(url==='/api/sessions/restore')return invoke('restore_deleted_session_exact',args);
+          if(args?.action==='get')return {run};
+          return {catalog:await invoke('workflow_catalog'),templates:[template],runs:[run]};
+        };
+        await lingerWorkflows.openRun(fixture.id);
+      },{desktop,fixture:run(template),catalog:hostCatalog,template});
+      const linked='.sl-run-links';
+      const action=linked+' .sl-link-control button';
+      await page.waitForSelector(linked+' summary');
+      await page.$eval(linked+' summary',node=>node.click());
+      await page.waitForSelector(action);
+      await page.focus(action);
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(selector=>document.querySelector(selector)?.textContent==='打开会话',{},action);
+      assert.equal(await page.evaluate(()=>document.activeElement.textContent),'打开会话',
+        'focus transfers when an authoritative restore replaces its button');
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.error),'','confirmed restore does not report the lost acknowledgement as an error');
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(()=>__workflowOpened.length===1);
+      assert.deepEqual(await page.evaluate(()=>({restored:__workflowRestores,opened:__workflowOpened})),
+        {restored:['chatgpt-fixture-trashed'],opened:['chatgpt-fixture-trashed']});
+    }finally{await page.close();}
+  }
+}
+
+async function checkWorkflowDelayedEditorNavigation(browser,origin){
+  const desktop=await browser.newPage(),phone=await browser.newPage();
+  desktop.setDefaultTimeout(6500);phone.setDefaultTimeout(6500);
+  try{
+    await desktop.goto(origin+'/desktop');
+    await desktop.$eval('#workflow-launch',button=>button.click());
+    await desktop.waitForSelector('.wf-import');
+    await desktop.evaluate(async fixture=>{
+      window.__runs=[fixture];
+      await lingerWorkflows.refresh();
+      const invoke=__TAURI_INTERNALS__.invoke;
+      __TAURI_INTERNALS__.invoke=(name,args)=>name==='get_state'
+        ?new Promise((_,reject)=>window.__rejectOldImport=reject):invoke(name,args);
+    },run(template));
+    await desktop.$eval('.wf-import',button=>button.click());
+    await desktop.waitForFunction(()=>typeof __rejectOldImport==='function');
+    await desktop.$eval('.wf-history .wf-nav-item',button=>button.click());
+    await desktop.waitForSelector('.wf-run-page');
+    await desktop.evaluate(async()=>{
+      __rejectOldImport(Error('fixture obsolete import error'));
+      await new Promise(resolve=>setTimeout(resolve,0));
+    });
+    assert.equal(await desktop.evaluate(()=>lingerWorkflows.state.error),'','old import errors cannot leak into another run');
+
+    await phone.setViewport({width:320,height:720,isMobile:true});
+    await phone.goto(origin+'/phone?k=fixture-token');
+    await phone.evaluate(({template,catalog})=>{
+      const nativeTimer=window.setTimeout;
+      window.setTimeout=(fn,delay,...args)=>nativeTimer(fn,delay===15000?40:delay,...args);
+      window.__startWrites=0;
+      window.lingerMobileApi=(_url,args,options)=>{
+        if(args?.action==='start')__startWrites++;
+        if(!args&&window.__holdPreflight){
+          return new Promise((_,reject)=>options?.signal?.addEventListener('abort',
+            ()=>reject(new DOMException('Aborted','AbortError')),{once:true}));
+        }
+        return Promise.resolve({catalog:{...catalog,templates:[template]},templates:[template],runs:[]});
+      };
+    },{template,catalog:hostCatalog});
+    await phone.$eval('#workflow-launch',button=>button.click());
+    await phone.waitForSelector('.wf-phone-list .wf-nav-item');
+    await phone.$eval('.wf-phone-list .wf-nav-item',button=>button.click());
+    await phone.waitForSelector('.wf-start');
+    await phone.$eval('.wf-brief textarea',input=>{input.value='仍需保留的运行草稿';input.dispatchEvent(new Event('input',{bubbles:true}));});
+    await phone.evaluate(()=>{__holdPreflight=true;});
+    await phone.$eval('.wf-start',button=>button.click());
+    await phone.waitForFunction(()=>!lingerWorkflows.state.busy&&lingerWorkflows.state.error.includes('未提交'));
+    assert.equal(await phone.evaluate(()=>__startWrites),0);
+    assert.equal(await phone.$eval('.wf-brief textarea',input=>input.value),'仍需保留的运行草稿');
+    await phone.$eval('[data-wf-back]',button=>button.click());
+    await phone.waitForSelector('.wf-phone-list .wf-nav-item');
+  }finally{await desktop.close();await phone.close();}
+}
+
+async function checkWorkflowStopReconciliation(browser,origin){
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    page.setDefaultTimeout(6500);
+    try{
+      await page.setViewport({width:desktop?950:320,height:720,isMobile:!desktop});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(async ({desktop,fixture,catalog,template})=>{
+        window.__stoppingRun={...fixture,status:'stopping',reason:'restart_requires_delivery_reconciliation',
+          attempts:[{...fixture.attempts[0],dispatchId:'stopping-dispatch',status:'cancel_requested',outbox:'dispatching'}]};
+        window.__stoppingControls=[];
+        const invoke=async (command,args)=>{
+          if(command==='workflow_catalog')return {...catalog,templates:[template]};
+          if(command==='workflow_list')return [template];
+          if(command==='workflow_runs')return [structuredClone(__stoppingRun)];
+          if(command==='workflow_get_run')return structuredClone(__stoppingRun);
+          if(command==='workflow_control'){
+            __stoppingControls.push([args.action,args.revision]);
+            if(args.action!=='reconcile'||__stoppingRun.attempts[0].outbox!=='unknown')throw Error('unexpected stop control');
+            if(__stoppingControls.length===1)return structuredClone(__stoppingRun);
+            const attempts=[{...__stoppingRun.attempts[0],status:'cancelled',outbox:'cancelled'}];
+            __stoppingRun={...__stoppingRun,revision:__stoppingRun.revision+1,status:'stopped',reason:'delivery_confirmed_not_sent',
+              attempts,writerCheck:'confirmed'};
+            return structuredClone(__stoppingRun);
+          }
+          return [];
+        };
+        if(desktop)__TAURI_INTERNALS__.invoke=invoke;
+        else window.lingerMobileApi=async (_url,args)=>{
+          if(args?.action==='get')return {run:await invoke('workflow_get_run',args)};
+          if(args)return invoke('workflow_control',args);
+          return {catalog:await invoke('workflow_catalog'),templates:[template],runs:await invoke('workflow_runs')};
+        };
+        await lingerWorkflows.openRun(fixture.id);
+      },{desktop,fixture:run(template),catalog:hostCatalog,template});
+      const reconcile=()=>page.evaluate(()=>[...document.querySelectorAll('.wf-run-page button')]
+        .some(n=>n.textContent==='核对原客户端'));
+      await page.waitForSelector('.wf-run-page[data-status="stopping"]');
+      assert.equal(await reconcile(),false,'cannot reconcile a send still in progress');
+      await page.evaluate(async()=>{
+        __stoppingRun.revision++;
+        __stoppingRun.attempts[0].outbox='unknown';
+        await lingerWorkflows.refresh();
+      });
+      assert.equal(await reconcile(),true,'a stopped request with unknown delivery offers original client reconciliation');
+      await page.$$eval('.wf-run-page button',buttons=>buttons.find(n=>n.textContent==='核对原客户端').focus());
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(()=>!lingerWorkflows.state.busy&&lingerWorkflows.state.error.includes('暂未找到可核对的投递回执'));
+      assert.equal(await page.evaluate(()=>document.activeElement.dataset.wfFocus),'run-reconcile','inconclusive result keeps keyboard retry available');
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('.wf-run-page[data-status="stopped"]');
+      assert.equal(await reconcile(),false);
+      assert.deepEqual(await page.evaluate(()=>__stoppingControls),[['reconcile',2],['reconcile',2]]);
+      assert.match(await page.$eval('.wf-run-page',n=>n.textContent),/上次交接没有发出/);
+    }finally{await page.close();}
+  }
+}
+
+async function checkWorkflowRenameReceipt(browser,origin){
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    page.setDefaultTimeout(6500);
+    try{
+      await page.setViewport({width:desktop?950:320,height:720,isMobile:!desktop});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(async ({desktop,fixture,catalog,template})=>{
+        let authoritative={...fixture,taskTitle:'原任务名称'};
+        window.__renameWrites=[];
+        const invoke=async (command,args)=>{
+          if(command==='workflow_catalog')return {...catalog,templates:[template]};
+          if(command==='workflow_list')return [template];
+          if(command==='workflow_runs'){
+            const captured=structuredClone(authoritative);
+            if(window.__holdRenameOverview){
+              window.__holdRenameOverview=false;
+              return new Promise(resolve=>window.__finishOldRenameOverview=()=>resolve([captured]));
+            }
+            return [captured];
+          }
+          if(command==='workflow_get_run')return structuredClone(authoritative);
+          if(command==='workflow_rename_run'){
+            __renameWrites.push([args.expectedTitle,args.title]);
+            if(authoritative.taskTitle!==args.expectedTitle)throw Error('workflow_task_title_conflict');
+            authoritative={...authoritative,taskTitle:args.title};
+            if(__renameWrites.length===2)throw new TypeError('fixture lost committed rename response');
+            return structuredClone(authoritative);
+          }
+          return [];
+        };
+        if(desktop)__TAURI_INTERNALS__.invoke=invoke;
+        else window.lingerMobileApi=async (_url,args)=>{
+          if(args?.action==='get')return {run:await invoke('workflow_get_run',args)};
+          if(args?.action==='rename_run')return invoke('workflow_rename_run',args);
+          return {catalog:await invoke('workflow_catalog'),templates:[template],runs:await invoke('workflow_runs')};
+        };
+        await lingerWorkflows.openRun(fixture.id);
+      },{desktop,fixture:run(template),catalog:hostCatalog,template});
+      const trigger='[data-wf-focus="rename-run"]',input='.wf-rename-run input';
+      const fill=async title=>{
+        await page.$eval(trigger,n=>n.click());
+        await page.waitForSelector(input);
+        await page.$eval(input,(node,value)=>{node.value=value;node.dispatchEvent(new Event('input',{bubbles:true}));},title);
+      };
+      const submit=()=>page.keyboard.press('Enter');
+      await fill('已更新名称');
+      await page.evaluate(()=>{
+        __holdRenameOverview=true;
+        window.__oldRenameRead=lingerWorkflows.refresh(true,{background:true});
+      });
+      await page.waitForFunction(()=>typeof __finishOldRenameOverview==='function');
+      await submit();
+      await page.waitForSelector('.wf-rename-run',{hidden:true});
+      await page.evaluate(async()=>{__finishOldRenameOverview();await __oldRenameRead;});
+      assert.equal(await page.$eval('.wf-run-task-name',n=>n.textContent),'已更新名称','late older overview cannot revert a verified title');
+      await fill('回执丢失但已保存');
+      await submit();
+      await page.waitForSelector('.wf-rename-run',{hidden:true});
+      assert.equal(await page.$eval('.wf-run-task-name',n=>n.textContent),'回执丢失但已保存');
+      assert.deepEqual(await page.evaluate(()=>__renameWrites),[['原任务名称','已更新名称'],['已更新名称','回执丢失但已保存']]);
+    }finally{await page.close();}
+  }
+}
+
+async function checkWorkflowDeleteReceipt(browser,origin){
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    page.setDefaultTimeout(6500);
+    try{
+      await page.setViewport({width:desktop?950:320,height:720,isMobile:!desktop});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(async ({desktop,catalog,template})=>{
+        let templates=[template,{...template,id:'keep-this',name:'另一条模板'}];
+        window.__deletes=[];
+        window.confirm=()=>true;
+        const invoke=async (command,args)=>{
+          if(command==='workflow_catalog')return {...catalog,templates:[]};
+          if(command==='workflow_list'){
+            if(__deletes.length===2)throw Error('fixture post-delete overview offline');
+            return structuredClone(templates);
+          }
+          if(command==='workflow_runs')return [];
+          if(command==='workflow_delete'){
+            __deletes.push([args.id,args.revision]);
+            templates=templates.filter(d=>d.id!==args.id);
+            if(__deletes.length===1)throw new TypeError('fixture lost committed deletion reply');
+            return null;
+          }
+          return [];
+        };
+        if(desktop)__TAURI_INTERNALS__.invoke=invoke;
+        else window.lingerMobileApi=async (_url,args)=>{
+          if(args?.action==='delete')return invoke('workflow_delete',args);
+          return {catalog:await invoke('workflow_catalog'),templates:await invoke('workflow_list'),runs:[]};
+        };
+        await lingerWorkflows.open({skipTemplatePicker:true});
+      },{desktop,catalog:hostCatalog,template});
+      const open=label=>page.$$eval('.wf-nav-item', (nodes,label)=>nodes.find(n=>n.textContent.startsWith(label)).click(),label);
+      const remove=async()=>{
+        if(!desktop)await page.$eval('[aria-label="模板操作"]',n=>n.click());
+        await page.$$eval(desktop?'.wf-heading button':'.wf-action-sheet button',
+          nodes=>nodes.find(n=>n.textContent==='删除模板').click());
+        await page.waitForFunction(()=>!lingerWorkflows.state.busy);
+      };
+      await open(template.name);
+      await remove();
+      await page.waitForFunction(()=>__deletes.length===1&&!lingerWorkflows.state.busy);
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.error),'','a read confirming absence resolves a lost delete acknowledgement');
+      assert.deepEqual(await page.evaluate(()=>lingerWorkflows.state.templates.map(t=>t.id)),['keep-this']);
+      if(!desktop)assert.equal(await page.$('.wf-action-sheet'),null);
+      await open('另一条模板');
+      await remove();
+      await page.waitForFunction(()=>__deletes.length===2&&!lingerWorkflows.state.busy);
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.error),'','confirmed deletion is not reported as failed because overview is offline');
+      assert.deepEqual(await page.evaluate(()=>lingerWorkflows.state.templates),[]);
+      assert.deepEqual(await page.evaluate(()=>__deletes),[[template.id,template.revision],['keep-this',template.revision]]);
+    }finally{await page.close();}
+  }
+}
+
+async function checkWorkflowSaveReceipt(browser,origin){
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    page.setDefaultTimeout(6500);
+    try{
+      await page.setViewport({width:desktop?950:320,height:720,isMobile:!desktop});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(async ({desktop,catalog,template})=>{
+        let stored=structuredClone(template);
+        window.__saves=[];window.__templateReadOffline=false;
+        const invoke=async (command,args)=>{
+          if(command==='workflow_catalog')return {...catalog,templates:[]};
+          if(command==='workflow_list'){
+            if(__templateReadOffline)throw Error('fixture post-save overview offline');
+            return [structuredClone(stored)];
+          }
+          if(command==='workflow_runs')return [];
+          if(command==='workflow_save'){
+            const sent=structuredClone(args.definition);
+            __saves.push([sent.name,sent.revision]);
+            if(sent.revision!==stored.revision)throw Error('workflow_revision_conflict');
+            const rev=stored.revision+1;
+            const encoded=Object.fromEntries(Object.entries(sent).reverse());
+            encoded.branch=null;
+            for(const step of encoded.steps){
+              step.target={...step.target,modelParams:[],effort:null,transport:step.target.transport??null};
+            }
+            stored={...encoded,revision:rev};
+            if(__saves.length===1)throw new TypeError('fixture lost committed save response');
+            if(__saves.length===2)__templateReadOffline=true;
+            if(__saves.length===3){
+              stored.steps[0].instruction='另一端同时修改指令';
+              throw new TypeError('fixture save outcome ambiguous and differs from draft');
+            }
+            return structuredClone(stored);
+          }
+          return [];
+        };
+        if(desktop)__TAURI_INTERNALS__.invoke=invoke;
+        else window.lingerMobileApi=async (_url,args)=>{
+          if(args?.action==='save')return invoke('workflow_save',args);
+          return {catalog:await invoke('workflow_catalog'),templates:await invoke('workflow_list'),runs:[]};
+        };
+        await lingerWorkflows.open({skipTemplatePicker:true});
+      },{desktop,catalog:hostCatalog,template});
+      if(!desktop)await page.$eval('.wf-phone-list .wf-nav-item',node=>node.click());
+      const fill=name=>page.$eval('input[name="workflowName"]',(input,value)=>{
+        const settings=input.closest('details');if(settings)settings.open=true;
+        input.value=value;input.dispatchEvent(new Event('input',{bubbles:true}));
+      },name);
+      const save=async writes=>{
+        await page.$$eval('button',nodes=>nodes.find(n=>n.textContent==='保存模板').click());
+        await page.waitForFunction(count=>__saves.length===count&&!lingerWorkflows.state.busy,{},writes);
+      };
+      await fill('回执丢失但已保存');
+      await save(1);
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.error),'','a read of the identical new revision confirms save');
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.definition.revision),2);
+      await fill('刷新失败不影响结果');
+      await save(2);
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.error),'','post-save overview error must not undo a confirmed save');
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.templates[0].revision),3);
+      await page.evaluate(()=>{__templateReadOffline=false;});
+      await fill('不要覆盖当前草稿');
+      await save(3);
+      assert.match(await page.evaluate(()=>lingerWorkflows.state.error),/differs from draft/);
+      assert.equal(await page.$eval('input[name="workflowName"]',n=>n.value),'不要覆盖当前草稿');
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.definition.steps[0].instruction),template.steps[0].instruction);
+      assert.deepEqual(await page.evaluate(()=>__saves.map(([,rev])=>rev)),[1,2,3]);
+    }finally{await page.close();}
+  }
+}
+
+async function checkWorkflowStaleSessionTransport(browser,origin){
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    page.setDefaultTimeout(6500);
+    try{
+      await page.setViewport({width:desktop?950:320,height:720,isMobile:!desktop});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(async ({desktop,catalog,template,fixture})=>{
+        const session='chatgpt-explicit-silent';
+        const edited=structuredClone(template);
+        Object.assign(edited.steps[0].target,{sessionId:session,transport:'silent'});
+        window.__transportWrites=[];
+        window.__transportOnHost='desktop';
+        const invoke=async (command,args)=>{
+          if(command==='workflow_catalog')return {...catalog,templates:[]};
+          if(command==='workflow_list')return [structuredClone(edited)];
+          if(command==='workflow_runs')return [];
+          if(command==='workflow_sessions')return [{id:session,chatgptTransport:__transportOnHost}];
+          if(command==='workflow_save'||command==='workflow_start'){
+            __transportWrites.push([command,args.definition.steps[0].target.transport]);
+            if(command==='workflow_save')return {...args.definition,revision:args.definition.revision+1};
+            return {...fixture,definition:args.definition};
+          }
+          return [];
+        };
+        if(desktop)__TAURI_INTERNALS__.invoke=invoke;
+        else window.lingerMobileApi=async (_url,args)=>{
+          if(args)return invoke('workflow_'+args.action,args);
+          return {catalog:await invoke('workflow_catalog'),templates:await invoke('workflow_list'),runs:[]};
+        };
+        await lingerWorkflows.open({skipTemplatePicker:true});
+      },{desktop,catalog:hostCatalog,template,fixture:run(template)});
+      if(!desktop)await page.$eval('.wf-phone-list .wf-nav-item',node=>node.click());
+      await page.$eval('.wf-brief textarea',n=>{
+        n.value='保持已选静默通道';
+        n.dispatchEvent(new Event('input',{bubbles:true}));
+      });
+      const perform=async label=>{
+        await page.$$eval('button',(nodes,label)=>nodes.find(n=>n.textContent===label).click(),label);
+        await page.waitForFunction(()=>!lingerWorkflows.state.busy);
+      };
+      for(const label of ['保存模板','开始运行']){
+        await perform(label);
+        assert.deepEqual(await page.evaluate(()=>__transportWrites),[],'preflight must not write when a chosen channel changed');
+        assert.match(await page.evaluate(()=>lingerWorkflows.state.error),/运行通道已变化/);
+        assert.equal(await page.evaluate(()=>lingerWorkflows.state.definition.steps[0].target.transport),'silent','preflight must not rewrite the draft');
+      }
+      await page.evaluate(()=>{__transportOnHost='silent';});
+      await perform('开始运行');
+      assert.deepEqual(await page.evaluate(()=>__transportWrites),[['workflow_start','silent']]);
+      assert.equal(await page.$eval('.wf-run-task-name',n=>n.textContent),'开发功能');
+    }finally{await page.close();}
+  }
+}
+
+async function checkWorkflowConfirmedRunWrites(browser,origin,{deadline=false,overlap=false}={}){
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    page.setDefaultTimeout(6500);
+    try{
+      await page.setViewport({width:desktop?950:320,height:720,isMobile:!desktop});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(async ({desktop,catalog,template,fixture,deadline,overlap})=>{
+        window.__ackWrites=[];
+        window.__runOverviewOffline=false;
+        let admitted;
+        if(deadline){
+          const timer=window.setTimeout;
+          window.setTimeout=(callback,delay,...args)=>{
+            if(delay===30000&&admitted&&__ackWrites.length===1){
+              window.__expireRunControl=()=>callback(...args);
+              return timer(callback,60000,...args);
+            }
+            return timer(callback,delay,...args);
+          };
+        }
+        const invoke=async (command,args,options)=>{
+          if(command==='workflow_catalog')return {...catalog,templates:[]};
+          if(command==='workflow_list')return [structuredClone(template)];
+          if(command==='workflow_runs'){
+            if(overlap&&window.__holdNewerRunOverview){
+              window.__holdNewerRunOverview=false;
+              return new Promise(resolve=>window.__finishNewerRunOverview=()=>{
+                admitted={...admitted,revision:3,status:'running'};
+                resolve([structuredClone(admitted)]);
+              });
+            }
+            if(__runOverviewOffline==='stall')return new Promise(()=>{});
+            if(__runOverviewOffline)throw Error('fixture overview offline after acknowledged operation');
+            return admitted?[structuredClone(admitted)]:[];
+          }
+          if(command==='workflow_start'){
+            __ackWrites.push(['start',args.requestId]);
+            admitted={...fixture,definition:args.definition,requirement:args.requirement};
+            __runOverviewOffline=!deadline&&!overlap;
+            return structuredClone(admitted);
+          }
+          if(command==='workflow_control'){
+            __ackWrites.push([args.action,args.revision]);
+            admitted={...admitted,revision:admitted.revision+1,status:args.action==='resume'?'running':'paused'};
+            if((deadline||overlap)&&args.action==='pause'){
+              const captured=structuredClone(admitted);
+              options?.signal?.addEventListener('abort',()=>{window.__controlTransportAborted=true;},{once:true});
+              return new Promise(resolve=>window.__finishOldPause=()=>resolve(captured));
+            }
+            __runOverviewOffline=deadline?false:'stall';
+            return structuredClone(admitted);
+          }
+          return [];
+        };
+        if(desktop)__TAURI_INTERNALS__.invoke=invoke;
+        else window.lingerMobileApi=async (_url,args,options)=>{
+          if(args)return invoke('workflow_'+(args.action==='start'?'start':'control'),args,options);
+          return {catalog:await invoke('workflow_catalog'),templates:await invoke('workflow_list'),runs:await invoke('workflow_runs')};
+        };
+        await lingerWorkflows.open({skipTemplatePicker:true});
+      },{desktop,catalog:hostCatalog,template,fixture:run(template),deadline,overlap});
+      if(!desktop)await page.$eval('.wf-phone-list .wf-nav-item',node=>node.click());
+      await page.$eval('.wf-brief textarea',n=>{
+        n.value='确认已启动的运行';
+        n.dispatchEvent(new Event('input',{bubbles:true}));
+      });
+      await page.$eval('.wf-start',node=>node.click());
+      await page.waitForFunction(()=>!lingerWorkflows.state.busy&&lingerWorkflows.state.run?.status==='running');
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.error),'','a separately failed overview must not report an acknowledged start as a failure');
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.runs[0]?.status),'running','the acknowledged run is immediately available in history');
+      if(overlap){
+        await page.evaluate(()=>{
+          window.__holdNewerRunOverview=true;
+          window.__newerRunRead=lingerWorkflows.refresh(true,{background:true});
+        });
+        await page.waitForFunction(()=>typeof __finishNewerRunOverview==='function');
+      }
+      await page.$$eval('.wf-run-page button',nodes=>nodes.find(n=>n.textContent==='暂停').click());
+      if(overlap){
+        await page.waitForFunction(()=>typeof __finishOldPause==='function');
+        await page.evaluate(async()=>{
+          __finishNewerRunOverview();
+          await __newerRunRead;
+          __runOverviewOffline=true;
+          __finishOldPause();
+        });
+        await page.waitForFunction(()=>!lingerWorkflows.state.busy);
+        assert.equal(await page.evaluate(()=>lingerWorkflows.state.run.revision),3,'a lower-revision action receipt cannot roll back a newer overview');
+        assert.equal(await page.evaluate(()=>lingerWorkflows.state.runs[0].revision),3);
+        assert.equal(await page.$eval('.wf-run-page',n=>n.dataset.status),'running');
+        assert.deepEqual(await page.evaluate(()=>__ackWrites.slice(1)),[['pause',1]]);
+        continue;
+      }
+      if(deadline){
+        await page.waitForFunction(()=>typeof __finishOldPause==='function');
+        assert.equal(await page.evaluate(()=>typeof __expireRunControl),'function','workflow control acknowledgement has a deadline');
+        await page.evaluate(()=>__expireRunControl());
+        await page.waitForFunction(()=>!lingerWorkflows.state.busy&&lingerWorkflows.state.run?.status==='paused');
+        assert.match(await page.evaluate(()=>lingerWorkflows.state.error),/操作结果尚未确认/);
+        if(!desktop)assert.equal(await page.evaluate(()=>__controlTransportAborted),true);
+        await page.$$eval('.wf-run-page button',nodes=>nodes.find(n=>n.textContent==='继续').click());
+        await page.waitForFunction(()=>!lingerWorkflows.state.busy&&lingerWorkflows.state.run?.revision===3);
+        await page.evaluate(async()=>{__finishOldPause();await new Promise(resolve=>setTimeout(resolve,0));});
+        assert.equal(await page.evaluate(()=>lingerWorkflows.state.run.status),'running','expired Pause receipt cannot overwrite later Continue');
+        assert.deepEqual(await page.evaluate(()=>__ackWrites.slice(1)),[['pause',1],['resume',2]]);
+        continue;
+      }
+      await page.waitForFunction(()=>!lingerWorkflows.state.busy&&lingerWorkflows.state.run?.status==='paused');
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.error),'','a stalled overview must not keep acknowledged pause pending');
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.runs[0]?.status),'paused');
+      assert.equal(await page.$$eval('.wf-run-page button',nodes=>nodes.some(n=>n.textContent==='继续'&&!n.disabled)),true);
+      const writes=await page.evaluate(()=>__ackWrites);
+      assert.equal(writes.length,2);
+      assert.equal(writes[0][0],'start');
+      assert.deepEqual(writes[1],['pause',1]);
+    }finally{await page.close();}
+  }
+}
+
+async function checkWorkflowOpenRunRevision(browser,origin,{deadline=false}={}){
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    page.setDefaultTimeout(6500);
+    try{
+      await page.setViewport({width:desktop?950:320,height:720,isMobile:!desktop});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(async ({desktop,catalog,template,fixture,deadline})=>{
+        let authoritative={...fixture,revision:2,status:'paused'};
+        window.__showNewerWorkflowOverview=false;
+        window.__openRunControls=[];
+        let exactReads=0;
+        const invoke=async (command,args,options)=>{
+          if(command==='workflow_catalog')return {...catalog,templates:[]};
+          if(command==='workflow_list')return [template];
+          if(command==='workflow_runs')return __showNewerWorkflowOverview?[structuredClone(authoritative)]:[];
+          if(command==='workflow_get_run'){
+            if(++exactReads>1)return structuredClone(authoritative);
+            options?.signal?.addEventListener('abort',()=>{window.__runDetailAborted=true;},{once:true});
+            return new Promise(resolve=>{window.__finishOlderRun=()=>resolve(structuredClone(fixture));});
+          }
+          if(command==='workflow_control'){
+            __openRunControls.push([args.action,args.revision]);
+            if(args.action!=='resume'||args.revision!==authoritative.revision)throw Error('workflow_revision_conflict');
+            authoritative={...authoritative,revision:3,status:'running'};
+            return structuredClone(authoritative);
+          }
+          return [];
+        };
+        if(desktop)__TAURI_INTERNALS__.invoke=invoke;
+        else window.lingerMobileApi=async (_url,args,options)=>{
+          if(args?.action==='get')return {run:await invoke('workflow_get_run',args,options)};
+          if(args)return invoke('workflow_control',args);
+          return {catalog:await invoke('workflow_catalog'),templates:[template],runs:await invoke('workflow_runs')};
+        };
+        await lingerWorkflows.open({skipTemplatePicker:true});
+        if(deadline){
+          const timer=window.setTimeout;
+          window.setTimeout=(callback,delay,...args)=>{
+            if(delay===15000&&!exactReads){
+              window.__expireRunDetail=()=>callback(...args);
+              return timer(callback,60000,...args);
+            }
+            return timer(callback,delay,...args);
+          };
+        }
+        window.__openingWorkflow=lingerWorkflows.openRun(fixture.id,{fromConversation:true});
+      },{desktop,catalog:hostCatalog,template,fixture:run(template),deadline});
+      await page.waitForFunction(()=>typeof __finishOlderRun==='function');
+      if(deadline){
+        assert.equal(await page.evaluate(()=>typeof __expireRunDetail),'function','the exact workflow detail read has a deadline');
+        await page.evaluate(async()=>{__expireRunDetail();await __openingWorkflow;});
+        assert.match(await page.evaluate(()=>lingerWorkflows.state.error),/运行详情超时/);
+        assert.equal(await page.$eval('[data-wf-refresh]',n=>n.getAttribute('aria-disabled')),'false');
+        if(!desktop)assert.equal(await page.evaluate(()=>__runDetailAborted),true);
+        await page.evaluate(()=>lingerWorkflows.openRun('run-ui',{fromConversation:true}));
+        await page.waitForSelector('.wf-run-page[data-status="paused"][data-revision="2"]');
+        await page.evaluate(async()=>{__finishOlderRun();await new Promise(resolve=>setTimeout(resolve,0));});
+        assert.equal(await page.evaluate(()=>lingerWorkflows.state.run.revision),2,'timed out exact lookup does not replace successful retry');
+        continue;
+      }
+      await page.evaluate(async()=>{
+        __showNewerWorkflowOverview=true;
+        await lingerWorkflows.refresh();
+        __finishOlderRun();
+        await __openingWorkflow;
+      });
+      assert.equal(await page.$eval('.wf-run-page',node=>node.dataset.status),'paused',
+        'a late exact read must not replace a newer known run revision');
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.run.revision),2);
+      await page.$$eval('.wf-run-page button',nodes=>nodes.find(n=>n.textContent==='继续').click());
+      await page.waitForSelector('.wf-run-page[data-status="running"][data-revision="3"]');
+      assert.deepEqual(await page.evaluate(()=>__openRunControls),[['resume',2]]);
+    }finally{await page.close();}
+  }
+}
+
+async function checkWorkflowOverviewDeadline(browser,origin){
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    page.setDefaultTimeout(6500);
+    try{
+      await page.setViewport({width:desktop?950:320,height:720,isMobile:!desktop});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(async ({desktop,catalog,template,fixture})=>{
+        let authoritative;
+        window.__overviewReadsAfterStart=0;
+        window.__overviewWasAborted=false;
+        window.__advanceWorkflowAfterStart=()=>{authoritative={...authoritative,revision:2,status:'paused'};};
+        const timer=window.setTimeout,repeat=window.setInterval;
+        window.setTimeout=(callback,delay,...args)=>{
+          if(delay===15000&&authoritative&&!__overviewReadsAfterStart){
+            window.__expireWorkflowOverview=()=>callback(...args);
+            return timer(callback,60000,...args);
+          }
+          return timer(callback,delay,...args);
+        };
+        window.setInterval=(callback,delay,...args)=>{
+          if(delay===2000)window.__workflowPhonePoll=()=>callback(...args);
+          return repeat(callback,delay,...args);
+        };
+        const invoke=async (command,args,options)=>{
+          if(command==='workflow_catalog')return {...catalog,templates:[]};
+          if(command==='workflow_list')return [structuredClone(template)];
+          if(command==='workflow_runs'){
+            if(!authoritative)return [];
+            __overviewReadsAfterStart++;
+            const captured=structuredClone(authoritative);
+            if(__overviewReadsAfterStart===1){
+              options?.signal?.addEventListener('abort',()=>{__overviewWasAborted=true;},{once:true});
+              return new Promise(resolve=>window.__finishTimedOutOverview=()=>resolve([captured]));
+            }
+            return [captured];
+          }
+          if(command==='workflow_start'){
+            authoritative={...fixture,definition:args.definition,requirement:args.requirement};
+            return structuredClone(authoritative);
+          }
+          return [];
+        };
+        if(desktop)__TAURI_INTERNALS__.invoke=invoke;
+        else window.lingerMobileApi=async (_url,args,options)=>{
+          if(args)return invoke('workflow_'+args.action,args,options);
+          return {catalog:await invoke('workflow_catalog'),templates:await invoke('workflow_list'),runs:await invoke('workflow_runs',undefined,options)};
+        };
+        await lingerWorkflows.open({skipTemplatePicker:true});
+      },{desktop,catalog:hostCatalog,template,fixture:run(template)});
+      if(!desktop)await page.$eval('.wf-phone-list .wf-nav-item',node=>node.click());
+      await page.$eval('.wf-brief textarea',n=>{
+        n.value='在同步超时后恢复';
+        n.dispatchEvent(new Event('input',{bubbles:true}));
+      });
+      await page.$eval('.wf-start',node=>node.click());
+      await page.waitForFunction(()=>!lingerWorkflows.state.busy&&typeof __finishTimedOutOverview==='function');
+      assert.equal(await page.evaluate(()=>typeof __expireWorkflowOverview),'function','the background workflow read has a deadline');
+      await page.evaluate(desktop=>{
+        __advanceWorkflowAfterStart();
+        if(desktop)__workflowEvent();else __workflowPhonePoll();
+      },desktop);
+      assert.equal(await page.evaluate(()=>__overviewReadsAfterStart),1,'overlapping refresh work is initially coalesced');
+      await page.evaluate(async desktop=>{
+        __expireWorkflowOverview();
+        await new Promise(resolve=>setTimeout(resolve,0));
+        if(!desktop)__workflowPhonePoll();
+      },desktop);
+      await page.waitForSelector('.wf-run-page[data-status="paused"][data-revision="2"]');
+      if(!desktop)assert.equal(await page.evaluate(()=>__overviewWasAborted),true,'mobile transport receives abort');
+      await page.evaluate(async()=>{
+        __finishTimedOutOverview();
+        await new Promise(resolve=>setTimeout(resolve,0));
+      });
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.run.revision),2,'late timed-out overview cannot revert the run');
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.error),'','post-write background sync never changes confirmed write feedback');
+    }finally{await page.close();}
+  }
+}
+
+async function checkWorkflowScopedExport(browser,origin,{deadline=false}={}){
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    page.setDefaultTimeout(6500);
+    try{
+      await page.setViewport({width:desktop?950:320,height:720,isMobile:!desktop});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(async ({desktop,catalog,template,fixture,deadline})=>{
+        window.__exportRun=fixture;
+        window.__heldRunExports=[];
+        window.__workflowDownloads=[];
+        window.__exportWasAborted=false;
+        if(deadline){
+          const nativeTimer=window.setTimeout;
+          window.setTimeout=(callback,delay,...args)=>{
+            if(delay===30000&&!__heldRunExports.length){
+              window.__expireRunExport=()=>callback(...args);
+              return nativeTimer(callback,60000,...args);
+            }
+            return nativeTimer(callback,delay,...args);
+          };
+        }
+        const click=HTMLAnchorElement.prototype.click;
+        HTMLAnchorElement.prototype.click=function(){
+          if(this.download)__workflowDownloads.push(this.download);
+          else click.call(this);
+        };
+        const invoke=async (command,args,options)=>{
+          if(command==='workflow_catalog')return {...catalog,templates:[]};
+          if(command==='workflow_list')return [template];
+          if(command==='workflow_runs')return [structuredClone(__exportRun)];
+          if(command==='workflow_get_run')return structuredClone(__exportRun);
+          if(command==='workflow_export'){
+            options?.signal?.addEventListener('abort',()=>{__exportWasAborted=true;},{once:true});
+            const captured=structuredClone(__exportRun);
+            return new Promise(resolve=>__heldRunExports.push({id:args.runId,resolve:id=>resolve({run:id?{...captured,id}:captured,events:[]})}));
+          }
+          return [];
+        };
+        if(desktop)__TAURI_INTERNALS__.invoke=invoke;
+        else window.lingerMobileApi=async (_url,args,options)=>{
+          if(args?.action==='get')return {run:await invoke('workflow_get_run',args)};
+          if(args?.action==='export')return invoke('workflow_export',args,options);
+          return {catalog:await invoke('workflow_catalog'),templates:[template],runs:await invoke('workflow_runs')};
+        };
+        await lingerWorkflows.openRun(fixture.id);
+      },{desktop,catalog:hostCatalog,template,fixture:run(template),deadline});
+      const selector='.wf-run-page';
+      const press=()=>page.$$eval(selector+' button',nodes=>nodes.find(n=>n.textContent==='导出记录').click());
+      await page.waitForSelector(selector);
+      await press();
+      await page.waitForFunction(()=>__heldRunExports.length===1);
+      if(deadline){
+        assert.equal(await page.evaluate(()=>typeof __expireRunExport),'function','a hanging workflow export must have a deadline');
+        await page.evaluate(()=>__expireRunExport());
+        await page.waitForFunction(()=>lingerWorkflows.state.error.includes('导出超时'));
+        const enabled=await page.$$eval(selector+' button',nodes=>nodes.find(n=>n.textContent==='导出记录').getAttribute('aria-disabled'));
+        assert.equal(enabled,null,'timed out export re-enables the same button');
+        if(!desktop)assert.equal(await page.evaluate(()=>__exportWasAborted),true,'phone export gets an abort signal');
+        await press();
+        await page.waitForFunction(()=>__heldRunExports.length===2);
+        await page.evaluate(()=>__heldRunExports[1].resolve());
+        await page.waitForFunction(()=>__workflowDownloads.length===1);
+        await page.evaluate(async()=>{
+          __heldRunExports[0].resolve();
+          await new Promise(resolve=>setTimeout(resolve,0));
+        });
+        assert.deepEqual(await page.evaluate(()=>__workflowDownloads),['run-ui.json'],'the old timed-out result does not download after retry');
+        assert.equal(await page.evaluate(()=>lingerWorkflows.state.error),'','successful retry clears the timeout alert');
+        continue;
+      }
+      await page.evaluate(async()=>{
+        __exportRun={...__exportRun,revision:2};
+        await lingerWorkflows.refresh();
+      });
+      await press();
+      assert.equal(await page.evaluate(()=>__heldRunExports.length),1,'rerendered record export is still pending and cannot be duplicated');
+      await page.evaluate(()=>__heldRunExports[0].resolve());
+      await page.waitForFunction(()=>__workflowDownloads.length===1);
+      await press();
+      await page.waitForFunction(()=>__heldRunExports.length===2);
+      await page.$eval('[data-wf-close]',n=>n.click());
+      await page.waitForSelector('#linger-workflows',{hidden:true});
+      await page.evaluate(async()=>{
+        __heldRunExports[1].resolve();
+        await new Promise(resolve=>setTimeout(resolve,0));
+      });
+      assert.deepEqual(await page.evaluate(()=>__workflowDownloads),['run-ui.json'],
+        'closing the original drawer prevents a late old record download');
+      if(!desktop)await page.waitForFunction(()=>!lingerWorkflows.handlesHistory);
+      await page.evaluate(()=>lingerWorkflows.openRun(__exportRun.id));
+      await page.waitForSelector(selector);
+      await press();
+      await page.waitForFunction(()=>__heldRunExports.length===3);
+      await page.evaluate(()=>__heldRunExports[2].resolve('wrong-run'));
+      await page.waitForFunction(()=>lingerWorkflows.state.error.includes('不匹配'));
+      assert.deepEqual(await page.evaluate(()=>__workflowDownloads),['run-ui.json'],'a different run record cannot be downloaded as the requested one');
+    }finally{await page.close();}
+  }
+}
+
+async function checkWorkflowHandoffScope(browser,origin){
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    page.setDefaultTimeout(6500);
+    try{
+      await page.setViewport({width:desktop?950:320,height:720,isMobile:!desktop});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(async ({desktop,catalog,template,fixture})=>{
+        window.__handoffRun={...fixture,status:'stopped',writerCheck:'confirmed'};
+        window.__preparedScopedHandoffs=[];
+        window.lingerOpenListSession=id=>__preparedScopedHandoffs.push(id);
+        window.lingerOpenWorkflowRepairDraft=(id,draft)=>{__preparedScopedHandoffs.push([id,draft]);return 'opened';};
+        const invoke=async (command,args)=>{
+          if(command==='workflow_catalog')return {...catalog,templates:[],chatRepairReview:false};
+          if(command==='workflow_list')return [template];
+          if(command==='workflow_runs')return [structuredClone(__handoffRun)];
+          if(command==='workflow_get_run')return structuredClone(__handoffRun);
+          if(command==='session_link_states')return new Promise(resolve=>{
+            window.__finishScopedHandoff=()=>resolve(Object.fromEntries(args.ids.map(id=>[id,{id,status:'active'}])));
+          });
+          return [];
+        };
+        if(desktop)__TAURI_INTERNALS__.invoke=invoke;
+        else window.lingerMobileApi=async (url,args)=>{
+          if(url==='/api/sessions/links')return invoke('session_link_states',args);
+          if(args?.action==='get')return {run:await invoke('workflow_get_run',args)};
+          return {catalog:await invoke('workflow_catalog'),templates:[template],runs:await invoke('workflow_runs')};
+        };
+        await lingerWorkflows.openRun(fixture.id);
+      },{desktop,catalog:hostCatalog,template,fixture:exhaustedFixture()});
+      const action='[data-wf-focus="open-handoff-session"]';
+      await page.waitForSelector(action);
+      assert.equal(await page.$eval(action,n=>n.textContent),'继续修复');
+      await page.$eval(action,n=>n.click());
+      await page.waitForFunction(()=>typeof __finishScopedHandoff==='function');
+      await page.evaluate(async()=>{
+        __handoffRun={...__handoffRun,reviewFollowupClosed:true,revision:__handoffRun.revision+1};
+        await lingerWorkflows.refresh();
+        __finishScopedHandoff();
+        await new Promise(resolve=>setTimeout(resolve,0));
+      });
+      assert.equal(await page.$(action),null);
+      assert.deepEqual(await page.evaluate(()=>__preparedScopedHandoffs),[],'late lookup cannot prepare a draft after another client closed follow-up');
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.error),'');
+    }finally{await page.close();}
+  }
+}
+
+async function checkWorkflowChatReceiptDeadline(browser,origin){
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    page.setDefaultTimeout(6500);
+    try{
+      await page.setViewport({width:desktop?950:320,height:720,isMobile:!desktop});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(({desktop,fixture})=>{
+        const session='review-session';
+        const host=document.createElement('div');
+        host.className='wf-chat-repair-host';
+        document.body.append(host);
+        window.lingerSessionList={isRepairChat:(repair,id)=>id===repair.reviewSessionId,pinChatAnswer:()=>{}};
+        window.__chatEvidenceWrites=[];window.__chatEvidenceReads=0;
+        const timer=window.setTimeout;
+        window.setTimeout=(callback,delay,...args)=>{
+          const key=delay===30000?'__expireEvidenceWrite':delay===15000?'__expireEvidenceRead':null;
+          if(key){window[key]=()=>callback(...args);return timer(callback,60000,...args);}
+          return timer(callback,delay,...args);
+        };
+        let receipt;
+        const invoke=async (command,args,options)=>{
+          if(command==='workflow_control'){
+            __chatEvidenceWrites.push([args.action,args.revision,args.text]);
+            if(__chatEvidenceWrites.length>1)throw TypeError('fixture connection lost before answering');
+            receipt={...fixture,status:'running',revision:args.revision+1,
+              userAnswers:[args.text],answerReceipts:{[args.revision]:0}};
+            options?.signal?.addEventListener('abort',()=>{window.__evidenceWriteAborted=true;},{once:true});
+            return new Promise(resolve=>window.__finishEvidenceWrite=()=>resolve(receipt));
+          }
+          if(command==='workflow_get_run'){
+            __chatEvidenceReads++;
+            if(__chatEvidenceReads===1)return structuredClone(receipt);
+            options?.signal?.addEventListener('abort',()=>{window.__evidenceReadAborted=true;},{once:true});
+            return new Promise(resolve=>window.__finishEvidenceRead=()=>resolve(receipt));
+          }
+          return [];
+        };
+        if(desktop)__TAURI_INTERNALS__.invoke=invoke;
+        else window.lingerMobileApi=async (_url,args,options)=>{
+          if(args?.action==='get')return {run:await invoke('workflow_get_run',args,options)};
+          return invoke('workflow_control',args,options);
+        };
+        window.__showChatEvidence=revision=>lingerWorkflows.renderChatRepair(host,session,[{
+          ...fixture,title:'待复审',status:'needs_input',
+          repairChat:{stage:'review_evidence',revision,reviewId:'review-'+revision,reviewSessionId:session}
+        }]);
+        __showChatEvidence(1);
+      },{desktop,fixture:run(template)});
+      const control='.wf-review-evidence-input button';
+      const fill=text=>page.$eval('.wf-review-evidence-input textarea',(n,text)=>{
+        n.value=text;n.dispatchEvent(new Event('input',{bubbles:true}));
+      },text);
+      await fill('第一份已提交的证据');
+      await page.$eval(control,n=>n.click());
+      await page.waitForFunction(()=>typeof __finishEvidenceWrite==='function');
+      assert.equal(await page.evaluate(()=>lingerWorkflows.prepareAccountSwitch()),false);
+      assert.equal(await page.evaluate(()=>typeof __expireEvidenceWrite),'function','review evidence write has acknowledgement deadline');
+      await page.evaluate(()=>__expireEvidenceWrite());
+      await page.waitForFunction(()=>document.querySelector('.wf-chat-repair-feedback').textContent.includes('证据已提交'));
+      assert.equal(await page.evaluate(()=>lingerWorkflows.prepareAccountSwitch()),true,'confirmed receipt releases the account gate');
+      assert.deepEqual(await page.evaluate(()=>__chatEvidenceWrites),[['answer_review',1,'第一份已提交的证据']]);
+      if(!desktop)assert.equal(await page.evaluate(()=>__evidenceWriteAborted),true);
+      await page.evaluate(()=>__showChatEvidence(3));
+      await fill('第二份未确认的证据');
+      await page.$eval(control,n=>n.click());
+      await page.waitForFunction(()=>typeof __finishEvidenceRead==='function');
+      assert.equal(await page.evaluate(()=>typeof __expireEvidenceRead),'function','uncertain receipt lookup has a deadline');
+      await page.evaluate(()=>__expireEvidenceRead());
+      await page.waitForFunction(()=>document.querySelector('.wf-chat-repair-feedback').textContent.includes('fixture connection lost'));
+      assert.equal(await page.$eval(control,n=>n.disabled),false);
+      assert.equal(await page.$eval('.wf-review-evidence-input textarea',n=>n.value),'第二份未确认的证据');
+      if(!desktop)assert.equal(await page.evaluate(()=>__evidenceReadAborted),true);
+      await page.evaluate(async()=>{
+        __finishEvidenceWrite();__finishEvidenceRead();await new Promise(resolve=>setTimeout(resolve,0));
+      });
+      assert.equal(await page.evaluate(()=>__chatEvidenceWrites.length),2,'neither timeout nor late resolution resends the evidence');
+      assert.match(await page.$eval('.wf-chat-repair-feedback',n=>n.textContent),/fixture connection lost/);
+    }finally{await page.close();}
+  }
+}
+
 (async()=>{await new Promise(r=>server.listen(0,'127.0.0.1',r));const origin='http://127.0.0.1:'+server.address().port;const browser=await puppeteer.launch({executablePath:process.env.CHROME_PATH||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',headless:'new',windowsHide:true,args:['--no-first-run','--disable-gpu']});
  try{
+  if(process.argv.includes('--chat-receipt-deadline')){
+    await checkWorkflowChatReceiptDeadline(browser,origin);
+    console.log('Workflow chat evidence is bounded, verifies actual receipts, and keeps unsent drafts.');
+    return;
+  }
+  if(process.argv.includes('--handoff-scope')){
+    await checkWorkflowHandoffScope(browser,origin);
+    console.log('Workflow handoff cannot open a repair draft after remote review closure.');
+    return;
+  }
+  if(process.argv.includes('--export-deadline')){
+    await checkWorkflowScopedExport(browser,origin,{deadline:true});
+    console.log('Workflow export deadlines unlock retry and discard late downloads on desktop and phone.');
+    return;
+  }
+  if(process.argv.includes('--scoped-export')){
+    await checkWorkflowScopedExport(browser,origin);
+    console.log('Workflow exports stay scoped to the original drawer and reject duplicated clicks after rerender.');
+    return;
+  }
+  if(process.argv.includes('--overview-deadline')){
+    await checkWorkflowOverviewDeadline(browser,origin);
+    console.log('Workflow refresh deadlines release queued refresh and discard late overview results.');
+    return;
+  }
+  if(process.argv.includes('--open-run-deadline')){
+    await checkWorkflowOpenRunRevision(browser,origin,{deadline:true});
+    console.log('Workflow run detail timeouts unlock the drawer and discard old replies on desktop and phone.');
+    return;
+  }
+  if(process.argv.includes('--open-run-revision')){
+    await checkWorkflowOpenRunRevision(browser,origin);
+    console.log('Open workflow detail keeps the newest known revision across overlapping reads.');
+    return;
+  }
+  if(process.argv.includes('--control-overlap')){
+    await checkWorkflowConfirmedRunWrites(browser,origin,{overlap:true});
+    console.log('Workflow action acknowledgement cannot replace a newer observed run revision.');
+    return;
+  }
+  if(process.argv.includes('--control-deadline')){
+    await checkWorkflowConfirmedRunWrites(browser,origin,{deadline:true});
+    console.log('Workflow control deadlines restore actions and ignore old acknowledgements on desktop and phone.');
+    return;
+  }
+  if(process.argv.includes('--confirmed-run-writes')){
+    await checkWorkflowConfirmedRunWrites(browser,origin);
+    console.log('Confirmed workflow start and control results survive a failed overview refresh on desktop and phone.');
+    return;
+  }
+  if(process.argv.includes('--stale-session-transport')){
+    await checkWorkflowStaleSessionTransport(browser,origin);
+    console.log('Workflow preflight refuses a changed explicit transport and preserves the draft on desktop and phone.');
+    return;
+  }
+  if(process.argv.includes('--save-receipt')){
+    await checkWorkflowSaveReceipt(browser,origin);
+    console.log('Workflow save reconciles the exact committed template without hiding concurrent edits.');
+    return;
+  }
+  if(process.argv.includes('--delete-receipt')){
+    await checkWorkflowDeleteReceipt(browser,origin);
+    console.log('Workflow deletion acknowledges a committed result without confusing failed overview refresh.');
+    return;
+  }
+  if(process.argv.includes('--rename-receipt')){
+    await checkWorkflowRenameReceipt(browser,origin);
+    console.log('Workflow rename rejects pre-write overview values and confirms a lost reply on desktop and phone.');
+    return;
+  }
+  if(process.argv.includes('--stop-reconciliation')){
+    await checkWorkflowStopReconciliation(browser,origin);
+    console.log('Workflow stopping exposes safe original-client reconciliation on desktop and phone.');
+    return;
+  }
+  if(process.argv.includes('--delayed-editor-navigation')){
+    await checkWorkflowDelayedEditorNavigation(browser,origin);
+    console.log('Stale desktop imports do not leak errors and phone preflight deadlines preserve editable drafts.');
+    return;
+  }
+  if(process.argv.includes('--linked-session-restore')){
+    await checkWorkflowLinkedSessionRestore(browser,origin);
+    console.log('Workflow restore rechecks uncertain results and preserves keyboard focus on desktop and phone.');
+    return;
+  }
+  if(process.argv.includes('--ime-escape')){
+    await checkWorkflowImeEscape(browser,origin);
+    console.log('Workflow editor keeps IME Escape native on desktop and phone.');
+    return;
+  }
+  if(process.argv.includes('--closed-review-writer')){
+    await checkClosedReviewWriterAttestation(browser,origin);
+    console.log('Closed review still exposes required writer attestation on desktop and phone.');
+    return;
+  }
+  if(process.argv.includes('--answer-receipt')){
+    await checkAnswerReceiptAfterLostResponse(browser,origin);
+    console.log('Workflow answer receipts discard only the exact accepted draft on desktop and phone.');
+    return;
+  }
+  if(process.argv.includes('--start-receipt')){
+    await checkStartReceiptRetry(browser,origin);
+    await checkStartReceiptAcrossReload(browser,origin);
+    console.log('Lost workflow start response retains one request across retry and reload on desktop and phone.');
+    return;
+  }
+  if(process.argv.includes('--retarget-catalog-deadline')){
+    await checkRetargetRevisionFence(browser,origin,{catalogDeadline:true});
+    console.log('workflow desktop retarget catalogue timeout retains its draft and sends no obsolete request');
+    return;
+  }
+  if(process.argv.includes('--retarget-deadline')){
+    await checkRetargetRevisionFence(browser,origin,{deadline:true});
+    console.log('Desktop retarget deadlines confirm the exact admitted edit without a duplicate write.');
+    return;
+  }
+  if(process.argv.includes('--retarget-revision')){
+    await checkRetargetRevisionFence(browser,origin);
+    console.log('Workflow retarget rejects stale modal drafts without replacing a newer edit.');
+    return;
+  }
+  if(process.argv.includes('--session-picker-race')){
+    await checkScopedSessionPickerReceipt(browser,origin);
+    console.log('Workflow session picker preserves the shown session transport after an older response.');
+    return;
+  }
   if(process.argv.includes('--keyboard-layout')){
     await checkChoiceKeyboardLayout(browser,origin);
     console.log('Workflow picker keyboard and narrow layout passed on desktop and phone.');

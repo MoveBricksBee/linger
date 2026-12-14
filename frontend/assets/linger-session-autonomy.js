@@ -9,10 +9,10 @@
   const utf8 = new TextEncoder();
   let owner, ctx = {}, current, schedules = [], scope = '', identity = '', loginRequired = false;
   let panel, form, field, hint, formError, submit, madeFor, row, label, icon, brief, reader, body, steps, details, goalText, fullGoal, summary, planStep, controls, actionError, legacy;
-  let opened = false, expanded = false, busy = false, pendingCheck = false, connected = navigator.onLine;
-  let freshness = 'syncing', capability, capabilityTicket = 0, sessionTicket = 0, readTicket = 0;
+  let opened = false, openTicket = 0, expanded = false, busy = false, pendingCheck = false, connected = navigator.onLine;
+  let freshness = 'syncing', capability, capabilityTicket = 0, sessionTicket = 0, accountTicket = 0, readTicket = 0;
   let inFlight, lastSignal = '', stageBefore, editor = '', editorTarget, controlKey, onRegistered, intakeError = false;
-  let legacyScope, checkedLegacy;
+  let legacyScope, checkedLegacy, retryFocus, uncertainAction, historyJump;
 
   const node = (tag, className, text) => {
     const el = document.createElement(tag);
@@ -35,10 +35,11 @@
     if (!owner || owner.signal?.aborted) return Promise.reject(Error('offline'));
     return owner.request(payload);
   }
-  async function timedRequest(payload) {
+  const timedRequest = payload => withDeadline(() => request(payload));
+  async function withDeadline(run) {
     let timer;
     try {
-      return await Promise.race([request(payload), new Promise((_, reject) => {
+      return await Promise.race([run(), new Promise((_, reject) => {
         timer = setTimeout(() => reject(Error('response_timeout')), 12_000);
       })]);
     } finally { clearTimeout(timer); }
@@ -86,6 +87,20 @@
     return excess > 0 ? '超出 ' + excess + ' 字节，请删减后提交。' : '';
   };
 
+  function budgetIncrease(goal) {
+    const maxRounds = Math.min(goal.max_rounds + 100, 10_000);
+    const maxActive = Math.min(goal.max_active_ms + 86_400_000, 31_536_000_000);
+    const rounds = maxRounds - goal.max_rounds;
+    const hours = (maxActive - goal.max_active_ms) / 3_600_000;
+    if (rounds <= 0 && hours <= 0) return null;
+    let label = rounds > 0 ? '增加 ' + rounds + ' 轮' : '';
+    if (hours > 0) {
+      label += Number.isInteger(hours) ? (label ? '和 ' : '增加 ') + hours + ' 小时' :
+        (label ? '并' : '') + '延长有效执行时间';
+    }
+    return { label, action: { action: 'raise_budget', max_rounds: maxRounds, max_active_ms: maxActive } };
+  }
+
   function model(view) {
     const g = view.goal, run = view.runtime || {};
     const report = view.report?.requirementRevision === g.requirement_revision ? view.report : null;
@@ -98,6 +113,7 @@
     if (g.phase === 'quiescing' && run.finalizeSent && !run.stopRequested) stage = 2;
     const repairing = g.phase === 'repair' && (run.repairReason || run.verificationResult?.status === 'failed');
     const stopping = run.stopRequested && !run.pauseAfterQuiesce && g.mode === 'off';
+    const budget = !stopping && g.phase === 'budget_exhausted' ? budgetIncrease(g) : null;
     const waiting = g.phase === 'waiting_quota' || g.phase === 'waiting_resource';
     const manualPrep = !!run.manualPreparation && run.manualPreparationRevision !== g.requirement_revision;
     if (manualPrep) stage = 0;
@@ -111,7 +127,7 @@
     } else if (stopping) {
       status = '正在停止'; note = run.message || '等待当前操作结束'; tone = 'rest'; glyph = '■';
     } else if (g.phase === 'budget_exhausted') {
-      status = '已达到任务上限'; note = '可增加轮次和有效执行时间'; tone = 'wait'; glyph = 'Ⅱ';
+      status = '已达到任务上限'; note = budget ? '可' + budget.label : '预算已达可配置上限，无法再增加'; tone = 'wait'; glyph = 'Ⅱ';
     } else if (g.phase === 'needs_input') {
       status = run.hostFailure ? '执行失败' : '需要你处理'; note = run.message || '请查看原会话'; tone = run.hostFailure ? 'error' : 'wait'; glyph = '!';
     } else if (g.phase === 'paused' || (g.mode !== 'unattended' && ['ready', 'attaching'].includes(g.phase))) {
@@ -134,7 +150,7 @@
       status = repairing ? '检查发现问题，正在修复' : '执行中';
       note = repairing ? (run.repairReason || run.message) : report?.summary || '正在执行目标';
     }
-    return { stage, status, note: note || '', tone, glyph, waiting, stopping, manualPrep };
+    return { stage, status, note: note || '', tone, glyph, waiting, stopping, manualPrep, budget };
   }
 
   function mount() {
@@ -191,10 +207,12 @@
     planStep = node('p', 'lsa-plan-step');
     summary = node('p', 'lsa-summary');
     controls = node('div', 'lsa-controls');
-    actionError = node('p', 'lsa-error'); actionError.setAttribute('role', 'status');
+    actionError = node('p', 'lsa-error lsa-action-status');
+    actionError.setAttribute('role', 'status'); actionError.setAttribute('aria-atomic', 'true');
     legacy = node('div', 'lsa-legacy');
-    details.append(goalText, fullGoal, steps, planStep, summary, controls, legacy, actionError);
-    clip.append(details); body.append(clip); row.append(disclosure, reader, body); header.after(row);
+    details.append(goalText, fullGoal, steps, planStep, summary, controls, legacy);
+    // Keep operation feedback visible when the evidence pane is scrolled.
+    clip.append(actionError, details); body.append(clip); row.append(disclosure, reader, body); header.after(row);
 
     panel = node('section', 'lsa-panel'); panel.id = 'linger-session-autonomy'; panel.hidden = !opened;
     form = node('form', 'lsa-form');
@@ -233,6 +251,7 @@
   function showExpanded(next, focus = false) {
     if (!row || row.hidden) return false;
     expanded = next;
+    if (!next) { retryFocus = null; clearHistoryJump(); }
     const button = row.querySelector('.lsa-disclosure');
     button.setAttribute('aria-expanded', String(next));
     body.inert = !next;
@@ -307,12 +326,13 @@
   function paintControls(m) {
     const view = current, g = view?.goal, run = view?.runtime || {};
     const signature = JSON.stringify([g?.id, g?.control_revision, g?.phase, g?.mode, m.status, m.stopping,
-      m.manualPrep, editor, view?.unresolvedDeliveries, view?.result, busy, freshness, schedules]);
+      m.manualPrep, m.budget, editor, view?.unresolvedDeliveries, view?.result, run.acceptedArtifactHash, busy, freshness, schedules]);
     if (signature === controlKey) return;
     controlKey = signature;
     const focused = controls.contains(document.activeElement) || legacy.contains(document.activeElement)
       ? document.activeElement : null;
     const focusKey = focused?.dataset.control || focused?.dataset.field;
+    const focusRevision = focused?.dataset.controlRevision;
     const selection = focused?.matches('textarea') ? [focused.selectionStart, focused.selectionEnd] : null;
     controls.replaceChildren(); legacy.replaceChildren();
     const writable = freshness === 'current' && !busy;
@@ -323,9 +343,18 @@
       return btn;
     };
     const restoreControlFocus = () => {
+      if (writable && retryFocus) {
+        const { key, payload } = retryFocus;
+        retryFocus = null;
+        if (expanded && sameActionTarget(payload, view, schedules) && document.activeElement === row.querySelector('.lsa-disclosure')) {
+          const retry = row.querySelector('[data-control="' + CSS.escape(key) + '"]:not(:disabled)');
+          if (retry) { retry.focus(); return; }
+        }
+      }
       if (!focusKey) return;
       const match = [...controls.querySelectorAll('[data-control], [data-field]'), ...legacy.querySelectorAll('[data-control]')]
-        .find(el => (el.dataset.control || el.dataset.field) === focusKey && !el.disabled);
+        .find(el => (el.dataset.control || el.dataset.field) === focusKey &&
+          el.dataset.controlRevision === focusRevision && !el.disabled);
       if (match) {
         match.focus({ preventScroll: true });
         if (selection && match.matches('textarea')) match.setSelectionRange(...selection);
@@ -334,17 +363,27 @@
     for (const schedule of schedules) {
       const item = node('div', 'lsa-schedule');
       item.append(node('span', '', schedule.title + (schedule.nextRunAtMs != null ? ' · ' + new Date(schedule.nextRunAtMs).toLocaleString() : '')));
-      action('停用定时任务', () => disableSchedule(schedule), 'disable_schedule:' + schedule.id, true, item);
+      const disable = action('停用定时任务', () => disableSchedule(schedule), 'disable_schedule:' + schedule.id, true, item);
+      disable.dataset.controlRevision = String(schedule.revision);
+      disable.setAttribute('aria-label', '停用定时任务：' + schedule.title);
       legacy.append(item);
     }
-    if (!g) { restoreControlFocus(); return; }
+    const openNewGoal = () => ctx.openGoal ? ctx.openGoal() : open();
+    if (!g) {
+      if (schedules.length && identity && !loginRequired) action('创建目标', openNewGoal, 'new_goal', true);
+      restoreControlFocus();
+      return;
+    }
     const change = (title, actionValue, write = true) => action(title, () => sendControl(view, actionValue), actionValue.action, write);
-    const editing = name => {
+    const editing = (name, focusSelector) => {
       editor = name;
       editorTarget = name ? decisionTarget(view, name) : null;
       setText(actionError, '');
       paint();
-      (controls.querySelector('textarea') || controls.querySelector('button'))?.focus();
+      // Several controls can remain visible together (e.g. pending delivery
+      // evidence and a goal amendment). Never guess by DOM order.
+      const target = controls.querySelector(focusSelector || '[data-field="' + CSS.escape(name) + '"]');
+      (target || row.querySelector('.lsa-disclosure')).focus();
     };
     const unresolved = view.unresolvedDeliveries || [];
     if (unresolved.length) {
@@ -360,7 +399,7 @@
         action(text + (m.stopping ? '停止' : '暂停'), () => {
           if (!field.field.value.trim()) { setText(actionError, '填写核对依据后再提交。'); field.field.focus(); return; }
           sendDecision(view, 'reconcile', { action: 'reconcile', deliveryId: delivery.deliveryId, accepted, evidence: field.field.value.trim() });
-        }, 'reconcile', true);
+        }, 'reconcile:' + delivery.deliveryId + ':' + (accepted ? 'delivered' : 'not_delivered'), true);
       }
     } else if (m.manualPrep && g.phase === 'needs_input' && !m.stopping) {
       if (g.mode === 'unattended') change('暂停', { action: 'pause' });
@@ -373,15 +412,14 @@
           if (!field.field.value.trim()) { setText(actionError, '填写实际核对结果后再提交。'); field.field.focus(); return; }
           sendControl(view, { action: 'confirm_preparation', evidence: field.field.value.trim() }, 'prepare');
         }, 'confirm_preparation', true);
-        action('返回', () => editing(''), 'return');
+        action('返回', () => editing('', '[data-control=preparation]'), 'cancel_preparation');
       }
     } else if (!m.stopping && g.phase === 'needs_input') {
       if (run.threadStartRequested && g.thread_id?.startsWith('local:')) action('查看原会话', () => showExpanded(false, true), 'conversation');
       change('核对并继续', { action: 'resume' });
       if (run.verificationDirectory) change('重新检查结果', { action: 'recheck' });
     } else if (g.phase === 'budget_exhausted') {
-      change('增加 100 轮和 24 小时', { action: 'raise_budget', max_rounds: Math.min(g.max_rounds + 100, 10_000),
-        max_active_ms: Math.min(g.max_active_ms + 86_400_000, 31_536_000_000) });
+      if (m.budget) change(m.budget.label, m.budget.action);
     } else if (!m.stopping && !terminal(g) && !['awaiting_acceptance', 'quiescing', 'reconciling'].includes(g.phase)) {
       change(g.mode === 'unattended' ? '暂停' : '继续', { action: g.mode === 'unattended' ? 'pause' : 'resume' });
     }
@@ -390,20 +428,36 @@
       const hash = result.artifactHash || run.acceptedArtifactHash;
       const resolved = result.messageId || result.links?.length;
       if (resolved) {
-        const openResult = action('查看结果', () => result.links?.length > 1 ? editing('results') : viewResult(result), 'result');
+        const openResult = action('查看结果', () => result.links?.length > 1 ?
+          editing('results', '[data-control^="artifact:"], [data-control=close_results]') : viewResult(result), 'result');
         openResult.classList.add('lsa-primary');
         if (editor === 'results') {
           for (const [index, href] of result.links.entries()) {
             const ref = window.lingerArtifacts?.reference(href);
-            if (ref) action(result.paths?.[index] || ref.name, () => window.lingerArtifacts.preview(ref, document.activeElement), 'artifact');
+            if (ref) {
+              const name = result.paths?.[index] || ref.name;
+              action(name, () => window.lingerArtifacts.preview(ref, document.activeElement),
+                'artifact:' + JSON.stringify([name, href]));
+            }
           }
-          action('返回', () => editing(''), 'return');
+          action('返回', () => editing('', '[data-control=result]'), 'close_results');
         }
       } else {
         controls.append(node('p', 'lsa-control-note', (result.summary && result.summary !== m.note ? result.summary + '\n' : '') + '无可跳转的交付记录'));
       }
       if (g.phase === 'awaiting_acceptance' && hash) {
-        change('确认完成', { action: 'accept', artifact_hash: hash });
+        if (editor === 'accept') {
+          const note = node('p', 'lsa-control-note', '确认前请核对当前交付。确认后此目标会标记为完成。');
+          note.id = 'linger-goal-accept-note';
+          controls.append(note);
+          const confirm = action('确认完成此版本', () => sendControl(view, { action: 'accept', artifact_hash: hash }),
+            'submit_accept', true);
+          const cancel = action('返回', () => editing('', '[data-control=accept]:not(:disabled)'), 'cancel_accept');
+          confirm.setAttribute('aria-describedby', note.id);
+          cancel.setAttribute('aria-describedby', note.id);
+        } else {
+          action('确认完成', () => editing('accept', '[data-control=cancel_accept]'), 'accept', true);
+        }
         if (editor !== 'repair') action('退回修复', () => editing('repair'), 'return_for_repair', true);
         else {
           const field = editingField(view, 'repair', '未通过的检查项和现象', '例如：手机键盘仍遮住搜索按钮');
@@ -412,12 +466,12 @@
             if (!field.field.value.trim()) { setText(actionError, '填写未通过的检查项和现象。'); field.field.focus(); return; }
             sendControl(view, { action: 'return_for_repair', artifact_hash: hash, reason: field.field.value.trim() }, 'repair');
           }, 'submit_repair', true);
-          action('返回', () => editing(''), 'return');
+          action('返回', () => editing('', '[data-control=return_for_repair]:not(:disabled)'), 'cancel_repair');
         }
       }
     }
     if (terminal(g)) {
-      action('创建下一个目标', () => ctx.openGoal ? ctx.openGoal() : open(), 'new_goal', true);
+      action('创建下一个目标', openNewGoal, 'new_goal', true);
     } else if (!m.stopping) {
       if (editor === 'amend') {
         const field = editingField(view, 'amend', '补充要求', '写下要补充的内容');
@@ -432,16 +486,21 @@
           if (error) { setText(validation, error); field.field.focus(); return; }
           sendControl(view, { action: 'amend', requirement: full() }, 'amend');
         }, 'submit_amend', true);
-        action('返回', () => editing(''), 'return');
+        action('返回', () => editing('', '[data-control=amend]:not(:disabled)'), 'cancel_amend');
       } else {
         action('补充要求', () => editing('amend'), 'amend', true);
       }
       if (editor === 'stop') {
-        controls.append(node('p', 'lsa-control-note', '确认后将收束当前操作并停止这个目标。已保存的进展和记录仍可查看。'));
-        change('确认停止', { action: 'stop' }).classList.add('lsa-danger');
-        action('返回', () => editing(''), 'return');
+        const note = node('p', 'lsa-control-note', '确认后将收束当前操作并停止这个目标。已保存的进展和记录仍可查看。');
+        note.id = 'linger-goal-stop-note';
+        controls.append(note);
+        const confirm = change('确认停止', { action: 'stop' });
+        confirm.classList.add('lsa-danger');
+        confirm.setAttribute('aria-describedby', note.id);
+        const cancel = action('返回', () => editing('', '[data-control=stop_prompt]:not(:disabled)'), 'cancel_stop');
+        cancel.setAttribute('aria-describedby', note.id);
       } else {
-        action('停止任务', () => editing('stop'), 'stop_prompt', true);
+        action('停止任务', () => editing('stop', '[data-control=cancel_stop]'), 'stop_prompt', true);
       }
     }
     restoreControlFocus();
@@ -453,6 +512,10 @@
     if (kind === 'repair' || kind === 'accept') {
       version.push(g.phase, view.result?.artifactHash || view.runtime?.acceptedArtifactHash || '');
     }
+    if (kind === 'results') {
+      version.push(g.phase, view.result?.artifactHash || view.runtime?.acceptedArtifactHash || '',
+        view.result?.links || [], view.result?.paths || []);
+    }
     if (kind === 'reconcile') version.push(view.unresolvedDeliveries?.[0]?.deliveryId || '');
     return JSON.stringify(version);
   }
@@ -463,6 +526,7 @@
     const draft = decisionDraft(view, kind), latest = latestDraft(view, kind);
     field.rows = 2;
     field.dataset.field = kind;
+    field.readOnly = busy;
     field.placeholder = placeholder;
     field.value = read(draft) || '';
     field.addEventListener('input', () => {
@@ -476,13 +540,42 @@
     }
     return { label, field };
   }
+  const loadingHistory = '正在加载交付消息…';
+  function clearHistoryJump() {
+    if (historyJump && actionError.textContent === loadingHistory) {
+      delete actionError.dataset.pending;
+      setText(actionError, '');
+    }
+    historyJump = null;
+  }
   async function jump(id) {
     const ticket = sessionTicket, account = identity;
     const selector = '[' + (desktop ? 'data-linger-message-id' : 'data-msg-id') + '="' + CSS.escape(id) + '"]';
     let message = document.querySelector(selector);
     if (!message && owner?.loadHistory) {
-      await owner.loadHistory(ctx.sessionId);
+      if (historyJump?.id === id && historyJump.ticket === ticket && historyJump.account === account) return;
+      clearHistoryJump();
+      const attempt = { id, ticket, account };
+      historyJump = attempt;
+      if (!busy) {
+        actionError.dataset.pending = 'true';
+        setText(actionError, loadingHistory);
+      }
+      let error;
+      try { await withDeadline(() => owner.loadHistory(ctx.sessionId)); }
+      catch (failure) { error = failure; }
+      if (historyJump !== attempt) return;
+      const showStatus = actionError.textContent === loadingHistory;
+      clearHistoryJump();
+      if (ticket !== sessionTicket || account !== identity || !expanded) return;
+      if (current?.result?.messageId !== id && !current?.unresolvedDeliveries?.some(item => item.messageId === id)) return;
+      if (error) {
+        if (showStatus) setText(actionError, error?.message === 'response_timeout' ?
+          '加载交付消息超时，可重试或在原会话核对。' : '暂时无法加载交付消息，可重试或在原会话核对。');
+        return;
+      }
       message = document.querySelector(selector);
+      if (!message && !showStatus) return;
     }
     if (ticket !== sessionTicket || account !== identity) return;
     if (!message) { setText(actionError, '暂时找不到交付消息，可在原会话核对。'); return; }
@@ -499,21 +592,41 @@
     setText(actionError, '暂时无法打开交付物。');
   }
 
-  function project(data) {
+  function sameActionTarget(payload, view, rows) {
+    if (payload.action === 'control_schedule') {
+      return rows.some(item => item.id === payload.scheduleId && item.revision === payload.expectedRevision);
+    }
+    const goal = view?.goal;
+    if (goal?.id !== payload.goalId || goal.control_revision !== payload.expectedRevision) return false;
+    if (payload.action === 'reconcile') return view.unresolvedDeliveries?.[0]?.deliveryId === payload.deliveryId;
+    if (['accept', 'return_for_repair'].includes(payload.control?.action)) {
+      return goal.phase === 'awaiting_acceptance' &&
+        (view.result?.artifactHash || view.runtime?.acceptedArtifactHash) === payload.control.artifact_hash;
+    }
+    return true;
+  }
+
+  function project(data, { includeSchedules = true } = {}) {
     const next = [...(data.goals || [])].reverse().find(view => view.sessionId === ctx.sessionId);
     const cursor = data.executionClient === 'cursor' || next?.goal.account_id === 'cursor-local';
     const nextIdentity = data.available && (cursor || data.accountStatus !== 'signed_out') ? (cursor ? 'cursor-local' : data.accountScope || '') : '';
     const changedIdentity = identity !== nextIdentity;
     if (changedIdentity || next?.goal.id !== current?.goal.id) {
-      expanded = false; editor = ''; editorTarget = null; controlKey = ''; stageBefore = null;
+      expanded = false; retryFocus = null; uncertainAction = null; clearHistoryJump(); editor = ''; editorTarget = null; controlKey = ''; stageBefore = null;
       row?.querySelector('.lsa-disclosure')?.setAttribute('aria-expanded', 'false');
       if (row) row.dataset.expanded = 'false';
       if (body) body.inert = true;
-      if (actionError) setText(actionError, '');
+      if (actionError) { delete actionError.dataset.pending; setText(actionError, ''); }
       fullGoal?.setAttribute('aria-expanded', 'false');
       if (fullGoal) setText(fullGoal, '查看完整目标');
     }
-    if (changedIdentity) { busy = false; pendingCheck = false; intakeError = false; }
+    if (changedIdentity) {
+      busy = false; pendingCheck = false; intakeError = false;
+      // An account may switch away and then back before an old reply arrives.
+      // Matching the account string again does not revive that request.
+      accountTicket++; checkedLegacy = null;
+      capability = null; capabilityTicket++;
+    }
     identity = nextIdentity;
     scope = nextIdentity;
     legacyScope = data.legacyAccountScope;
@@ -523,15 +636,28 @@
       if (current.goal.requirement_revision === next.goal.requirement_revision && current.report &&
           Number(next.report?.sequence || 0) < Number(current.report.sequence)) next.report = current.report;
     }
-    if (editorTarget && ['repair', 'amend', 'prepare', 'stop', 'results'].includes(editor) && editorTarget !== decisionTarget(next, editor)) {
-      const text = editor === 'repair' || editor === 'results' ? '交付版本已变化。草稿已保留，请查看最新结果。' :
+    const scopedSchedules = includeSchedules ? data.schedules || [] : changedIdentity ? [] : schedules;
+    if (uncertainAction && !sameActionTarget(uncertainAction.payload, next, scopedSchedules)) {
+      // The current state invalidates the retry target but does not prove
+      // which device acted. Keep the stored request and evidence untouched.
+      if (actionError.textContent === uncertainAction.text) setText(actionError, '');
+      uncertainAction = null;
+    }
+    if (editorTarget && ['accept', 'repair', 'amend', 'prepare', 'stop', 'results'].includes(editor) && editorTarget !== decisionTarget(next, editor)) {
+      const text = editor === 'accept' ? '交付版本已变化。请核对最新结果后重新确认。' :
+        editor === 'results' ? '交付版本已变化。请重新打开最新结果。' :
+        editor === 'repair' ? '交付版本已变化。草稿已保留，请查看最新结果。' :
         '任务状态已变化。草稿已保留，请核对后重新操作。';
       editor = ''; editorTarget = null;
       setText(actionError, text);
     }
-    current = next; schedules = data.schedules || [];
-    if (changedIdentity) restoreDraft();
-    if (desktop) window.dispatchEvent(new CustomEvent('linger-session-autonomy-state', { detail: data }));
+    current = next;
+    schedules = scopedSchedules;
+    if (changedIdentity) {
+      restoreDraft();
+      preflight();
+    }
+    if (desktop) window.dispatchEvent(new CustomEvent('linger-session-autonomy-state', { detail: { ...data, schedules } }));
     return true;
   }
   async function refresh() {
@@ -556,15 +682,17 @@
     return inFlight;
   }
   async function preflight() {
-    if (!ctx.sessionId || !opened || !connected) return;
+    if (!ctx.sessionId || !opened || !connected || !identity) return;
     const token = ++capabilityTicket;
-    const session = ctx.sessionId;
+    const session = ctx.sessionId, account = identity;
+    const current = () => token === capabilityTicket && account === identity && opened && connected;
     try {
       const next = await timedRequest({ action: 'preflight', sessionId: session });
-      if (token !== capabilityTicket || next.sessionId !== session) return;
+      if (!current() || next.sessionId !== session) return;
       capability = next;
     } catch {
-      if (token === capabilityTicket) capability = { mode: 'inspection_pending' };
+      if (!current()) return;
+      capability = { mode: 'inspection_pending' };
     }
     paintForm();
   }
@@ -574,10 +702,10 @@
     ctx = next;
     sessionTicket++; readTicket++; capabilityTicket++; inFlight = null;
     current = null; schedules = []; scope = ''; identity = ''; loginRequired = false;
-    capability = null; lastSignal = ''; controlKey = ''; freshness = 'syncing';
-    busy = false; pendingCheck = false; intakeError = false; editor = ''; editorTarget = null; stageBefore = null;
+    capability = null; lastSignal = ''; controlKey = ''; freshness = connected ? 'syncing' : 'offline';
+    busy = false; pendingCheck = false; intakeError = false; uncertainAction = null; editor = ''; editorTarget = null; stageBefore = null;
     legacyScope = checkedLegacy = null;
-    if (row) { showExpanded(false); setText(actionError, ''); }
+    if (row) { showExpanded(false); delete actionError.dataset.pending; setText(actionError, ''); }
     expanded = false;
     if (row) {
       row.dataset.expanded = 'false';
@@ -590,27 +718,39 @@
   function setConnected(value) {
     if (connected === value) return;
     connected = value;
-    readTicket++; inFlight = null;
+    readTicket++; capabilityTicket++; inFlight = null;
+    capability = null;
     freshness = value ? 'syncing' : 'offline';
     paint();
-    if (value) refresh();
+    if (value) {
+      refresh();
+      // A goal sheet may have opened offline or lost a capability request.
+      // Refreshing the goal alone cannot enable its registration controls.
+      preflight();
+    }
   }
   async function open(options = {}) {
     mount();
     if (!panel) return;
+    const attempt = ++openTicket;
+    const stillOpen = () => opened && attempt === openTicket;
     opened = true; onRegistered = options.onRegistered;
     if (!ctx.sessionId) {
+      const contextTicket = sessionTicket;
       const next = owner?.context?.() || (desktop ? await window.__TAURI_INTERNALS__.invoke('dev_team_conversation_context') : {});
-      if (opened) setContext(next);
+      if (!stillOpen() || contextTicket !== sessionTicket) return;
+      setContext(next);
     }
-    if (!opened) return;
+    const contextTicket = sessionTicket;
+    const stillCurrent = () => stillOpen() && contextTicket === sessionTicket;
     restoreDraft(); paintForm();
     await Promise.all([refresh(), preflight()]);
+    if (!stillCurrent()) return;
     await recoverLegacyRegistration();
-    if (opened && options.focus !== false) field.focus();
+    if (stillCurrent() && options.focus !== false) field.focus();
   }
   function close() {
-    opened = false; capability = null; capabilityTicket++; paintForm();
+    opened = false; openTicket++; capability = null; capabilityTicket++; paintForm();
   }
   function bindPhone(nextOwner) {
     if (desktop) return;
@@ -636,14 +776,24 @@
     });
     if (!source) return;
     const { pending, name, storage } = source, account = identity, ticket = sessionTicket, oldOwner = owner;
+    const accountVersion = accountTicket;
+    const currentScope = () => ticket === sessionTicket && accountVersion === accountTicket &&
+      account === identity && oldOwner === owner;
     const attempt = JSON.stringify([name, pending.operationId, account]);
     if (checkedLegacy === attempt) return;
     checkedLegacy = attempt;
-    const active = () => ticket === sessionTicket && account === identity && oldOwner === owner && (opened || current) && !busy && !read(key('registration'));
+    const active = () => currentScope() && (opened || current) && !busy && !read(key('registration'));
     try {
       const checked = await timedRequest({ action: 'registration', sessionId: pending.sessionId,
         operationId: pending.operationId, accountScope: account });
-      if (!active() || !checked.available || checked.accountScope !== account) return;
+      if (!active()) return;
+      if (!checked.available) {
+        // The receipt is still unverified. Let the next successful status
+        // refresh retry this lookup without sending the saved enrollment.
+        if (checkedLegacy === attempt) checkedLegacy = null;
+        return;
+      }
+      if (checked.accountScope !== account) return;
       if (checked.registrationGoalId) {
         remember(name, null, storage);
         project(checked); paint();
@@ -657,7 +807,7 @@
         return;
       }
     } catch {
-      if (checkedLegacy === attempt) checkedLegacy = null;
+      if (currentScope() && checkedLegacy === attempt) checkedLegacy = null;
       return;
     }
     if (active() && !field.value) setText(formError, '旧版登记尚无法核实原账号，原记录已保留。');
@@ -665,8 +815,9 @@
 
   async function register() {
     if (!opened || !ctx.sessionId || submit.disabled || busy || pendingCheck) return;
-    const ticket = sessionTicket, account = identity, oldOwner = owner;
-    const alive = () => ticket === sessionTicket && account === identity && oldOwner === owner;
+    const ticket = sessionTicket, account = identity, accountVersion = accountTicket, oldOwner = owner;
+    const alive = () => ticket === sessionTicket && accountVersion === accountTicket &&
+      account === identity && oldOwner === owner;
     const record = key('registration'), draft = key('draft');
     let payload = read(record);
     const text = payload?.requirement || field.value.trim();
@@ -723,8 +874,12 @@
     const opKey = key('decision.' + kind + '.' + target);
     const stored = read(opKey);
     const payload = stored && stored.signature === JSON.stringify(request) ? stored.payload : { ...request, operationId: operationId() };
-    remember(opKey, { signature: JSON.stringify(request), payload });
-    mutate(payload, { opKey, draft: decisionDraft(view, kind), latest: latestDraft(view, kind) });
+    if (!remember(opKey, { signature: JSON.stringify(request), payload })) {
+      setText(actionError, '当前浏览器无法保存任务操作，未发送请求。');
+      return;
+    }
+    const draft = decisionDraft(view, kind);
+    mutate(payload, { opKey, draft, draftValue: read(draft), latest: latestDraft(view, kind) });
   }
   function disableSchedule(schedule) {
     if (busy || !connected || freshness !== 'current' || !identity) return;
@@ -743,9 +898,21 @@
   }
   async function mutate(payload, saved) {
     if (busy || !connected || freshness !== 'current') return;
-    const ticket = sessionTicket, account = identity;
-    const alive = () => ticket === sessionTicket && account === identity;
-    busy = true; setText(actionError, ''); paint();
+    const ticket = sessionTicket, account = identity, accountVersion = accountTicket;
+    const alive = () => ticket === sessionTicket && accountVersion === accountTicket && account === identity;
+    const forgetOperation = () => {
+      if (!saved) return;
+      const record = read(saved.opKey);
+      if ((saved.schedule ? record : record?.payload?.operationId) === payload.operationId) {
+        remember(saved.opKey, null);
+      }
+    };
+    const active = document.activeElement;
+    const buttonKey = (controls.contains(active) || legacy.contains(active)) && active.dataset.control;
+    retryFocus = null; uncertainAction = null;
+    busy = true; actionError.dataset.pending = 'true';
+    setText(actionError, saved?.schedule ? '正在停用定时任务…' : '正在提交操作…');
+    paint();
     try {
       const data = await timedRequest(payload);
       if (!alive()) return;
@@ -758,21 +925,45 @@
         // This reply lists all schedules for the account, not just the shown
         // session. Apply only the acknowledged change to our current scope.
         schedules = schedules.filter(value => value.id !== receipt.id || Number(value.revision) > revision);
+      } else {
+        const confirmed = data?.available && Array.isArray(data.goals)
+          ? data.goals.find(view => view.sessionId === ctx.sessionId && view.goal?.id === payload.goalId) : null;
+        const responseScope = confirmed?.goal.account_id === 'cursor-local' ? 'cursor-local' : data?.accountScope;
+        const revision = Number(confirmed?.goal.control_revision);
+        if (responseScope !== account || !Number.isSafeInteger(revision) || revision <= payload.expectedRevision) {
+          throw Error('decision_not_confirmed');
+        }
       }
-      if (saved) {
-        remember(saved.opKey, null);
-        if (saved.draft) remember(saved.draft, null);
+      forgetOperation();
+      // The receipt covers only the evidence captured before sending. Do
+      // not delete a newer draft that another view saved during the wait.
+      if (saved?.draft && read(saved.draft) === saved.draftValue) {
+        remember(saved.draft, null);
         if (saved.latest && read(saved.latest) === saved.draft) remember(saved.latest, null);
       }
       if (!saved?.schedule) { editor = ''; editorTarget = null; }
-      if (data?.available) project(data);
+      setText(actionError, '');
+      // A control snapshot is account-wide. Only status/registration reads
+      // for this session replace its schedule list.
+      if (data?.available) project(data, { includeSchedules: false });
     } catch (error) {
       if (!alive()) return;
-      if (definite(error) && saved) remember(saved.opKey, null);
-      setText(actionError, definite(error) ? errorText(error) : saved?.schedule ? '停用尚未确认，可重试核对。' : '操作尚未确认。草稿已保留，可重试核对。');
+      const rejected = definite(error);
+      if (rejected) forgetOperation();
+      const sameTarget = sameActionTarget(payload, current, schedules);
+      // Disabled controls moved focus to the disclosure. Give it back only
+      // if the user stayed there and the refreshed operation still matches.
+      if (sameTarget && buttonKey && expanded && document.activeElement === row.querySelector('.lsa-disclosure')) {
+        retryFocus = { key: buttonKey, payload };
+      }
+      const message = rejected ? errorText(error) : saved?.schedule ? '停用尚未确认，可重试核对。' :
+        '操作尚未确认。草稿已保留，可重试核对。';
+      if (!rejected && sameTarget) uncertainAction = { payload, text: message };
+      setText(actionError, rejected || sameTarget ? message : '');
+
     } finally {
       if (alive()) {
-        busy = false;
+        busy = false; delete actionError.dataset.pending;
         readTicket++; inFlight = null;
         freshness = connected ? 'syncing' : 'offline';
         paint(); refresh();
@@ -805,7 +996,8 @@
     if ((desktop || owner) && (!madeFor?.isConnected || !row?.isConnected || !panel?.isConnected)) mount();
   }).observe(document.documentElement, { childList: true, subtree: true });
   window.lingerSessionAutonomy = { open, close, refresh, bindPhone, setContext, setConnected,
-    reveal: () => !read(key('registration')) && !!current && !terminal(current.goal) && showExpanded(true, true) };
+    reveal: () => !read(key('registration')) && (schedules.length > 0 || !!current && !terminal(current.goal)) &&
+      showExpanded(true, true) };
   if (desktop) mount();
   else if (window.lingerSessionAutonomyPhoneBinding) bindPhone(window.lingerSessionAutonomyPhoneBinding);
 })();

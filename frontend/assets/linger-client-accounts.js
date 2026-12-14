@@ -665,7 +665,7 @@
       }
     }
 
-    async function detectCurrent() {
+    async function detectCurrent(canRetry = true) {
       if (!detectButton || !detectionSupported || !snapshot || !alive() ||
           pending || draft || observedLogin || detecting) return;
       detectionQueued = false;
@@ -673,13 +673,23 @@
       const version = detectionVersion;
       const revision = snapshot.revision;
       const fresh = () => alive() && detectionVersion === version;
+      let refreshAndRetry = false;
+      const clearLoginBadge = () => {
+        if (!codex() && snapshot && detectedId != null) {
+          detectedId = null;
+          display(snapshot);
+        }
+      };
       detecting = true;
       setPending(false);
       detectStatus.textContent = "正在检测当前登录账号…";
       try {
         const result = await requestClient({ action: "detectCurrent", revision });
         if (!fresh()) return;
-        if (snapshot?.revision !== revision || pending || draft || observedLogin) {
+        if (pending || draft || observedLogin) return;
+        if (snapshot?.revision !== revision || result.revision !== revision) {
+          clearLoginBadge();
+          refreshAndRetry = canRetry;
           detectStatus.textContent = "账号状态已变化，请重新检测。";
           return;
         }
@@ -706,13 +716,20 @@
       } catch (err) {
         if (fresh()) {
           const message = String(err?.message || err);
+          if (!draft && !pending) clearLoginBadge();
           detectStatus.textContent = message;
-          if (message.includes("账号列表已改变")) await run({ action: "list" }, true);
+          refreshAndRetry = canRetry && message.includes("账号列表已改变");
         }
       } finally {
         if (fresh()) {
           detecting = false;
           setPending(pending);
+          if (refreshAndRetry && !draft && !pending && !observedLogin) {
+            // An expired result must not be registered. Re-read once and probe
+            // again using the new revision, never carrying a candidate forward.
+            await run({ action: "list" }, true);
+            if (fresh() && !readFailed) await detectCurrent(false);
+          }
         }
       }
     }

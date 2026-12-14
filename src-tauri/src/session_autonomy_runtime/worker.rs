@@ -9,6 +9,15 @@ fn phase(state: &Runtime, g: &Goal, next: Phase) -> Result<Goal> {
 fn save(state: &Runtime, g: &Goal, s: &ExecutionState) -> Result<()> {
     state.with_repo(|r| r.save_runtime(&g.id, g.generation, s))
 }
+/// Local state must be durable before the intent becomes indistinguishable
+/// from an externally dispatched operation. The repository still fences the
+/// generation and writer claim when it marks the intent as Sending.
+fn save_before_send(state: &Runtime, g: &Goal, s: &ExecutionState, delivery: &str) -> Result<()> {
+    save(state, g, s)?;
+    state.with_repo(|r| r.mark_sending(delivery))?;
+    Ok(())
+}
+
 fn note(
     state: &Runtime,
     g: &Goal,
@@ -323,27 +332,8 @@ fn tick(app: &AppHandle, id: &str, generation: u64) -> Result<()> {
             s.owner_token.clear();
             s.last_accounted_at_ms = 0;
             if s.stop_requested {
-                s.stop_requested = false;
-                save(&state, &g, &s)?;
-                if g.phase != Phase::BudgetExhausted {
-                    phase(
-                        &state,
-                        &g,
-                        if s.attention_after_quiesce {
-                            Phase::NeedsInput
-                        } else if s.pause_after_quiesce {
-                            Phase::Paused
-                        } else {
-                            Phase::Cancelled
-                        },
-                    )?;
-                    s.pause_after_quiesce = false;
-                    if s.attention_after_quiesce {
-                        s.message = s.attention_reason.clone();
-                        s.attention_after_quiesce = false;
-                    }
-                    save(&state, &g, &s)?;
-                }
+                state.with_repo(|r| r.finish_drained_stop(id, g.generation, &s))?;
+                crate::bridge::request_state_push();
                 return Ok(());
             }
             if g.mode != Mode::Unattended {
@@ -361,11 +351,8 @@ fn tick(app: &AppHandle, id: &str, generation: u64) -> Result<()> {
     if g.mode != Mode::Unattended {
         if s.stop_requested && !state.with_repo(|r|r.intents_for(id))?.iter().any(|i|matches!(i.state,DeliveryState::Sending|DeliveryState::Unknown)) {
             finish_accepted(&state,id)?;
-            let next=if s.pause_after_quiesce{Phase::Paused}else{Phase::Cancelled};
-            s.stop_requested=false;
-            s.pause_after_quiesce=false;
-            save(&state,&g,&s)?;
-            phase(&state,&g,next)?;
+            state.with_repo(|r| r.finish_drained_stop(id, g.generation, &s))?;
+            crate::bridge::request_state_push();
             return Ok(());
         }
         return save(&state, &g, &s);
@@ -1563,7 +1550,6 @@ fn dispatch(
             &payload.to_string(),
         )
     })?;
-    state.with_repo(|r| r.mark_sending(&intent.delivery_id))?;
     s.last_dispatch_at_ms = now();
     s.last_progress_at_ms = now();
     s.last_accounted_at_ms = now();
@@ -1581,7 +1567,7 @@ fn dispatch(
     }
     state.with_repo(|r| r.set_global("recovery", &serde_json::to_value(&*gate).unwrap()))?;
     drop(gate);
-    save(&state, g, s)?;
+    save_before_send(&state, g, s, &intent.delivery_id)?;
     let result = if let Some(request) = request {
         let response = ControlResponse::new(g, ControlDirective::Continue, control_text);
         (|| {
@@ -1888,28 +1874,21 @@ fn verify(app: &AppHandle, g: &Goal, b: &Binding, s: &mut ExecutionState) -> Res
             phase(&state, g, Phase::Repair)?;
         }
         VerificationOutcome::NeedsInput { reason } => {
-            verify_outputs_present(Path::new(&b.workspace), &b.outputs)?;
-            s.accepted_artifact_hash =
-                snapshot_artifacts(Path::new(&b.workspace), &b.outputs)?.hash;
-            (s.result_paths, s.result_links) = crate::artifacts::publish_goal_outputs(
-                Path::new(&b.workspace), &b.outputs, &s.accepted_artifact_hash,
-            )?.into_iter().unzip();
-            note(
-                &state,
-                g,
-                s,
-                &format!("等待人工验收或原权限runner：{reason}"),
-                Some(
-                    if matches!(
-                        reason.as_str(),
-                        "manual_acceptance_required" | "native_permission_runner_required"
-                    ) {
-                        Phase::AwaitingAcceptance
-                    } else {
-                        Phase::NeedsInput
-                    },
-                ),
-            )?;
+            let next = prepare_manual_acceptance(s, &reason, || {
+                let workspace = Path::new(&b.workspace);
+                verify_outputs_present(workspace, &b.outputs)?;
+                let hash = snapshot_artifacts(workspace, &b.outputs)?.hash;
+                let (paths, links) = crate::artifacts::publish_goal_outputs(
+                    workspace, &b.outputs, &hash,
+                )?.into_iter().unzip();
+                Ok((hash, paths, links))
+            })?;
+            let message = if next == Phase::AwaitingAcceptance {
+                format!("等待人工验收或原权限runner：{reason}")
+            } else {
+                format!("验收受阻：{reason}")
+            };
+            note(&state, g, s, &message, Some(next))?;
         }
         VerificationOutcome::Stale { reason } => {
             note(
@@ -1923,6 +1902,26 @@ fn verify(app: &AppHandle, g: &Goal, b: &Binding, s: &mut ExecutionState) -> Res
     }
     crate::bridge::request_state_push();
     Ok(())
+}
+
+/// Only an explicitly requested manual acceptance can expose outputs.
+/// Other verifier blockers may mean files are missing or still being written.
+fn prepare_manual_acceptance(
+    state: &mut ExecutionState,
+    reason: &str,
+    publish: impl FnOnce() -> Result<(String, Vec<String>, Vec<String>)>,
+) -> Result<Phase> {
+    if !matches!(reason, "manual_acceptance_required" | "native_permission_runner_required") {
+        state.accepted_artifact_hash.clear();
+        state.result_paths.clear();
+        state.result_links.clear();
+        return Ok(Phase::NeedsInput);
+    }
+    let (hash, paths, links) = publish()?;
+    state.accepted_artifact_hash = hash;
+    state.result_paths = paths;
+    state.result_links = links;
+    Ok(Phase::AwaitingAcceptance)
 }
 
 /// Prepared is the sole crash state that may be automatically retried: no
@@ -2012,8 +2011,7 @@ fn replay_prepared(
     if i.work_round {
         s.bootstrap_sent = true;
     }
-    save(&state, g, s)?;
-    state.with_repo(|r| r.mark_sending(&i.delivery_id))?;
+    save_before_send(&state, g, s, &i.delivery_id)?;
     let result = if kind == "native" {
         let _internal = InternalGuard::enter();
         deliver_native(
@@ -2159,4 +2157,83 @@ pub(super) fn verification_drained(s: &ExecutionState) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod dispatch_durability_tests {
+    use super::*;
+
+    #[test]
+    fn failed_local_save_preserves_prepared_delivery_for_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Runtime::open(directory.path());
+        let goal = state.with_repo(|repo| {
+            let goal = Goal::new("goal", "account", "thread", "verify dispatch")?;
+            repo.create("create", &goal)?;
+            let goal = repo.set_mode(&goal.id, goal.control_revision, Mode::Unattended)?;
+            let goal = repo.transition(&goal.id, goal.generation, Phase::Ready)?;
+            repo.acquire(&goal.id, "lease", goal.generation, &[Resource::named("writer")?])?;
+            repo.prepare(&goal.id, goal.generation, "lease", "delivery", r#"{"kind":"native"}"#)?;
+            Ok(goal)
+        }).unwrap();
+        let runtime = ExecutionState { bootstrap_sent: true, ..Default::default() };
+        let db = rusqlite::Connection::open(directory.path().join("session_autonomy.db")).unwrap();
+        db.execute_batch("CREATE TRIGGER fixture_fail_save BEFORE INSERT ON runtime
+            BEGIN SELECT RAISE(ABORT,'fixture local save failed'); END;").unwrap();
+        assert!(save_before_send(&state, &goal, &runtime, "delivery").is_err());
+        drop(state);
+
+        let state = Runtime::open(directory.path());
+        state.with_repo(|repo| {
+            assert_eq!(repo.intents_for(&goal.id)?[0].state, DeliveryState::Prepared);
+            assert_eq!(repo.get(&goal.id)?.rounds_reserved, 1);
+            assert!(!repo.runtime(&goal.id)?.bootstrap_sent);
+            Ok(())
+        }).unwrap();
+        db.execute_batch("DROP TRIGGER fixture_fail_save").unwrap();
+        save_before_send(&state, &goal, &runtime, "delivery").unwrap();
+        state.with_repo(|repo| {
+            assert!(repo.runtime(&goal.id)?.bootstrap_sent);
+            assert_eq!(repo.intents_for(&goal.id)?[0].state, DeliveryState::Sending);
+            repo.settle("delivery", DeliveryState::Unknown)?;
+            assert_eq!(repo.get(&goal.id)?.rounds_reserved, 1);
+            Ok(())
+        }).unwrap();
+    }
+}
+
+
+#[cfg(test)]
+mod verification_result_tests {
+    use super::*;
+
+    #[test]
+    fn blocked_verifier_does_not_publish_outputs_or_mask_its_reason() {
+        let mut state = ExecutionState::default();
+        for reason in ["check_writers_unsettled", "verifier_changed"] {
+            state.verification_result = json!({"status":"needs_input","reason":reason});
+            state.accepted_artifact_hash = "old".into();
+            state.result_paths = vec!["old.txt".into()];
+            state.result_links = vec!["old-link".into()];
+            let phase = prepare_manual_acceptance(&mut state, reason, || {
+                panic!("a blocked verifier must not read or publish outputs")
+            }).unwrap();
+            assert_eq!(phase, Phase::NeedsInput);
+            assert_eq!(state.verification_result["reason"], reason);
+            assert!(state.accepted_artifact_hash.is_empty());
+            assert!(state.result_paths.is_empty());
+            assert!(state.result_links.is_empty());
+        }
+        for reason in ["manual_acceptance_required", "native_permission_runner_required"] {
+            assert_eq!(prepare_manual_acceptance(&mut state, reason, || {
+                Err("fixture output missing".into())
+            }).unwrap_err(), "fixture output missing");
+            assert_eq!(prepare_manual_acceptance(&mut state, reason, || {
+                Ok(("hash".into(), vec!["result.txt".into()], vec!["artifact-link".into()]))
+            }).unwrap(), Phase::AwaitingAcceptance);
+            assert_eq!(state.accepted_artifact_hash, "hash");
+            assert_eq!(state.result_paths, vec!["result.txt"]);
+            assert_eq!(state.result_links, vec!["artifact-link"]);
+        }
+    }
 }

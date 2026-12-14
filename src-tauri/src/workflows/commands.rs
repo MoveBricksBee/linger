@@ -24,6 +24,7 @@ pub(super) fn workflow_capabilities() -> Value {
     json!({
         "schemaVersion": super::SCHEMA_VERSION,
         "projectBranchExecution": true,
+        "startReceipts": true,
         "optionalTimeouts": true,
         "manualReviewSubmission": true,
         "chatRepairReview": true,
@@ -192,8 +193,9 @@ pub fn workflow_start(
     requirement: String,
     task_title: Option<String>,
     list_engine: Option<String>,
+    request_id: Option<String>,
 ) -> Result<WorkflowRun> {
-    super::runtime::start(&app, definition, requirement, task_title, list_engine)
+    super::runtime::start(&app, definition, requirement, task_title, list_engine, request_id)
 }
 
 #[tauri::command(async)]
@@ -238,7 +240,16 @@ pub fn workflow_export(run_id: String, repo: State<Repository>) -> Result<Value>
 }
 
 fn export_run(repo: &Repository, run_id: &str) -> Result<Value> {
-    let run = repo.run(run_id)?;
+    let mut run = repo.run(run_id)?;
+    // Older versions could overwrite a settled run's diff/checks when a
+    // later execution failed. Preserve them without attributing them to the
+    // accepted snapshot.
+    let unlinked = run.verification["snapshotId"].as_str().is_some_and(|id|
+        run.code_snapshot_id.as_deref() != Some(id)
+    ).then(|| json!({
+        "codeDiff": std::mem::take(&mut run.code_diff),
+        "verification": std::mem::take(&mut run.verification),
+    }));
     let mut events = Vec::new();
     let mut after = 0;
     loop {
@@ -258,7 +269,11 @@ fn export_run(repo: &Repository, run_id: &str) -> Result<Value> {
             break;
         }
     }
-    Ok(json!({"run":run,"events":events}))
+    let mut record = json!({"run":run,"events":events});
+    if let Some(unlinked) = unlinked {
+        record["unlinkedCodeEvidence"] = unlinked;
+    }
+    Ok(record)
 }
 #[tauri::command(async)]
 pub fn workflow_models(
@@ -383,6 +398,11 @@ pub fn mobile(app: &tauri::AppHandle, method: &str, body: &Value) -> Result<Valu
                         .into(),
                     body["taskTitle"].as_str().map(str::to_owned),
                     body["listEngine"].as_str().map(str::to_owned),
+                    match &body["requestId"] {
+                        Value::Null => None,
+                        Value::String(id) => Some(id.clone()),
+                        _ => return Err("invalid_workflow_start_request_id".into()),
+                    },
                 )?)
                 .map_err(|e| e.to_string());
             }
@@ -646,11 +666,42 @@ mod tests {
     fn catalog_exposes_unverified_clients_as_unready() {
         let catalog = workflow_capabilities();
         assert_eq!(catalog["executionEnabled"], true);
+        assert_eq!(catalog["startReceipts"], true);
         assert!(catalog["capabilities"]
             .as_array()
             .unwrap()
             .iter()
             .all(|c| c["workflowReady"] == true && c["liveValidated"] == false));
+    }
+
+    #[test]
+    fn record_export_separates_legacy_mismatched_code_evidence() {
+        let repo = Repository::memory();
+        let mut definition = default_template();
+        definition.steps.truncate(1);
+        let running = super::super::engine::start(
+            &repo,
+            definition,
+            "export fixture".into(),
+            None,
+            BTreeMap::from([("plan".into(), "chatgpt-export-mismatched".into())]),
+            None,
+            None,
+            1,
+        ).unwrap();
+        let legacy = repo.update(&running.id, running.revision, "export_legacy_fixture", 2, |run| {
+            run.code_snapshot_id = Some("accepted-a".into());
+            run.code_diff = "+attempt B".into();
+            run.verification = json!({"snapshotId":"failed-b","status":"failed"});
+            Ok(true)
+        }).unwrap();
+        let archive = export_run(&repo, &legacy.id).unwrap();
+        assert_eq!(archive["run"]["codeSnapshotId"], "accepted-a");
+        assert_eq!(archive["run"]["codeDiff"], "");
+        assert!(archive["run"]["verification"].is_null());
+        assert_eq!(archive["unlinkedCodeEvidence"]["codeDiff"], "+attempt B");
+        assert_eq!(archive["unlinkedCodeEvidence"]["verification"]["snapshotId"], "failed-b");
+        assert_eq!(repo.run(&legacy.id).unwrap().code_diff, "+attempt B");
     }
 
     #[test]

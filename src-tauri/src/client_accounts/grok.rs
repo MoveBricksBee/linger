@@ -58,9 +58,16 @@ pub(crate) fn identity(value: &Value) -> Result<Identity, String> {
             .filter(|value| !value.is_empty())
     };
     let error = "Grok CLI 未返回浏览器登录身份，请核对客户端版本和登录状态";
-    let method = field("methodId")
-        .filter(|method| *method != "xai.api_key")
-        .ok_or(error)?;
+    if value.as_object().is_some_and(|fields| {
+        fields.get("methodId").is_some_and(Value::is_null) &&
+        fields.get("email").is_some_and(Value::is_null)
+    }) {
+        return Err("Grok CLI 默认配置尚未登录，请先完成浏览器登录再重新检测".into());
+    }
+    let method = field("methodId").ok_or(error)?;
+    if method == "xai.api_key" {
+        return Err("Grok CLI 当前使用 API Key，不会登记为浏览器登录账号".into());
+    }
     let email = field("email")
         .filter(|email| email.contains('@'))
         .ok_or(error)?;
@@ -159,4 +166,17 @@ pub(crate) fn exhausted_error(error: &Value) -> bool {
                 .as_str()
                 .or_else(|| detail["message"].as_str())
                 .is_some_and(|message| message.starts_with(code)))
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_grok_signed_out_api_key_and_unknown_schema() {
+        assert!(identity(&json!({"methodId":null,"email":null})).err().expect("fixture must be rejected").contains("尚未登录"));
+        assert!(identity(&json!({"methodId":"xai.api_key"})).err().expect("fixture must be rejected").contains("API Key"));
+        assert!(!identity(&json!({})).err().expect("fixture must be rejected").contains("尚未登录"));
+        assert!(identity(&json!({"methodId":"oauth","email":"someone@example.test"})).is_ok());
+    }
 }

@@ -1,20 +1,31 @@
 // Real phone resources in an isolated browser: all menu rows must share layout and states.
 'use strict';
 const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
+const os = require('node:os');
 const http = require('node:http'), {pathToFileURL} = require('node:url');
 const cp = require('node:child_process'), spawn = cp.spawn;
 cp.spawn = (command, args, options) => spawn(command, args, {...options, windowsHide:true});
 require('node:module').syncBuiltinESMExports();
-const puppeteer = require(path.join(process.env.TEMP, 'linger-mobile-probe/node_modules/puppeteer-core'));
+const puppeteer = require(process.env.LINGER_PUPPETEER_MODULE || path.join(process.env.TEMP || os.tmpdir(), 'linger-mobile-probe/node_modules/puppeteer-core'));
 const sid = 'chatgpt-menu-fixture', streams = new Set(), errors = [];
 const out = process.env.LINGER_CHAT_MENU_SCREENSHOTS || path.resolve(__dirname, '../output/chat-menu-unified');
-let files, browser, automationMode = 'off';
+const replyVersionFence = process.argv.includes('--reply-version-fence');
+const stopUnconfirmed = process.argv.includes('--reply-stop-unconfirmed');
+const replyStopRepeat = process.argv.includes('--reply-stop-repeat') || stopUnconfirmed;
+const longStopError = process.argv.includes('--reply-long-error');
+const replyStopError = process.argv.includes('--reply-stop-error-visible') || longStopError;
+const replyPeerDraft = process.argv.includes('--reply-peer-draft');
+const replyStaleSubmit = process.argv.includes('--reply-stale-submit');
+let files, browser, automationMode = replyVersionFence || replyStopRepeat || replyStopError || replyPeerDraft || replyStaleSubmit ? 'reply' : 'off';
+let finishStop, stopRequests=0, finishReply, replyWrites=0, replyNote='fixture';
+let replyControl = 0, managedReplyWrites = 0, releaseReplyPreflight;
+const managedGoal = { sessionId:sid, goal:{id:'original-goal',mode:'unattended',phase:'running',control_revision:1}, legacyAutoReplyReady:false };
 function frame(view = null) {
   const session = {id:sid, platform:'chatgpt', title:'会话操作菜单', messages:[], lastTs:1,
     sessionAutonomyMode:automationMode==='goal'?'unattended':automationMode==='reply'?'auto_reply':'off'};
   return {sessions:[session], viewSessionId:view, activeSession:view?session:null, bridgeConnected:true, chatgptPortUp:true,
     waitSnapshot:{pendingWaits:[], sessionRuntimeStatuses:{[sid]:{status:'waitingUser', since:1}}},
-    busyAuto:{sessions:automationMode==='reply'?{[sid]:{enabled:true,minutes:0,untilMs:0,note:'fixture'}}:{}, sent:{}, pending:[], draftSessionIds:[]}, composerLive:{}, ts:Date.now()};
+    busyAuto:{sessions:automationMode==='reply'?{[sid]:{enabled:true,minutes:0,untilMs:0,note:replyNote}}:{}, sent:{}, pending:[], draftSessionIds:[]}, composerLive:{}, ts:Date.now()};
 }
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://fixture'), route = url.pathname;
@@ -29,7 +40,36 @@ const server = http.createServer(async (req, res) => {
   if (route === '/api/state') return json(frame(url.searchParams.get('view')));
   if (route === '/api/view') return json({ok:true, frame:frame(body.sessionId)});
   if (route === '/api/instructions') return json({inventoryRevision:'fixture', resources:[], coverage:{gaps:[]}});
-  if (route === '/api/session-autonomy') return json({available:true, concurrency:2, goals:[]});
+  if (route === '/api/session-autonomy') {
+    if (replyVersionFence && body.action==='control' && body.control?.action==='set_mode') {
+      replyControl++;
+      Object.assign(managedGoal.goal,{mode:'auto_reply',phase:'quiescing',control_revision:2});
+    }
+    if(replyStaleSubmit&&body.sessionId===sid&&body.action==='status'){
+      await new Promise(resolve=>{releaseReplyPreflight ||= resolve;});
+    }
+    if (replyPeerDraft || replyStaleSubmit) return json({available:true, concurrency:2,
+      goals:[{...managedGoal, goal:{...managedGoal.goal,mode:'auto_reply',phase:'paused'}, legacyAutoReplyReady:true}]});
+    return json({available:true, concurrency:2, goals:replyVersionFence?[managedGoal]:[]});
+  }
+  if (route === '/api/busy-auto' && (replyStopRepeat || replyStopError) && body.enabled===false && body.sessionId===sid) {
+    stopRequests++;
+    if(replyStopError && stopRequests===1){res.statusCode=409;return json({error:'fixture: stop rejected'+(longStopError?'：操作未确认，请核对会话状态。'.repeat(40):'')});}
+    if(replyStopError && stopRequests===2){res.statusCode=503;return json({error:'fixture: disconnected'});}
+    if(replyStopRepeat) await new Promise(resolve=>{finishStop ||= resolve;});
+    automationMode='off';
+    return json({ok:true,busyAuto:frame(sid).busyAuto});
+  }
+  if (route === '/api/busy-auto' && replyPeerDraft && body.enabled===true && body.sessionId===sid) {
+    replyWrites++;
+    await new Promise(resolve=>{finishReply ||= resolve;});
+    replyNote=body.note;
+    return json({ok:true,busyAuto:frame(sid).busyAuto});
+  }
+  if (route === '/api/busy-auto' && (replyVersionFence || replyStaleSubmit) && body.enabled===true && body.sessionId===sid) {
+    managedReplyWrites++;
+    return json({ok:true,busyAuto:frame(sid).busyAuto});
+  }
   if (route === '/api/mirror/subscribe' || route === '/api/mirror/get') return json({ok:true, composerId:sid, steps:[], order:[], totalSteps:0, sourceGeneration:'menu-source'});
   if (route === '/api/mirror/archive' && body.kind === 'native') return json({steps:[], cursor:1, totalSteps:0, sourceGeneration:'menu-source', reset:!body.since});
   if (route.startsWith('/api/')) return json({ok:true, commands:[], models:[], steps:[], order:[]});
@@ -44,7 +84,7 @@ const server = http.createServer(async (req, res) => {
     files.set('/'+name,path.join(process.env.LINGER_CHAT_MENU_CANDIDATE,'public-candidate-'+name));
   }
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve)); fs.mkdirSync(out,{recursive:true});
-  browser = await puppeteer.launch({executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',headless:true});
+  browser = await puppeteer.launch({executablePath:process.env.CHROME_PATH||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',headless:true});
   const page = await browser.newPage(); page.setDefaultTimeout(10000); page.on('pageerror',error=>errors.push(error.message));
   const publicOrigin=process.env.LINGER_CHAT_MENU_PUBLIC_ORIGIN;
   if(publicOrigin) {
@@ -64,6 +104,179 @@ const server = http.createServer(async (req, res) => {
   await page.setViewport({width:390,height:844,isMobile:true,hasTouch:true});
   await page.evaluateOnNewDocument(()=>localStorage.setItem('linger.partition.'+JSON.stringify([location.origin,null,'menu-fixture'])+'.linger.mobile.clientEngine.v1','chatgpt'));
   await page.goto(publicOrigin?publicOrigin+'/phone/#k=fixture':'http://127.0.0.1:'+server.address().port+'/#k=fixture',{waitUntil:'networkidle2'});
+  if(replyStaleSubmit){
+    await page.setViewport({width:320,height:410,isMobile:true,hasTouch:true});
+    await page.emulateMediaFeatures([{name:'prefers-reduced-motion',value:'reduce'}]);
+    await page.click('.session-item[data-session-id="'+sid+'"]');
+    await page.click('.chat-more-entry');
+    await page.click('.chat-auto-entry');
+    await page.waitForSelector('#busy-note',{visible:true});
+    await page.$eval('#busy-note', n=>{
+      n.value='切换前保留的手机草稿';
+      n.dispatchEvent(new Event('input',{bubbles:true}));
+    });
+    await page.click('.chat-automation-primary');
+    for(let i=0;i<80&&!releaseReplyPreflight;i++)await new Promise(resolve=>setTimeout(resolve,25));
+    assert.ok(releaseReplyPreflight);
+    await page.click('.chat-auto-close');
+    await page.waitForSelector('#chat-automation:modal',{hidden:true});
+    await page.waitForFunction(()=>!history.state?.automation);
+    await page.click('#back-btn');
+    await page.waitForSelector('#chat-screen',{hidden:true});
+    releaseReplyPreflight();
+    await new Promise(resolve=>setTimeout(resolve,350));
+    assert.equal(managedReplyWrites,0,'the departed phone conversation cannot write after preflight');
+    assert.equal(await page.evaluate(sid=>JSON.parse(localStorage.getItem(Object.keys(localStorage).find(k=>
+      k.endsWith('linger.automation.reply-draft.'+sid))))?.note,sid),'切换前保留的手机草稿');
+    assert.deepEqual(errors,[]);
+    console.log('PASS: a stale mobile preflight starts no write and retains the original draft.');
+    return;
+  }
+  if (replyPeerDraft) {
+    await page.setViewport({width:320,height:410,isMobile:true,hasTouch:true});
+    await page.emulateMediaFeatures([{name:'prefers-reduced-motion',value:'reduce'}]);
+    await page.click('.session-item[data-session-id="'+sid+'"]');
+    await page.click('.chat-more-entry');
+    await page.click('.chat-auto-entry');
+    await page.waitForSelector('#busy-note',{visible:true});
+    await page.$eval('#busy-note', n=>{
+      n.value='手机页面 A 已提交';
+      n.dispatchEvent(new Event('input',{bubbles:true}));
+    });
+    await page.focus('.chat-automation-primary');
+    await page.keyboard.press('Enter');
+    for(let i=0;i<80&&!finishReply;i++)await new Promise(resolve=>setTimeout(resolve,25));
+    assert.equal(replyWrites,1);
+    const key=await page.evaluate(sid=>Object.keys(localStorage).find(k=>k.endsWith('linger.automation.reply-draft.'+sid)),sid);
+    assert.ok(key,'the live mobile controller persisted the original draft');
+    const peer=await browser.newPage();
+    await peer.goto(page.url());
+    await peer.evaluate(key=>{
+      const previous=JSON.parse(localStorage.getItem(key));
+      localStorage.setItem(key,JSON.stringify({...previous,note:'手机页面 B 未提交'}));
+    },key);
+    finishReply();
+    await page.waitForFunction(() => document.querySelector('.chat-automation-primary').getAttribute('aria-busy')==='false');
+    assert.equal(await peer.evaluate(key=>JSON.parse(localStorage.getItem(key))?.note,key),'手机页面 B 未提交');
+    await page.waitForFunction(() => document.querySelector('#busy-note').value==='手机页面 B 未提交');
+    assert.equal(replyNote,'手机页面 A 已提交');
+    assert.equal(replyWrites,1);
+    assert.ok(await page.$eval('.chat-automation-primary', n=>n.offsetHeight>=44 && n.textContent==='保存设置'));
+    await peer.close();
+    assert.deepEqual(errors,[]);
+    console.log('PASS: 320px mobile preserves a peer draft and does not send it.');
+    return;
+  }
+  if (replyStopError) {
+    await page.setViewport({width:320,height:410,isMobile:true,hasTouch:true});
+    await page.emulateMediaFeatures([{name:'prefers-reduced-motion',value:'reduce'}]);
+    await page.click('.session-item[data-session-id="'+sid+'"]');
+    await page.click('.chat-more-entry');
+    await page.click('.chat-auto-entry');
+    await page.waitForSelector('#busy-off',{visible:true});
+    await page.focus('#busy-off');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('#busy-mode-error').textContent.includes('fixture: stop rejected'));
+    if (longStopError) {
+      assert.equal(await page.$eval('#busy-off', n=>{
+        const r=n.getBoundingClientRect(), shell=n.closest('dialog').getBoundingClientRect();
+        return r.height>=44 && r.bottom<=shell.bottom && r.bottom<=innerHeight && r.top>=shell.top;
+      }),true,'Long diagnostics cannot clip the focused Stop action');
+      await page.$eval('#busy-mode-error', n=>{
+        if(n.scrollHeight<=n.clientHeight || n.tabIndex<0) throw Error('Long details must be keyboard-scrollable');
+        n.focus();
+      });
+      await page.keyboard.press('End');
+      await page.waitForFunction(()=>document.querySelector('#busy-mode-error').scrollTop>0);
+      await page.focus('#busy-off');
+      await page.screenshot({path:path.join(out,'reply-stop-long-error-320.png')});
+    }
+    assert.equal(await page.$eval('#busy-mode-error', n => {
+      const r=n.getBoundingClientRect(), shell=n.closest('dialog').getBoundingClientRect();
+      return n.closest('.chat-automation-footer') !== null && r.height>0 && r.top>=shell.top && r.bottom<=shell.bottom;
+    }),true,'Stop failure is visible alongside the actions even at 320×410');
+    await page.waitForFunction(() => document.activeElement.id==='busy-off' && !document.activeElement.hasAttribute('aria-disabled'));
+    assert.ok(await page.$eval('#busy-off', n => n.offsetHeight>=44));
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('#busy-mode-error').textContent.includes('重新连接后先核对自动回复状态'));
+    await page.waitForFunction(() => document.activeElement.id==='busy-off' && !document.activeElement.hasAttribute('aria-disabled'));
+    assert.equal(await page.$eval('.chat-automation-body', n => n.scrollWidth===n.clientWidth),true,'the short-screen form has no horizontal overflow');
+    assert.equal(await page.evaluate(() => [...document.querySelectorAll('dialog *')].some(n =>
+      n.getClientRects().length && n.children.length===0 && n.textContent.trim()==='需要留意')),false,
+      'inline transport feedback replaces the floating duplicate over the drawer');
+    await page.screenshot({path:path.join(out,'reply-stop-offline-320.png')});
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('#busy-off').hidden && document.activeElement.classList.contains('chat-auto-close'));
+    assert.equal(stopRequests,3,'Each deliberate retry sends exactly one more Stop');
+    assert.equal(await page.$eval('#busy-mode-error', n => n.textContent),'');
+    assert.deepEqual(errors,[]);
+    console.log('PASS: 320px Stop error is in view and a keyboard retry is safe.');
+    return;
+  }
+  if (replyStopRepeat) {
+    await page.setViewport({width:320,height:410,isMobile:true,hasTouch:true});
+    await page.emulateMediaFeatures([{name:'prefers-reduced-motion',value:'reduce'}]);
+    await page.click('.session-item[data-session-id="'+sid+'"]');
+    await page.click('.chat-more-entry');
+    await page.click('.chat-auto-entry');
+    await page.waitForSelector('#busy-off',{visible:true});
+    await page.focus('#busy-off');
+    if(stopUnconfirmed)await page.evaluate(()=>{
+      const start=window.setTimeout;
+      window.setTimeout=(fn, ms, ...args)=>start(fn,ms===30000?50:ms,...args);
+    });
+    await page.keyboard.press('Enter');
+    for(let i=0;i<40&&!finishStop;i++)await new Promise(resolve=>setTimeout(resolve,25));
+    assert.equal(stopRequests,1);
+    await page.keyboard.press('Enter');
+    await new Promise(resolve=>setTimeout(resolve,150));
+    assert.equal(stopRequests,1,'repeated mobile Stop does not emit a second write');
+    assert.equal(await page.$eval('#busy-off', n => n === document.activeElement && n.offsetHeight >= 44),true);
+    assert.equal(await page.$eval('#busy-off', n => n.getAttribute('aria-disabled')),'true');
+    if(stopUnconfirmed){
+      await page.waitForFunction(()=>document.querySelector('.chat-automation-state').textContent.includes('停用结果待确认'));
+      assert.match(await page.$eval('.chat-automation-primary',n=>n.textContent),/停用结果待确认/);
+    }else{
+      assert.match(await page.$eval('.chat-automation-primary',n=>n.textContent),/正在停用/);
+    }
+    finishStop();
+    await page.waitForFunction(()=>document.querySelector('#busy-off').hidden && document.activeElement.classList.contains('chat-auto-close'));
+    assert.deepEqual(errors,[]);
+    console.log('PASS: phone Stop auto-reply coalesces keyboard presses and keeps the 44px control available.');
+    return;
+  }
+  if (replyVersionFence) {
+    await page.setViewport({width:320,height:410,isMobile:true,hasTouch:true});
+    await page.emulateMediaFeatures([{name:'prefers-reduced-motion',value:'reduce'}]);
+    await page.click('.session-item[data-session-id="'+sid+'"]');
+    await page.click('.chat-more-entry');
+    await page.click('.chat-auto-entry');
+    await page.waitForSelector('#chat-automation:modal #busy-note',{visible:true});
+    await page.$eval('#busy-note',n=>{
+      n.value='测试自动回复草稿';
+      n.dispatchEvent(new Event('input',{bubbles:true}));
+    });
+    await page.click('.chat-automation-primary');
+    for(let i=0;i<40&&!replyControl;i++)await new Promise(resolve=>setTimeout(resolve,25));
+    assert.equal(replyControl,1);
+    managedGoal.goal.id='newer-goal';
+    managedGoal.legacyAutoReplyReady=true;
+    for (let n=0;n<50&&!managedReplyWrites;n++) {
+      if (await page.$eval('#busy-mode-error', el => el.textContent.includes('重新核对'))) break;
+      await new Promise(resolve=>setTimeout(resolve,30));
+    }
+    assert.equal(managedReplyWrites,0,'a different ready goal cannot authorize phone auto reply');
+    assert.match(await page.$eval('#busy-mode-error',el=>el.textContent),/重新核对/);
+    assert.equal(await page.$eval('#busy-note',el=>el.value),'测试自动回复草稿');
+    await page.waitForFunction(() => !document.querySelector('.chat-automation-primary').disabled);
+    await page.focus('.chat-automation-primary');
+    await page.keyboard.press('Enter');
+    for(let i=0;i<40&&!managedReplyWrites;i++)await new Promise(resolve=>setTimeout(resolve,25));
+    assert.equal(managedReplyWrites,1,'an explicit retry against the freshly observed goal can enable replies once');
+    assert.deepEqual(errors,[]);
+    console.log('PASS: the 320px phone preserves the reply draft and will not enable against a different goal.');
+    return;
+  }
   const tap = async selector => {
     const point = await page.$eval(selector,node=>{
       const r=node.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2,hit=document.elementFromPoint(x,y);

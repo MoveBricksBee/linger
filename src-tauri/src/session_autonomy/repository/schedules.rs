@@ -51,22 +51,38 @@ impl Repository {
         valid(id)?;valid(event_id)?;
         self.transaction(|tx|{
             let mut schedule=load(tx,id)?;
-            if !schedule.enabled||schedule.archived||!schedule.event_enabled{return Err("autonomy_schedule_event_disabled".into());}
             let event_key=format!("schedule-event/{}/{}",id,fingerprint(event_id));
             let existed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM globals WHERE key=?1)",[&event_key],|r|r.get(0)).map_err(sql)?;
+            // A retried event receipt is a no-op even if settings changed.
             if existed{return Ok(false);}
+            if !schedule.enabled||schedule.archived||!schedule.event_enabled{return Err("autonomy_schedule_event_disabled".into());}
             if schedule.pending_events.len()>=64{return Err("autonomy_schedule_event_queue_full".into());}
             schedule.pending_events.push(fingerprint(event_id));save(tx,&schedule)?;
             tx.execute("INSERT INTO globals(key,body) VALUES(?1,?2)",params![event_key,encode(&json!({"accepted":true,"scheduleRevision":schedule.revision}))?]).map_err(sql)?;Ok(true)
         })
     }
+    #[cfg(test)]
     pub fn control_schedule(&mut self,operation:&str,id:&str,expected:u64,enabled:bool,archived:bool)->Result<ScheduledGoal>{
+        self.control_schedule_with_binding_check(operation,id,expected,enabled,archived, |_| Ok(()))
+    }
+
+    pub fn control_schedule_with_binding_check(
+        &mut self, operation: &str, id: &str, expected: u64, enabled: bool, archived: bool,
+        check_binding: impl FnOnce(&ScheduledGoal) -> Result<()>,
+    ) -> Result<ScheduledGoal> {
         valid(operation)?;valid(id)?;let hash=fingerprint(&encode(&json!(["control-schedule",id,expected,enabled,archived]))?);
         self.transaction(|tx|{
             let replay:Option<(String,String)>=tx.query_row("SELECT fingerprint,result FROM operations WHERE id=?1",[operation],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql)?;
             if let Some((prior,result))=replay{if prior!=hash{return Err("autonomy_operation_conflict".into());}return decode(result);}
             let mut value=load(tx,id)?;if value.revision!=expected{return Err("autonomy_schedule_revision_conflict".into());}
-            if enabled&&!archived&&value.next_run_at_ms.is_none()&&!value.event_enabled{return Err("autonomy_schedule_trigger_required".into());}
+            if enabled && !archived {
+                if value.next_run_at_ms.is_none() && !value.event_enabled {
+                    return Err("autonomy_schedule_trigger_required".into());
+                }
+                // Only a new enable needs a live binding. A committed receipt
+                // remains replayable when the original session is unavailable.
+                check_binding(&value)?;
+            }
             value.revision=value.revision.checked_add(1).ok_or("autonomy_revision_limit")?;value.enabled=enabled&&!archived;value.archived=archived;value.state=if archived{"archived"}else if enabled{"scheduled"}else{"disabled"}.into();save(tx,&value)?;
             tx.execute("INSERT INTO operations(id,fingerprint,result) VALUES(?1,?2,?3)",params![operation,hash,encode(&value)?]).map_err(sql)?;Ok(value)
         })
@@ -93,7 +109,23 @@ impl Repository {
                 let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM goals g LEFT JOIN bindings b ON b.goal=g.id WHERE g.phase NOT IN ('\"completed\"','\"cancelled\"') AND (json_extract(b.body,'$.sessionId')=?1 OR (g.account=?2 AND g.thread=?3)))",params![schedule.binding.session_id,schedule.account_id,schedule.thread_id],|r|r.get(0)).map_err(sql)?;
                 if busy {if schedule.state!="waiting_previous"{schedule.state="waiting_previous".into();save(tx,&schedule)?;}continue;}
                 let counter=schedule.run_count.checked_add(1).ok_or("autonomy_schedule_run_limit")?;
-                let trigger=if schedule.pending_events.is_empty(){format!("time:{}",schedule.next_run_at_ms.unwrap_or(now))}else{format!("event:{}",schedule.pending_events.remove(0))};
+                let event_due = schedule_event_due(&schedule);
+                let time_due = schedule.next_run_at_ms.is_some_and(|at| at <= now);
+                // When both are due, alternate using the last persisted
+                // dispatch receipt. Prefer the clock for the first tie.
+                let last_was_time = if event_due && time_due {
+                    let last_trigger: Option<String> = tx.query_row(
+                        "SELECT json_extract(body, '$.trigger') FROM events
+                         WHERE goal=?1 AND kind='scheduled_start' ORDER BY seq DESC LIMIT 1",
+                        [schedule.last_goal_id.as_deref()], |row| row.get(0),
+                    ).optional().map_err(sql)?.flatten();
+                    last_trigger.is_some_and(|trigger| trigger.starts_with("time:"))
+                } else { false };
+                let trigger=if event_due && (!time_due || last_was_time) {
+                    format!("event:{}",schedule.pending_events.remove(0))
+                } else {
+                    format!("time:{}",schedule.next_run_at_ms.unwrap_or(now))
+                };
                 let goal_id=format!("scheduled-{}",fingerprint(&format!("{}:{}:{counter}:{trigger}",schedule.id,schedule.revision)));
                 let mut goal=Goal::new(&goal_id,&schedule.account_id,&schedule.thread_id,&schedule.requirement)?;
                 goal.user_id.clone_from(&schedule.user_id);
@@ -120,5 +152,11 @@ impl Repository {
 }
 
 fn schedule_due(schedule: &ScheduledGoal, now: i64) -> bool {
-    schedule.enabled && !schedule.archived && (schedule.next_run_at_ms.is_some_and(|at| at <= now) || !schedule.pending_events.is_empty())
+    schedule.enabled && !schedule.archived && (schedule.next_run_at_ms.is_some_and(|at| at <= now) || schedule_event_due(schedule))
+}
+
+fn schedule_event_due(schedule: &ScheduledGoal) -> bool {
+    // Keep received events durable while their trigger is disabled; a time
+    // trigger must not consume a queued event instead of advancing its clock.
+    schedule.event_enabled && !schedule.pending_events.is_empty()
 }

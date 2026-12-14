@@ -626,13 +626,8 @@ impl Repository {
             let rechecking=matches!(&action,ControlAction::Recheck);
             let raising=matches!(&action,ControlAction::RaiseBudget{..});
             match action {
-                ControlAction::SetMode{mode}=>{
-                    if mode==Mode::Unattended && !g.has_budget(){return Err("autonomy_budget_exhausted".into());}
-                    g.mode=mode;
-                    g.phase=if terminal_only{g.phase}else if unresolved>0 {Phase::Reconciling} else if mode==Mode::Unattended {Phase::Attaching} else {Phase::Paused};
-                }
-                ControlAction::Pause=>{g.mode=Mode::Off;g.phase=if unresolved>0{Phase::Reconciling}else{Phase::Paused};}
-                ControlAction::Resume=>{
+                ControlAction::SetMode { mode: Mode::Unattended } | ControlAction::Resume=>{
+
                     if !g.has_budget(){return Err("autonomy_budget_exhausted".into());}
                     let preparing = !execution.manual_preparation.is_empty()
                         && execution.manual_preparation_revision != g.requirement_revision;
@@ -642,14 +637,23 @@ impl Repository {
                     g.mode = Mode::Unattended;
                     g.phase = if unresolved > 0 { Phase::Reconciling } else if preparing { Phase::NeedsInput } else { Phase::Attaching };
                 }
+                ControlAction::SetMode{mode}=>{
+                    g.mode=mode;
+                    g.phase=if terminal_only {g.phase} else if unresolved>0 {Phase::Reconciling} else {Phase::Paused};
+                }
+                ControlAction::Pause=>{g.mode=Mode::Off;g.phase=if unresolved>0{Phase::Reconciling}else{Phase::Paused};}
                 ControlAction::Stop=>{let claimed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM claims WHERE owner=?1)",[id],|r|r.get(0)).map_err(sql)?;g.mode=Mode::Off;g.phase=if unresolved>0 || claimed{Phase::Quiescing}else{Phase::Cancelled};}
                 ControlAction::RaiseBudget{max_rounds,max_active_ms}=>{
                     if max_rounds<g.max_rounds || max_active_ms<g.max_active_ms || max_rounds==0 ||
-                        max_active_ms==0 || max_rounds>10_000 || max_active_ms>31_536_000_000 {
+                        max_active_ms==0 || max_rounds>10_000 || max_active_ms>31_536_000_000 ||
+                        (max_rounds==g.max_rounds && max_active_ms==g.max_active_ms) {
                         return Err("autonomy_invalid_budget".into());
                     }
                     g.max_rounds=max_rounds;g.max_active_ms=max_active_ms;
-                    if g.phase==Phase::BudgetExhausted {g.mode=Mode::Off;g.phase=Phase::Paused;}
+                    if g.phase==Phase::BudgetExhausted {
+                        g.mode=Mode::Off;
+                        if g.has_budget() { g.phase=Phase::Paused; }
+                    }
                 }
                 ControlAction::Recheck=>{
                     if unresolved>0 || !matches!(g.phase,Phase::NeedsInput|Phase::AwaitingAcceptance){return Err("autonomy_recheck_not_quiescent".into());}
@@ -798,6 +802,62 @@ impl Repository {
             Ok(())
         })
     }
+    /// The runtime already proved native writers drained. Commit the phase
+    /// and the cleared stop intent together so restart cannot strand a goal.
+    pub(crate) fn finish_drained_stop(
+        &mut self,
+        id: &str,
+        generation: u64,
+        observed: &ExecutionState,
+    ) -> Result<Goal> {
+        self.transaction(|tx| {
+            let mut goal = get(tx, id)?;
+            if goal.generation != generation || goal.phase.terminal() || !observed.stop_requested {
+                return Err("autonomy_stale_owner".into());
+            }
+            let pending: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM claims WHERE owner=?1)
+                    OR EXISTS(SELECT 1 FROM intents WHERE goal=?1
+                        AND state IN ('prepared','sending','unknown','accepted'))",
+                [id], |row| row.get(0),
+            ).map_err(sql)?;
+            if pending {
+                return Err("autonomy_delivery_unsettled".into());
+            }
+
+            let mut state = observed.clone();
+            let next = if goal.phase == Phase::BudgetExhausted {
+                Phase::BudgetExhausted
+            } else if state.attention_after_quiesce {
+                state.message = state.attention_reason.clone();
+                Phase::NeedsInput
+            } else if state.pause_after_quiesce {
+                state.message = "已暂停，原回合写入已结束".into();
+                Phase::Paused
+            } else {
+                state.message = "自动执行已停止".into();
+                Phase::Cancelled
+            };
+            if goal.phase != next && !goal.phase.permits(next) {
+                return Err("autonomy_invalid_transition".into());
+            }
+            state.stop_requested = false;
+            state.pause_after_quiesce = false;
+            state.attention_after_quiesce = false;
+            state.owner_token.clear();
+            state.last_accounted_at_ms = 0;
+            tx.execute(
+                "INSERT INTO runtime(goal,body) VALUES(?1,?2) ON CONFLICT(goal) DO UPDATE SET body=excluded.body",
+                params![id, encode(&state)?],
+            ).map_err(sql)?;
+            if goal.phase != next {
+                goal.phase = next;
+                put(tx, &goal)?;
+                event(tx, id, "phase", &encode(&goal)?)?;
+            }
+            Ok(goal)
+        })
+    }
     pub fn report(&mut self, report: &ExecutionReport, native: &NativeIdentity) -> Result<bool> {
         self.store_checkpoint(report, native, None, None)
             .map(|v| v.0)
@@ -865,6 +925,26 @@ impl Repository {
 }
 
 impl Repository {
+    pub(crate) fn guard_handoff(&self, id: &str, session: &str) -> Result<()> {
+        let goal = self.get(id)?;
+        if !goal.phase.terminal() && goal.mode == Mode::Unattended {
+            return Err("该会话正处于「按目标执行」托管中，请先停止或完成后再转移".into());
+        }
+        // A pause or manual takeover disables dispatch; neither proves that
+        // the original writer has drained and released its ownership claim.
+        let claimed: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM claims c JOIN goals g ON g.id=c.owner
+             LEFT JOIN bindings b ON b.goal=g.id
+             WHERE g.id=?1 OR g.thread=?2 OR json_extract(b.body,'$.sessionId')=?2)",
+            params![id, session],
+            |row| row.get(0),
+        ).map_err(sql)?;
+        if claimed {
+            return Err("托管原回合仍在收束，确认停止后再转移".into());
+        }
+        Ok(())
+    }
+
     pub fn claim_token(&self, owner: &str) -> Result<Option<(String, u64)>> {
         self.db
             .query_row(

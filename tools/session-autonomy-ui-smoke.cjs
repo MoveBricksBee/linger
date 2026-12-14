@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
+const { clickControl } = require('./automation-disclosure.cjs');
 const puppeteer = require(process.env.LINGER_PUPPETEER_PATH || path.join(os.tmpdir(), 'linger-mobile-probe/node_modules/puppeteer-core'));
 const assets = path.join(__dirname, '../frontend/assets');
 const output = path.join(__dirname, '../.linger-recon/session-autonomy-progress-ui');
@@ -18,12 +19,19 @@ let loseScheduleReceipt = false;
 let staleScheduleSnapshot;
 
 const goalScopes = new Map();
+const preflightModeByAccount = new Map();
 let loseEnrollment = false;
 let dropEnrollment = false;
 let rejectEnrollment;
 let switchOnRegistration;
+let unavailableRegistrationSession;
+let unavailableControlSnapshot;
+let commitBeforeUnavailableControl;
+let unavailableReconcileSnapshot;
 let account = 'browser-fixture';
 let holdNextStatus;
+let heldPreflight;
+let holdNextControl;
 const requirementLimit = 20_000;
 const terminal = g => ['completed', 'cancelled'].includes(g.phase);
 const cursor = session => session?.startsWith('cursor-');
@@ -39,7 +47,7 @@ function view(session, requirement) {
 function mock(r) {
   if (r.action === 'status') return scoped(r.sessionId);
   if (r.action === 'preflight') return cursor(r.sessionId) ? { sessionId:r.sessionId, mode:'manual_acceptance_required', writerProof:'cursor_ide_agent' } :
-    { sessionId: r.sessionId, mode: 'automatic_checks_available' };
+    { sessionId: r.sessionId, mode: preflightModeByAccount.get(account) || 'automatic_checks_available' };
   if (r.action === 'registration') {
     if (switchOnRegistration) { account = switchOnRegistration; switchOnRegistration = null; }
     const status = scoped(r.sessionId), receipt = operations.get(r.operationId);
@@ -88,6 +96,9 @@ function mock(r) {
   switch (r.control.action) {
     case 'pause': g.mode = 'off'; g.phase = 'paused'; break;
     case 'resume': g.mode = 'unattended'; g.phase = v.runtime.manualPreparation && v.runtime.manualPreparationRevision !== g.requirement_revision ? 'needs_input' : 'running'; break;
+    case 'raise_budget':
+      g.max_rounds = r.control.max_rounds; g.max_active_ms = r.control.max_active_ms;
+      g.mode = 'off'; g.phase = 'paused'; break;
     case 'amend': g.requirement = r.control.requirement; g.requirement_revision++; break;
     case 'stop': g.mode = 'off'; g.phase = 'cancelled'; break;
     case 'confirm_preparation': g.phase = 'running'; v.runtime.manualPreparationRevision = g.requirement_revision; break;
@@ -95,7 +106,7 @@ function mock(r) {
     case 'accept': g.phase = 'completed'; g.mode = 'off'; break;
     default: throw Error(r.control.action);
   }
-  return scoped(v.sessionId);
+  return { ...scoped(v.sessionId), schedules: [...scheduleRows.values()].flat().filter(row => row.enabled !== false) };
 }
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -116,7 +127,32 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(409, { 'content-type':'application/json' });
         return res.end(JSON.stringify({ code:'autonomy_registration_rejected', error }));
       }
+      if (r.action === 'registration' && r.sessionId === unavailableRegistrationSession) {
+        unavailableRegistrationSession = null;
+        res.setHeader('content-type', 'application/json');
+        return res.end(JSON.stringify({ available: false, error: 'fixture_unavailable', goals: [] }));
+      }
+      if (r.action === 'control' && holdNextControl) {
+        await new Promise(resolve => { const held = holdNextControl; holdNextControl = null; held(resolve); });
+      }
+      if (r.action === 'reconcile' && unavailableReconcileSnapshot) {
+        unavailableReconcileSnapshot = false;
+        res.setHeader('content-type', 'application/json');
+        return res.end(JSON.stringify({ available: false, error: 'fixture_unavailable', goals: [] }));
+      }
+      if (r.action === 'control' && unavailableControlSnapshot === r.control.action) {
+        unavailableControlSnapshot = null;
+        if (commitBeforeUnavailableControl) {
+          commitBeforeUnavailableControl = false;
+          mock(r);
+        }
+        res.setHeader('content-type', 'application/json');
+        return res.end(JSON.stringify({ available: false, error: 'fixture_unavailable', goals: [] }));
+      }
       let result = JSON.stringify(mock(r));
+      if (r.action === 'preflight' && r.sessionId === heldPreflight?.session) {
+        await new Promise(resolve => { const held = heldPreflight; heldPreflight = null; held.resolve(resolve); });
+      }
       if (r.action === 'control_schedule' && loseScheduleReceipt) {
         loseScheduleReceipt = false;
         res.writeHead(504);
@@ -161,10 +197,13 @@ const server = http.createServer(async (req, res) => {
         try { body = JSON.parse(text); } catch {}
         throw Object.assign(Error(body?.error || text), body);
       }
-      return res.json();
+      const result = await res.json();
+      if (r.action === 'preflight') (window.fixturePreflightResponses ||= []).push([r.sessionId, result.mode]);
+      if (r.action === 'control') (window.fixtureControlResponses ||= []).push([r.goalId, r.control.action, result.available]);
+      return result;
     };
     ${desktop ? "window.__TAURI_INTERNALS__ = {invoke: (name, args) => name === 'dev_team_conversation_context' ? Promise.resolve(ctx) : rpc(args.request)};" :
-      "window.lingerSessionAutonomyPhoneBinding = {scope:'phone-fixture', context:()=>ctx, request:rpc};"}
+      "window.lingerSessionAutonomyPhoneBinding = {scope:'phone-fixture', context:()=>ctx, request:rpc, loadHistory:id=>window.fixtureLoadHistory?.(id)};"}
   </script>
   <script src="/assets/linger-session-autonomy.js"></script><script src="/assets/linger-automation.js"></script>
   <script>
@@ -183,7 +222,10 @@ const setField = (page, selector, text) => page.$eval(selector, (el, value) => {
 }, text);
 async function openForm(page) {
   await page.evaluate(() => window.showGoal());
-  await page.waitForFunction(() => !document.querySelector('.chat-automation-primary')?.disabled);
+  await page.waitForFunction(() => {
+    const button = document.querySelector('#chat-automation[open] .chat-automation-primary');
+    return button && !button.disabled && button.getClientRects().length > 0;
+  });
 }
 async function requestCount(action) { return requests.filter(req => req.action === action).length; }
 async function control(page, action) {
@@ -238,13 +280,13 @@ async function contrast(page) {
     assert.equal(await desktop.$eval('.lsa-progress', el => el.hidden), true);
     let enrollment = await requestCount('enroll');
     await setField(desktop, '.lsa-form textarea', '目'.repeat(6667));
-    await desktop.click('.chat-automation-primary');
+    await clickControl(desktop, '.chat-automation-primary');
     await check(desktop, '.lsa-form .lsa-error', '超出 1 字节');
     assert.equal(await requestCount('enroll'), enrollment);
     assert.equal(await desktop.evaluate(() => Object.keys(localStorage).some(key => key.endsWith('.registration'))), false);
     await setField(desktop, '.lsa-form textarea', '目'.repeat(6666) + 'ab');
     loseEnrollment = true;
-    await desktop.click('.chat-automation-primary');
+    await clickControl(desktop, '.chat-automation-primary');
     await check(desktop, '.chat-automation-primary', '核对并重试').catch(async error => {
       error.message += ' ' + JSON.stringify({
         state: await desktop.evaluate(() => ({
@@ -261,8 +303,20 @@ async function contrast(page) {
     await desktop.reload();
     await openForm(desktop);
     assert.equal(await desktop.$eval('.lsa-form textarea', el => el.value.length), 6668);
-    await desktop.click('.chat-automation-primary');
-    await desktop.waitForFunction(() => !document.querySelector('#chat-automation').open);
+    await check(desktop, '.chat-automation-primary', '核对并重试');
+    await desktop.focus('.chat-automation-primary');
+    await desktop.keyboard.press('Enter');
+    await desktop.waitForFunction(() => !document.querySelector('#chat-automation').open).catch(async error => {
+      error.message += ' ' + JSON.stringify({
+        state: await desktop.evaluate(() => ({
+          label:document.querySelector('.chat-automation-primary')?.textContent,
+          error:document.querySelector('.lsa-form .lsa-error')?.textContent,
+          active:document.activeElement?.className,
+        })),
+        requests:requests.map(r => r.action), errors,
+      });
+      throw error;
+    });
     assert.equal(await requestCount('enroll'), enrollment + 1);
     assert.equal(await requestCount('registration'), 1);
     for (const page of [desktop, phone, web]) {
@@ -368,29 +422,50 @@ async function contrast(page) {
     await phone.evaluate(() => selectSession('delivery-race'));
     await check(phone, '.lsa-state', '需要你核对');
     await phone.click('.lsa-disclosure');
-    await setField(phone, '.lsa-progress textarea', '只核对过第一条');
+    await setField(phone, '[data-field=reconcile]', '只核对过第一条');
+    const beforeAmendNavigation = await requestCount('control');
+    await control(phone, 'amend');
+    assert.equal(await phone.evaluate(() => document.activeElement.dataset.field), 'amend',
+      'A goal amendment must not focus the delivery reconciliation evidence field');
+    await phone.keyboard.type('updated goal');
+    assert.equal(await phone.$eval('[data-field=amend]', el => el.value), 'updated goal');
+    assert.equal(await phone.$eval('[data-field=reconcile]', el => el.value), '只核对过第一条');
+    await control(phone, 'cancel_amend');
+    assert.equal(await phone.evaluate(() => document.activeElement.dataset.control), 'amend');
+    assert.equal(await requestCount('control'), beforeAmendNavigation);
+    assert.equal(await requestCount('reconcile'), 0);
     delivery.unresolvedDeliveries = [{ deliveryId:'delivery-two', payload:{text:'第二条待核对消息'} }];
     delivery.revision++;
     await phone.evaluate(() => lingerSessionAutonomy.refresh());
     await check(phone, '.lsa-controls', '第二条待核对消息');
     assert.equal(await phone.$eval('.lsa-progress textarea', el => el.value), '');
     await check(phone, '.lsa-controls', '只核对过第一条');
-    await control(phone, 'reconcile');
+    await control(phone, 'reconcile:delivery-two:delivered');
     assert.equal(await requestCount('reconcile'), 0);
     await setField(phone, '.lsa-progress textarea', '已独立核对第二条');
-    await control(phone, 'reconcile');
+    unavailableReconcileSnapshot = true;
+    const negativeReconcile = '[data-control="reconcile:delivery-two:not_delivered"]';
+    await phone.focus(negativeReconcile);
+    await phone.keyboard.press('Enter');
+    await check(phone, '.lsa-action-status', '操作尚未确认');
+    await phone.waitForFunction(sel => document.querySelector(sel + ':not(:disabled)'), {}, negativeReconcile);
+    assert.match(await phone.evaluate(() => document.activeElement.textContent), /确认未送达/,
+      'A retry must not move keyboard focus to the opposite reconciliation decision');
+    await phone.keyboard.press('Enter');
     await check(phone, '.lsa-state', '已暂停');
-    assert.equal(requests.findLast(r => r.action === 'reconcile').deliveryId, 'delivery-two');
+    const reconciliations = requests.filter(r => r.action === 'reconcile');
+    assert.deepEqual(reconciliations.map(r => [r.deliveryId, r.accepted]), [['delivery-two', false], ['delivery-two', false]]);
+    assert.equal(reconciliations[0].operationId, reconciliations[1].operationId);
 
     await desktop.evaluate(() => selectSession('account-race'));
     await openForm(desktop);
     await setField(desktop, '.lsa-form textarea', '原账号未送达的目标');
     dropEnrollment = true;
-    await desktop.click('.chat-automation-primary');
+    await clickControl(desktop, '.chat-automation-primary');
     await check(desktop, '.chat-automation-primary', '核对并重试');
     const oldRequest = requests.findLast(r => r.action === 'enroll');
     switchOnRegistration = 'other-user-same-workspace';
-    await desktop.click('.chat-automation-primary');
+    await clickControl(desktop, '.chat-automation-primary');
     await desktop.waitForFunction(() => document.querySelector('.lsa-form textarea').value === '');
     assert.equal(requests.filter(r => r.action === 'enroll' && r.operationId === oldRequest.operationId).length, 1);
     assert.equal(goals.has('account-race'), false);
@@ -398,7 +473,7 @@ async function contrast(page) {
     await desktop.evaluate(() => lingerSessionAutonomy.refresh());
     await check(desktop, '.chat-automation-primary', '核对并重试');
     assert.equal(await desktop.$eval('.lsa-form textarea', el => el.value), oldRequest.requirement);
-    await desktop.click('.chat-automation-primary');
+    await clickControl(desktop, '.chat-automation-primary');
     await desktop.waitForFunction(() => !document.querySelector('#chat-automation').open);
     assert.equal(requests.filter(r => r.action === 'enroll' && r.operationId === oldRequest.operationId).length, 2);
 
@@ -406,12 +481,12 @@ async function contrast(page) {
     await openForm(desktop);
     await setField(desktop, '.lsa-form textarea', '可编辑的目标');
     rejectEnrollment = '历史与附件超过64MiB，请先明确本需求输入';
-    await desktop.click('.chat-automation-primary');
+    await clickControl(desktop, '.chat-automation-primary');
     await check(desktop, '.lsa-form .lsa-error', '历史与附件超过64MiB');
     assert.equal(await desktop.$eval('.lsa-form textarea', el => el.readOnly), false);
     assert.equal(await desktop.$eval('.lsa-form textarea', el => el.value), '可编辑的目标');
     await setField(desktop, '.lsa-form textarea', '已修改登记目标');
-    await desktop.click('.chat-automation-primary');
+    await clickControl(desktop, '.chat-automation-primary');
     await desktop.waitForFunction(() => !document.querySelector('#chat-automation').open);
     const corrections = requests.filter(r => r.action === 'enroll' && r.sessionId === 'large-history');
     assert.equal(corrections.length, 2);
@@ -421,7 +496,7 @@ async function contrast(page) {
     await openForm(desktop);
     await setField(desktop, '.lsa-form textarea', '当前账号自己的草稿');
     rejectEnrollment = 'autonomy_goal_account_changed';
-    await desktop.click('.chat-automation-primary');
+    await clickControl(desktop, '.chat-automation-primary');
     await check(desktop, '.lsa-form .lsa-error', '此会话的执行账号与当前账号不同');
     assert.equal(await desktop.$eval('.lsa-form textarea', el => el.readOnly), false);
     assert.equal(await desktop.$eval('.lsa-form textarea', el => el.value), '当前账号自己的草稿');
@@ -442,11 +517,15 @@ async function contrast(page) {
     assert.equal(await desktop.$eval('.lsa-form textarea', el => el.value), '');
     assert.ok(await desktop.evaluate(() => localStorage.getItem('linger.session-autonomy.pending.desktop.legacy-unknown')));
     assert.equal(requests.some(r => r.action === 'enroll' && r.operationId === 'legacy-unknown'), false);
+    unavailableRegistrationSession = 'legacy-bound';
     await desktop.evaluate(() => selectSession('legacy-bound'));
     await openForm(desktop);
     await check(desktop, '.chat-automation-primary', '核对并重试');
     assert.equal(await desktop.$eval('.lsa-form textarea', el => el.value), '旧版目标');
-    await desktop.click('.chat-automation-primary');
+    assert.equal(requests.filter(r => r.action === 'registration' && r.sessionId === 'legacy-bound').length, 2,
+      'A transient unavailable snapshot must not permanently consume the legacy lookup');
+    assert.equal(requests.filter(r => r.action === 'enroll' && r.operationId === 'legacy-bound').length, 0);
+    await clickControl(desktop, '.chat-automation-primary');
     await desktop.waitForFunction(() => !document.querySelector('#chat-automation').open);
     const legacy = requests.find(r => r.action === 'enroll' && r.operationId === 'legacy-bound');
     assert.deepEqual([legacy.checks[0].argv, legacy.outputs], [['node','original.cjs'], ['dist']]);
@@ -455,6 +534,8 @@ async function contrast(page) {
     preparation.goal.phase = 'needs_input';
     preparation.runtime.manualPreparation = '核对原会话可读取项目';
     goals.set(preparation.sessionId, preparation); goalScopes.set(preparation.sessionId, account);
+    scheduleRows.set(preparation.sessionId, [{ id: 'local-preparation-schedule', revision: 1, title: '当前会话的定时任务' }]);
+    scheduleRows.set('unrelated-fixture', [{ id: 'foreign-preparation-schedule', revision: 1, title: '其他会话的定时任务' }]);
     await phone.evaluate(() => selectSession('manual-preparation'));
     await check(phone, '.lsa-state', '需要你处理');
     await phone.click('.lsa-disclosure');
@@ -464,8 +545,54 @@ async function contrast(page) {
     await check(phone, '.lsa-state', '需要你处理');
     await control(phone, 'preparation');
     await setField(phone, '[data-field=prepare]', '已核对项目可读');
+    const beforeApprovals = requests.filter(r => r.control?.action === 'confirm_preparation').length;
+    await phone.evaluate(() => {
+      const set = Storage.prototype.setItem;
+      window.restoreDecisionStorage = () => { Storage.prototype.setItem = set; };
+      Storage.prototype.setItem = function(key, value) {
+        if (key.includes('.decision.prepare.')) throw Error('Fixture storage unavailable');
+        return set.call(this, key, value);
+      };
+    });
     await control(phone, 'confirm_preparation');
+    await check(phone, '.lsa-error', '无法保存任务操作');
+    assert.equal(requests.filter(r => r.control?.action === 'confirm_preparation').length, beforeApprovals);
+    await phone.evaluate(() => restoreDecisionStorage());
+
+    unavailableControlSnapshot = 'confirm_preparation';
+    await control(phone, 'confirm_preparation');
+    await check(phone, '.lsa-error', '操作尚未确认');
+    assert.equal(await phone.$eval('[data-field=prepare]', el => el.value), '已核对项目可读');
+    const heldPreparationStatus = new Promise(resolve => { holdNextStatus = resolve; });
+    const heldApproval = new Promise(resolve => { holdNextControl = resolve; });
+    await control(phone, 'confirm_preparation');
+    const releaseApproval = await heldApproval;
+    let latestEvidenceKey;
+    try {
+      assert.equal(await phone.$eval('[data-field=prepare]', el => el.readOnly), true,
+        'Editing must not suggest that evidence can still change after the request is sent');
+      latestEvidenceKey = await phone.evaluate(() => {
+        const key = Object.keys(localStorage).find(name => localStorage.getItem(name) === JSON.stringify('已核对项目可读'));
+        localStorage.setItem(key, JSON.stringify('另一窗口补充的核对草稿'));
+        return key;
+      });
+      assert.ok(latestEvidenceKey);
+    } finally { releaseApproval(); }
+    const releasePreparationStatus = await heldPreparationStatus;
+    try {
+      await phone.waitForFunction(() => !document.querySelector('[data-field="prepare"]'));
+      assert.match(await phone.$eval('.lsa-legacy', el => el.textContent), /当前会话的定时任务/);
+      assert.doesNotMatch(await phone.$eval('.lsa-legacy', el => el.textContent), /其他会话的定时任务/);
+    } finally { releasePreparationStatus(); }
+    const approvals = requests.filter(r => r.control?.action === 'confirm_preparation').slice(beforeApprovals);
+    assert.equal(approvals.length, 2);
+    assert.equal(approvals[0].operationId, approvals[1].operationId, 'Unavailable approval snapshot must reuse original operation ID');
     await check(phone, '.lsa-state', '执行中');
+    assert.equal(await phone.evaluate(key => JSON.parse(localStorage.getItem(key)), latestEvidenceKey), '另一窗口补充的核对草稿',
+      'Acknowledging the earlier evidence must not remove a newer saved draft');
+    assert.equal(approvals[1].control.evidence, '已核对项目可读');
+    scheduleRows.delete(preparation.sessionId);
+    scheduleRows.delete('unrelated-fixture');
 
     const folder = view('directory-result', '交付整个目录');
     folder.goal.phase = 'completed';
@@ -480,8 +607,29 @@ async function contrast(page) {
     await desktop.click('.lsa-disclosure');
     await control(desktop, 'result');
     await check(desktop, '.lsa-controls', 'dist/docs/readme.txt');
-    await control(desktop, 'artifact');
+    const focusArtifact = name => desktop.evaluate(text => {
+      [...document.querySelectorAll('.lsa-controls button')].find(el => el.textContent === text)?.focus();
+    }, name);
+    await focusArtifact('dist/docs/readme.txt');
+    await desktop.keyboard.press('Enter');
     assert.equal(await desktop.evaluate(() => window.previewedFile), folder.result.links[0]);
+    await focusArtifact('dist/result.txt');
+    folder.result = { ...folder.result, summary: '来自另一客户端的交付摘要' };
+    folder.revision++;
+    await desktop.evaluate(() => lingerSessionAutonomy.refresh());
+    assert.equal(await desktop.evaluate(() => document.activeElement.textContent), 'dist/result.txt',
+      'An unrelated result update must not focus a different artifact');
+    await desktop.keyboard.press('Enter');
+    assert.equal(await desktop.evaluate(() => window.previewedFile), folder.result.links[1]);
+    folder.result = { ...folder.result, artifactHash: 'd'.repeat(64),
+      paths:['dist/docs/readme.txt','dist/replacement.txt'],
+      links:[folder.result.links[0], '/__linger_artifacts/' + 'd'.repeat(64) + '/replacement.txt'] };
+    folder.revision++;
+    await desktop.evaluate(() => lingerSessionAutonomy.refresh());
+    await check(desktop, '.lsa-action-status', '交付版本已变化');
+    assert.doesNotMatch(await desktop.$eval('.lsa-controls', el => el.textContent), /dist\/result|dist\/replacement/);
+    await control(desktop, 'result');
+    await check(desktop, '.lsa-controls', 'dist/replacement.txt');
 
     account = null;
     await desktop.evaluate(() => selectSession('cursor-local-fixture'));
@@ -490,7 +638,7 @@ async function contrast(page) {
     await desktop.evaluate(() => lingerSessionAutonomy.refresh());
     assert.equal(await desktop.$eval('.lsa-form textarea', el => el.disabled), false);
     await setField(desktop, '.lsa-form textarea', 'Cursor 首个目标');
-    await desktop.click('.chat-automation-primary');
+    await clickControl(desktop, '.chat-automation-primary');
     await desktop.waitForFunction(() => !document.querySelector('#chat-automation').open);
     const cursorGoal = goals.get('cursor-local-fixture');
     cursorGoal.goal.phase = 'completed'; cursorGoal.goal.control_revision++; cursorGoal.revision++;
@@ -504,7 +652,7 @@ async function contrast(page) {
     await control(desktop, 'new_goal');
     await desktop.waitForFunction(() => !document.querySelector('.chat-automation-primary').disabled);
     await setField(desktop, '.lsa-form textarea', 'Cursor 下一个目标');
-    await desktop.click('.chat-automation-primary');
+    await clickControl(desktop, '.chat-automation-primary');
     await desktop.waitForFunction(() => !document.querySelector('#chat-automation').open);
     assert.equal(requests.findLast(r => r.action === 'enroll').previousGoalId, cursorGoal.goal.id);
     await desktop.evaluate(() => selectSession('detached-draft'));
@@ -515,14 +663,44 @@ async function contrast(page) {
     await desktop.evaluate(() => document.querySelector('.lsa-panel').remove());
     await desktop.waitForFunction(() => document.querySelector('#chat-automation .lsa-form textarea')?.value === '重挂表单后保留草稿');
 
+    await phone.evaluate(() => selectSession('ime-draft-no-goal'));
+    await openForm(phone);
+    await setField(phone, '.lsa-form textarea', '输入法选字期间保留草稿');
+    await phone.evaluate(() => {
+      const input = document.querySelector('#chat-automation .lsa-form textarea');
+      input.focus();
+      input.dispatchEvent(new KeyboardEvent('keydown', {
+        key:'Escape', isComposing:true, bubbles:true, cancelable:true,
+      }));
+    });
+    assert.equal(await phone.$eval('#chat-automation', n => n.open), true);
+    assert.equal(await phone.$eval('#chat-automation .lsa-form textarea', n => n.value), '输入法选字期间保留草稿');
+    await phone.keyboard.press('Escape');
+    await phone.waitForFunction(() => !document.querySelector('#chat-automation').open);
+
     const schedules = [
       { id: 'first', revision: 1, title: 'LongSchedule'.repeat(32) },
       { id: 'second', revision: 1, title: '第二个定时任务' },
     ];
     scheduleRows.set('scheduled-only', schedules);
+    await phone.reload(); // Start with an ordinary launcher entry, not a dialog closing animation/history event.
     await phone.evaluate(() => selectSession('scheduled-only'));
     await check(phone, '.lsa-state', '已启用定时任务');
-    await phone.click('.lsa-disclosure');
+    await phone.evaluate(() => {
+      document.querySelector('.chat-more-entry').click();
+      if (document.querySelector('#chat-actions-menu').hidden) throw Error('Automation menu did not open');
+      document.querySelector('.chat-auto-entry').click();
+    });
+    await phone.waitForFunction(() => document.querySelector('.lsa-progress').dataset.expanded === 'true' ||
+      document.querySelector('#chat-automation').open);
+    assert.equal(await phone.$eval('#chat-automation', el => el.open), false,
+      'The automation launcher should reveal an existing schedule, not a new-goal form');
+    assert.equal(await phone.evaluate(() => document.activeElement.className), 'lsa-disclosure');
+    await control(phone, 'new_goal');
+    await phone.waitForFunction(() => document.querySelector('#chat-automation').open &&
+      !document.querySelector('.chat-automation-primary').disabled);
+    await phone.keyboard.press('Escape');
+    await phone.waitForFunction(() => !document.querySelector('#chat-automation').open);
     await phone.waitForSelector('.lsa-detail', { visible: true });
     await phone.evaluate(() => document.querySelector('.lsa-disclosure').scrollIntoView());
     const layout = await phone.$eval('.lsa-detail-content', el => ({ visible: el.clientWidth, scroll: el.scrollWidth, width: innerWidth }));
@@ -533,6 +711,20 @@ async function contrast(page) {
     await phone.evaluate(() => lingerSessionAutonomy.refresh());
     await check(phone, '.lsa-legacy', '刷新后的第二个定时任务');
     assert.equal(await phone.evaluate(() => document.activeElement.dataset.control), 'disable_schedule:second');
+    const beforeScheduleChange = await requestCount('control_schedule');
+    schedules[1].title = '另一端修改后的定时任务';
+    schedules[1].revision++;
+    await phone.evaluate(() => lingerSessionAutonomy.refresh());
+    await check(phone, '.lsa-legacy', '另一端修改后的定时任务');
+    assert.equal(await phone.evaluate(() => document.activeElement.className), 'lsa-disclosure',
+      'An updated schedule must not inherit focus on a destructive control from its old revision');
+    assert.equal(await phone.$eval('[data-control="disable_schedule:second"]', el => el.getAttribute('aria-label')),
+      '停用定时任务：另一端修改后的定时任务');
+    await phone.keyboard.press('Enter');
+    assert.equal(await requestCount('control_schedule'), beforeScheduleChange);
+    assert.equal(await phone.$eval('.lsa-disclosure', el => el.getAttribute('aria-expanded')), 'false');
+    await phone.keyboard.press('Enter');
+    await phone.focus('[data-control="disable_schedule:second"]');
     await phone.keyboard.press('Escape');
     assert.equal(await phone.$eval('.lsa-disclosure', el => el.getAttribute('aria-expanded')), 'false');
     assert.equal(await phone.evaluate(() => document.activeElement.className), 'lsa-disclosure');
@@ -556,6 +748,269 @@ async function contrast(page) {
     assert.equal(disables[0].operationId, disables[1].operationId, 'Uncertain disable must retry the same operation ID');
     assert.equal(await phone.$eval('.lsa-legacy', el => el.querySelectorAll('.lsa-schedule').length), 1);
     (await heldScheduleStatus)();
+    for (const [index, page] of [desktop, phone].entries()) {
+      const session = 'pending-feedback-' + index;
+      const target = view(session, '等待响应反馈');
+      target.goal.phase = 'running';
+      goals.set(session, target); goalScopes.set(session, account);
+      await page.evaluate(id => selectSession(id), session);
+      await check(page, '.lsa-state', '执行中');
+      await page.click('.lsa-disclosure');
+      const beforeStop = await requestCount('control');
+      await control(page, 'stop_prompt');
+      assert.equal(await page.evaluate(() => document.activeElement.dataset.control), 'cancel_stop',
+        'The stop confirmation must focus its safe cancel action, not Pause');
+      await page.keyboard.press('Enter');
+      assert.equal(await page.evaluate(() => document.activeElement.dataset.control), 'stop_prompt');
+      assert.equal(await requestCount('control'), beforeStop);
+      unavailableControlSnapshot = 'pause';
+      const held = new Promise(resolve => { holdNextControl = resolve; });
+      await control(page, 'pause');
+      const release = await held;
+      try {
+        await check(page, '.lsa-action-status', '正在提交操作');
+        const status = await page.$eval('.lsa-action-status', el => {
+          const bounds = el.getBoundingClientRect();
+          return { outsideEvidence: !el.closest('.lsa-detail-content'), live: el.getAttribute('role'),
+            visible: bounds.top >= 0 && bounds.bottom <= window.visualViewport.height };
+        });
+        assert.deepEqual(status, { outsideEvidence: true, live: 'status', visible: true });
+        assert.equal(await page.$eval('[data-control=pause]', el => el.disabled), true);
+      } finally { release(); }
+      await check(page, '.lsa-action-status', '操作尚未确认');
+      await page.waitForFunction(() => !document.querySelector('[data-control=pause]').disabled);
+      assert.equal(await page.evaluate(() => document.activeElement.dataset.control), 'pause',
+        'A failed operation must return keyboard focus to its original retry control');
+      await page.keyboard.press('Enter');
+      await check(page, '.lsa-state', '已暂停');
+      assert.equal(await page.$eval('.lsa-action-status', el => el.textContent), '');
+      const beforeConfirm = await requestCount('control');
+      await control(page, 'stop_prompt');
+      await control(page, 'stop');
+      await check(page, '.lsa-state', '已停止');
+      assert.equal(await requestCount('control'), beforeConfirm + 1);
+      assert.equal(requests.findLast(r => r.action === 'control').control.action, 'stop');
+      goals.delete(session); goalScopes.delete(session);
+    }
+    const acceptance = view('acceptance-revision-race', '核对后验收交付');
+    acceptance.goal.phase = 'awaiting_acceptance';
+    acceptance.result = { artifactHash: 'c'.repeat(64), summary: '来自第一份交付' };
+    goals.set(acceptance.sessionId, acceptance); goalScopes.set(acceptance.sessionId, account);
+    await phone.evaluate(id => selectSession(id), acceptance.sessionId);
+    await check(phone, '.lsa-state', '待确认');
+    await phone.click('.lsa-disclosure');
+    const beforeAcceptance = requests.filter(r => r.control?.action === 'accept').length;
+    await control(phone, 'accept');
+    await check(phone, '.lsa-controls', '确认完成此版本');
+    assert.equal(await phone.evaluate(() => document.activeElement.dataset.control), 'cancel_accept');
+    assert.equal(requests.filter(r => r.control?.action === 'accept').length, beforeAcceptance);
+    // The result can be republished with a new hash before the control
+    // revision changes. Old confirmation must not approve the new result.
+    acceptance.result = { artifactHash: 'd'.repeat(64), summary: '来自第二份交付' };
+    acceptance.revision++;
+    await phone.evaluate(() => lingerSessionAutonomy.refresh());
+    await check(phone, '.lsa-action-status', '交付版本已变化');
+    assert.equal(await phone.$('[data-control=submit_accept]'), null);
+    assert.equal(requests.filter(r => r.control?.action === 'accept').length, beforeAcceptance);
+    await control(phone, 'accept');
+    await control(phone, 'submit_accept');
+    await check(phone, '.lsa-state', '已完成');
+    const acceptanceRequests = requests.filter(r => r.control?.action === 'accept');
+    assert.equal(acceptanceRequests.length, beforeAcceptance + 1);
+    assert.equal(acceptanceRequests.at(-1).control.artifact_hash, 'd'.repeat(64));
+    for (const committed of [true, false]) {
+      const target = view('pause-lost-' + committed, '验证暂停丢响应');
+      target.goal.phase = 'running';
+      goals.set(target.sessionId, target); goalScopes.set(target.sessionId, account);
+      await phone.evaluate(id => selectSession(id), target.sessionId);
+      await check(phone, '.lsa-state', '执行中');
+      await phone.click('.lsa-disclosure');
+      unavailableControlSnapshot = 'pause';
+      commitBeforeUnavailableControl = committed;
+      await control(phone, 'pause');
+      const pauses = () => requests.filter(r => r.goalId === target.goal.id && r.control?.action === 'pause');
+      assert.equal(pauses().length, 1);
+      if (committed) {
+        await check(phone, '.lsa-state', '已暂停');
+        assert.equal(await phone.$eval('.lsa-action-status', el => el.textContent), '',
+          'The old retry prompt must not contradict a newer authoritative goal state');
+        assert.ok(await phone.evaluate(op => Object.keys(localStorage).some(key => localStorage.getItem(key)?.includes(op)),
+          pauses()[0].operationId), 'An observed state change is not an operation receipt');
+      } else {
+        await check(phone, '.lsa-action-status', '操作尚未确认');
+        await phone.reload();
+        await phone.evaluate(id => selectSession(id), target.sessionId);
+        await check(phone, '.lsa-state', '执行中');
+        await phone.click('.lsa-disclosure');
+        await control(phone, 'pause');
+        await check(phone, '.lsa-state', '已暂停');
+        assert.deepEqual(pauses().map(r => r.operationId), [pauses()[0].operationId, pauses()[0].operationId],
+          'Same goal revision must replay the persisted operation across reload');
+      }
+    }
+    const offlineSession = 'offline-intake-fixture';
+    await phone.evaluate(id => {
+      lingerSessionAutonomy.setConnected(false);
+      selectSession(id);
+    }, offlineSession);
+    await phone.evaluate(() => showGoal());
+    await check(phone, '.lsa-capability-note', '连接中断');
+    assert.equal(await phone.$eval('.chat-automation-primary', el => el.disabled), true);
+    assert.equal(requests.filter(r => r.action === 'preflight' && r.sessionId === offlineSession).length, 0);
+    await phone.evaluate(() => lingerSessionAutonomy.setConnected(true));
+    await check(phone, '.lsa-capability-note', '可自动检查');
+    await phone.waitForFunction(() => !document.querySelector('.chat-automation-primary').disabled);
+    assert.equal(requests.filter(r => r.action === 'preflight' && r.sessionId === offlineSession).length, 1);
+    await setField(phone, '.lsa-form textarea', '断线重连后登记目标');
+    await clickControl(phone, '.chat-automation-primary');
+    await phone.waitForFunction(() => !document.querySelector('#chat-automation').open);
+    assert.equal(goals.get(offlineSession)?.goal.requirement, '断线重连后登记目标');
+    for (const [index, page] of [desktop, phone].entries()) {
+      const session = 'opening-focus-' + index;
+      await page.reload();
+      await page.evaluate(id => selectSession(id), session);
+      await openForm(page);
+      const held = new Promise(resolve => { heldPreflight = { session, resolve }; });
+      await page.evaluate(() => {
+        window.fixtureOldIntake = lingerSessionAutonomy.open();
+      });
+      const release = await held;
+      try {
+        await page.evaluate(async () => {
+          lingerSessionAutonomy.close();
+          await lingerSessionAutonomy.open();
+          document.querySelector('.chat-auto-close').focus();
+        });
+        assert.equal(await page.evaluate(() => document.activeElement.className), 'chat-auto-close');
+      } finally { release(); }
+      await page.evaluate(() => window.fixtureOldIntake);
+      assert.equal(await page.evaluate(() => document.activeElement.className), 'chat-auto-close',
+        'A response from the previously closed intake must not reopen the keyboard or steal focus');
+    }
+    await phone.reload();
+    const delayedResult = view('pending-transcript', '打开未缓存交付消息');
+    delayedResult.goal.phase = 'completed';
+    delayedResult.result = { messageId: 'fixture-delayed-result', summary: '需要加载原会话' };
+    goals.set(delayedResult.sessionId, delayedResult); goalScopes.set(delayedResult.sessionId, account);
+    await phone.evaluate(id => {
+      selectSession(id);
+      const originalTimeout = window.setTimeout;
+      window.fixtureRestoreTimer = () => { window.setTimeout = originalTimeout; };
+      window.setTimeout = (fn, ms, ...args) => originalTimeout(fn, ms === 12_000 ? 1_000 : ms, ...args);
+      window.fixtureHistoryLoads = 0;
+      window.fixtureLoadHistory = () => {
+        window.fixtureHistoryLoads++;
+        return new Promise(() => {});
+      };
+    }, delayedResult.sessionId);
+    await check(phone, '.lsa-state', '已完成');
+    await phone.click('.lsa-disclosure');
+    await control(phone, 'result');
+    await check(phone, '.lsa-action-status', '正在加载交付消息');
+    await phone.$eval('[data-control=result]', el => el.click());
+    assert.equal(await phone.evaluate(() => window.fixtureHistoryLoads), 1);
+    await check(phone, '.lsa-action-status', '加载交付消息超时');
+    assert.equal(await phone.$eval('.lsa-disclosure', el => el.getAttribute('aria-expanded')), 'true');
+    await phone.evaluate(() => {
+      fixtureRestoreTimer();
+      window.fixtureLoadHistory = () => {
+        window.fixtureHistoryLoads++;
+        const message = document.createElement('p');
+        message.dataset.msgId = 'fixture-delayed-result';
+        message.textContent = '重新加载后的交付结果';
+        document.querySelector('#messages').append(message);
+      };
+    });
+    await control(phone, 'result');
+    await phone.waitForSelector('[data-msg-id=fixture-delayed-result].lsa-result-highlight');
+    assert.equal(await phone.evaluate(() => window.fixtureHistoryLoads), 2);
+    const boundGoal = view('budget-hard-caps', '使用剩余可调整时间');
+    Object.assign(boundGoal.goal, {
+      phase: 'budget_exhausted', mode: 'off', max_rounds: 10_000, max_active_ms: 31_536_000_000 - 3_600_000,
+    });
+    goals.set(boundGoal.sessionId, boundGoal); goalScopes.set(boundGoal.sessionId, account);
+    await phone.evaluate(id => selectSession(id), boundGoal.sessionId);
+    await check(phone, '.lsa-state', '已达到任务上限');
+    await phone.click('.lsa-disclosure');
+    assert.equal(await phone.$eval('[data-control=raise_budget]', el => el.textContent), '增加 1 小时',
+      'Do not advertise rounds or a full day when only one hour is available');
+    await control(phone, 'raise_budget');
+    await check(phone, '.lsa-state', '已暂停');
+    assert.deepEqual(requests.findLast(r => r.control?.action === 'raise_budget').control,
+      { action:'raise_budget', max_rounds:10_000, max_active_ms:31_536_000_000 });
+    boundGoal.goal.phase = 'budget_exhausted';
+    boundGoal.revision++;
+    await phone.evaluate(() => lingerSessionAutonomy.refresh());
+    await check(phone, '.lsa-state', '已达到任务上限');
+    assert.equal(await phone.$('[data-control=raise_budget]'), null, 'Do not dispatch a no-op budget increase at both hard caps');
+    await check(phone, '.lsa-summary', '已达可配置上限');
+    assert.equal(requests.filter(r => r.goalId === boundGoal.goal.id && r.control?.action === 'raise_budget').length, 1);
+    await phone.reload();
+    const scopeSession = 'preflight-account-switch';
+    await phone.evaluate(id => selectSession(id), scopeSession);
+    await openForm(phone);
+    await check(phone, '.lsa-capability-note', '可自动检查');
+    const previousScope = account;
+    const replacementScope = 'fixture-manual-account';
+    preflightModeByAccount.set(replacementScope, 'manual_acceptance_required');
+    const heldAccountPreflight = new Promise(resolve => { heldPreflight = { session:scopeSession, resolve }; });
+    await phone.evaluate(() => {
+      window.fixturePreflightResponses = [];
+      lingerSessionAutonomy.setConnected(false);
+      lingerSessionAutonomy.setConnected(true);
+    });
+    const releaseAccountPreflight = await heldAccountPreflight;
+    try {
+      await phone.evaluate(() => lingerSessionAutonomy.refresh());
+      const oldPreflightCount = requests.filter(r => r.action === 'preflight' && r.sessionId === scopeSession).length;
+      account = replacementScope;
+      await phone.evaluate(() => lingerSessionAutonomy.refresh());
+      await check(phone, '.lsa-capability-note', '最终结果需要你验收');
+      assert.equal(requests.filter(r => r.action === 'preflight' && r.sessionId === scopeSession).length, oldPreflightCount + 1);
+    } finally { releaseAccountPreflight(); }
+    await phone.waitForFunction(id => fixturePreflightResponses.some(([session, mode]) => session === id &&
+      mode === 'automatic_checks_available'), {}, scopeSession);
+    assert.match(await phone.$eval('.lsa-capability-note', el => el.textContent), /最终结果需要你验收/,
+      'A late response for the previous account must not overwrite the current permissions');
+    account = previousScope;
+    await phone.reload();
+    const abaGoal = view('account-aba-mutations', '隔离切回账号后的新操作');
+    abaGoal.goal.phase = 'running';
+    goals.set(abaGoal.sessionId, abaGoal); goalScopes.set(abaGoal.sessionId, account);
+    const originalScope = account;
+    await phone.evaluate(id => selectSession(id), abaGoal.sessionId);
+    await check(phone, '.lsa-state', '执行中');
+    await phone.click('.lsa-disclosure');
+    unavailableControlSnapshot = 'pause';
+    const holdOldPause = new Promise(resolve => { holdNextControl = resolve; });
+    await control(phone, 'pause');
+    const releaseOldPause = await holdOldPause;
+    let releaseNewStop;
+    try {
+      account = 'fixture-aba-other-account';
+      await phone.evaluate(() => lingerSessionAutonomy.refresh());
+      await phone.waitForFunction(() => document.querySelector('.lsa-progress').hidden);
+      account = originalScope;
+      await phone.evaluate(() => lingerSessionAutonomy.refresh());
+      await check(phone, '.lsa-state', '执行中');
+      await phone.click('.lsa-disclosure');
+      await control(phone, 'stop_prompt');
+      const holdNewStop = new Promise(resolve => { holdNextControl = resolve; });
+      await control(phone, 'stop');
+      releaseNewStop = await holdNewStop;
+      releaseOldPause();
+      await phone.waitForFunction(id => window.fixtureControlResponses?.some(([goal, action, available]) =>
+        goal === id && action === 'pause' && available === false), {}, abaGoal.goal.id);
+      assert.equal(await phone.$eval('.lsa-action-status', el => el.textContent), '正在提交操作…',
+        'Old account incarnation must not overwrite the latest pending action');
+      assert.equal(await phone.$eval('[data-control=stop]', el => el.disabled), true);
+      assert.equal(requests.filter(r => r.goalId === abaGoal.goal.id && r.control?.action === 'stop').length, 1);
+    } finally {
+      releaseOldPause();
+      releaseNewStop?.();
+      account = originalScope;
+    }
+    await check(phone, '.lsa-state', '已停止');
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({ ok: true, clients: 3, minWidth: 320, simulatedKeyboardHeight: 410,
       minContrast: Number(minContrast.toFixed(2)), modelCalls: 0, screenshots: output }));

@@ -2323,6 +2323,54 @@ fn restart_during_review_dispatches_requested_repair_once() {
 }
 
 #[test]
+fn scheduler_native_inbox_skips_parked_receipts_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workflows.db");
+    let repo = Repository::open(&path).unwrap();
+    let parked = start(&repo, false);
+    let healthy = {
+        let definition = definition(false);
+        let sessions = definition.steps.iter().map(|step| (
+            step.id.clone(), format!("{}-healthy-{}", step.target.engine, step.id),
+        )).collect();
+        engine::start(&repo, definition, "Healthy task".into(), None, sessions, None, None, NOW).unwrap()
+    };
+    let parked = repo.update(&parked.id, parked.revision, "runtime_error", NOW + 1, |run| {
+        run.status = RunStatus::NeedsReconcile;
+        run.reason = Some("runtime_error:review_baseline_hash_missing".into());
+        Ok(true)
+    }).unwrap();
+    let mut blocked_event = event(&parked, None, None);
+    for index in 0..100 {
+        blocked_event.body = format!("parked completion {index}");
+        repo.enqueue_native(&parked.id, &blocked_event).unwrap();
+    }
+    let healthy_event = event(&healthy, None, None);
+    repo.enqueue_native(&healthy.id, &healthy_event).unwrap();
+    drop(repo);
+
+    let repo = Repository::open(&path).unwrap();
+    let scheduled = repo.scheduler_native_events().unwrap();
+    assert_eq!(scheduled.len(), 1);
+    assert_eq!(scheduled[0].1, healthy.id);
+    let reconciliation = repo.native_events().unwrap();
+    assert_eq!(reconciliation.len(), 100);
+    assert!(reconciliation.iter().all(|(_, id, _)| id == &parked.id));
+    let healthy_evidence = repo.native_events_for_attempt(&healthy_event.dispatch_id, &healthy_event.session_id).unwrap();
+    assert_eq!(healthy_evidence.len(), 1);
+    assert_eq!(healthy_evidence[0].1, healthy.id);
+    assert!(repo.native_events_for_attempt(&healthy_event.dispatch_id, &blocked_event.session_id).unwrap().is_empty());
+    assert_eq!(repo.native_events_for_attempt(&blocked_event.dispatch_id, &blocked_event.session_id).unwrap().len(), 100);
+
+    repo.update(&parked.id, parked.revision, "stop_requested", NOW + 2, |run| {
+        run.status = RunStatus::Stopping;
+        Ok(true)
+    }).unwrap();
+    assert_eq!(repo.scheduler_native_events().unwrap()[0].1, parked.id,
+        "stopping still receives native evidence despite a prior runtime error");
+}
+
+#[test]
 fn restart_requires_resume_when_a_claimed_send_is_confirmed_unsent() {
     let repo = Repository::memory();
     let client = Fake::default();
@@ -2524,6 +2572,47 @@ fn stop_racing_send_waits_for_its_receipt_then_cancels_that_turn() {
             .status,
         RunStatus::Stopped
     );
+}
+
+#[test]
+fn failed_execution_cannot_replace_evidence_for_an_accepted_snapshot() {
+    let repo = Repository::memory();
+    let fake = Fake::default();
+    let plan = send(&repo, &start(&repo, true), &fake);
+    let execute = send(&repo, &finish(&repo, &plan, None, None), &fake);
+    let mut accepted = event(&execute, None, Some("snapshot-a"));
+    accepted.code_diff = Some("+accepted A".into());
+    accepted.verification = Some(serde_json::json!({"snapshotId":"snapshot-a","status":"passed"}));
+    let review = engine::observe(&repo, &execute.id, &accepted, NOW + 4).unwrap();
+    let review = send(&repo, &review, &fake);
+    let repair = send(&repo, &finish(&repo, &review, Some(Verdict::ChangesRequested), Some("snapshot-a")), &fake);
+
+    let mut malformed = event(&repair, None, Some("snapshot-b"));
+    malformed.body = "repaired but missing result block".into();
+    malformed.code_diff = Some("+attempted B".into());
+    malformed.verification = Some(serde_json::json!({"snapshotId":"snapshot-b","status":"not_run"}));
+    let bundle = serde_json::json!({"snapshot":"snapshot-b","diff":malformed.code_diff,"checks":malformed.verification});
+    let key = format!("snapshot:{}", malformed.dispatch_id);
+    repo.put_meta(&key, &bundle).unwrap();
+    let correcting = engine::observe(&repo, &repair.id, &malformed, NOW + 8).unwrap();
+    let correcting = send(&repo, &correcting, &fake);
+    let correction = correcting.active_attempt().unwrap();
+    assert_eq!(correction.correction_snapshot_id.as_deref(), Some("snapshot-b"));
+    assert_eq!(super::runtime::correction_execution_bundle(&repo, &correcting, correction, "snapshot-b").unwrap(), bundle);
+
+    let mut failed = event(&correcting, None, Some("snapshot-b"));
+    failed.code_diff = malformed.code_diff.clone();
+    failed.verification = malformed.verification.clone();
+    failed.body = format!("```linger-workflow-result\n{}\n```", serde_json::json!({
+        "version":1,"dispatchId":failed.dispatch_id,"status":"failed","summary":"repair could not complete"
+    }));
+    let settled = engine::observe(&repo, &repair.id, &failed, NOW + 9).unwrap();
+    assert_eq!(settled.status, RunStatus::NeedsInput);
+    assert_eq!(settled.code_snapshot_id.as_deref(), Some("snapshot-a"));
+    assert_eq!(settled.code_diff, "+accepted A");
+    assert_eq!(settled.verification, accepted.verification.unwrap());
+    assert_eq!(settled.artifacts.last().unwrap().code_snapshot_id.as_deref(), Some("snapshot-b"));
+    assert_eq!(repo.meta(&key).unwrap(), Some(bundle));
 }
 
 #[test]

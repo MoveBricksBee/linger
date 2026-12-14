@@ -190,6 +190,39 @@ test('desktop discovery adds each current account once and confirms before addin
 });
 
 
+test('desktop discovery retries once after a concurrent edit and clears a failed login badge', async () => {
+  const fixture = await openFixture({ discoverCurrent: true });
+  try {
+    const { desktop, states, requests, detectionDelays } = fixture;
+    const cursor = states.get('cursor');
+    let release;
+    detectionDelays.set('cursor', new Promise(resolve => { release = resolve; }));
+    try {
+      await choose(desktop, 'Cursor');
+      await desktop.waitForFunction(() => document.querySelector('.linger-account-detection').textContent.includes('正在检测'));
+      cursor.revision++;
+    } finally {
+      detectionDelays.delete('cursor');
+      release();
+    }
+    await desktop.waitForFunction(() => document.querySelector('.linger-account-detection').textContent.includes('已添加'));
+    const probeRequests = () => requests.filter(r => r.clientId === 'cursor' && r.command.action === 'detectCurrent');
+    assert.deepEqual(probeRequests().map(r => r.command.revision), [1, 2]);
+    assert.equal(requests.filter(r => r.clientId === 'cursor' && r.command.action === 'registerCurrent').length, 1);
+    const hasBadge = () => desktop.evaluate(() => [...document.querySelectorAll('.linger-account-priority')]
+      .some(span => span.textContent === '当前登录'));
+    assert.equal(await hasBadge(), true);
+    cursor.fixtureDetectionError = '无法核验当前登录';
+    await desktop.evaluate(() => [...document.querySelectorAll('button')]
+      .find(button => button.textContent.trim() === '重新检测').click());
+    await desktop.waitForFunction(() => document.querySelector('.linger-account-detection').textContent.includes('无法核验当前登录'));
+    assert.equal(await hasBadge(), false);
+    assert.equal(probeRequests().length, 3, 'ordinary failures are not retried');
+  } finally {
+    await fixture.close();
+  }
+});
+
 test('selecting the Grok Bot account refreshes the native login marker', async () => {
   const discovery = await openFixture({ discoverCurrent: true });
   try {

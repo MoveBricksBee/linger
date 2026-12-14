@@ -2133,7 +2133,7 @@ function lingerMobileLoadWorkflows() {
   style.rel = 'stylesheet';
   style.href = '/workflows.css?v=ui-review-20261213';
   const script = window.lingerWorkflows ? null : document.createElement('script');
-  if (script) script.src = '/workflows.js?v=ui-review-20261213';
+  if (script) script.src = '/workflows.js?v=execution-ui-review-20261214-18';
   const assets = script ? [style, script] : [style];
   lingerMobileWorkflowAssets = Promise.all(assets.map(asset => new Promise((resolve, reject) => {
     asset.addEventListener('load', resolve, { once: true });
@@ -2902,6 +2902,10 @@ window.lingerStartMobile = async function (context) {
     }
   }
 
+  // A workflow receipt may survive a reload inside this authenticated workspace,
+  // but must never be reused after an account, pairing or workspace change.
+  api.workflowReceiptScope = () => !context.stopped && !context.frozen && context.scope
+    ? JSON.stringify([context.scope, context.identityEpoch, context.metadata?.generation]) : null;
   window.lingerMobileApi = api;
   const chatgptLifecycleUi = window.lingerChatgptLifecycle;
   const requestChatgptLifecycle = args => api('/api/chatgpt/lifecycle', args, { background: true });
@@ -9199,13 +9203,22 @@ window.lingerStartMobile = async function (context) {
     }
   }
 
+  function assertFixedReplySession(sessionId) {
+    if (context.stopped || context.frozen || !sessionId || sessionId !== view) {
+      throw Error('会话已切换，自动回复草稿已保留。');
+    }
+  }
+
   async function prepareFixedReply(sessionId) {
+    assertFixedReplySession(sessionId);
     const row=frame?.sessions?.find(s=>s.id===sessionId);
     if(!row?.sessionAutonomyManaged&&!row?.sessionAutonomyMode)return;
     const request=body=>api('/api/session-autonomy',body);
     let status=await request({action:'status',sessionId});
     let current=[...(status.goals||[])].reverse().find(v=>v.sessionId===sessionId);
     if(!current)throw Error('未能核对当前执行方式，请刷新后重试');
+    const goalId=current.goal.id;
+    assertFixedReplySession(sessionId);
     if(current.goal.mode!=='auto_reply'){
       context.automationTransitions.set(sessionId,'正在切换：等待原执行停止');context.chatAutomation?.refreshState();
       status=await request({action:'control',operationId:'reply-mode-'+crypto.randomUUID(),goalId:current.goal.id,expectedRevision:current.goal.control_revision,control:{action:'set_mode',mode:'auto_reply'}});
@@ -9213,12 +9226,16 @@ window.lingerStartMobile = async function (context) {
     }
     if(!current?.legacyAutoReplyReady){context.automationTransitions.set(sessionId,'正在切换：等待原执行停止');context.chatAutomation?.refreshState();}
     const revision=current?.goal.control_revision,deadline=Date.now()+30000;
-    while(!current?.legacyAutoReplyReady){
-      if(context.stopped||context.frozen)throw Error('account_context_stopped');
-      if(current?.goal.mode!=='auto_reply'||current?.goal.control_revision!==revision)throw Error('执行方式已变化，已取消这次自动回复启用');
-      if(current?.unresolvedDeliveries?.length||current?.goal.phase==='needs_input')throw Error('原执行需要核对，尚未启用自动回复；请先处理按目标执行面板中的提示');
+    while(true){
+      assertFixedReplySession(sessionId);
+      if(current?.goal.id!==goalId||current.goal.mode!=='auto_reply'||current.goal.control_revision!==revision){
+        throw Error('执行方式已变化，请重新核对后启用自动回复。');
+      }
+      if(current.unresolvedDeliveries?.length||current.goal.phase==='needs_input')throw Error('原执行需要核对，尚未启用自动回复；请先处理按目标执行面板中的提示');
+      if(current.legacyAutoReplyReady)break;
       if(Date.now()>=deadline)throw Error('原执行仍在收束，尚未启用自动回复；稍后重新选择启用时长');
       await new Promise(resolve=>globalThis.setTimeout(resolve,500));
+      assertFixedReplySession(sessionId);
       status=await request({action:'status',sessionId});current=[...(status.goals||[])].reverse().find(v=>v.sessionId===sessionId);
     }
     const live=frame?.sessions?.find(s=>s.id===sessionId);if(live)live.sessionAutonomyMode='auto_reply';
@@ -9228,7 +9245,15 @@ window.lingerStartMobile = async function (context) {
     const next = Object.assign({}, body || {});
     if (view && !next.sessionId && !next.draftSessionId) next.sessionId = view;
     const mine = ++busyApplyGen,target=next.sessionId||next.draftSessionId||'';busyOperationOwners.set(target,mine);const modeError=$('busy-mode-error');if(modeError)modeError.textContent='';
-    const operation=async()=>{if(next.enabled===true)await prepareFixedReply(next.sessionId);if(busyOperationOwners.get(target)!==mine)throw Error('automation_update_superseded');return api('/api/busy-auto',next);};
+    const inlineTransport = next.enabled === false && context.chatAutomation?.isOpen();
+    const operation=async()=>{
+      if(next.enabled===true){
+        await prepareFixedReply(next.sessionId);
+        assertFixedReplySession(next.sessionId);
+      }
+      if(busyOperationOwners.get(target)!==mine)throw Error('automation_update_superseded');
+      return api('/api/busy-auto',next,{background:inlineTransport});
+    };
     return operation().then((res) => {
       if (mine !== busyApplyGen) return res;
       if (!res || res.ok === false) {
@@ -9246,13 +9271,16 @@ window.lingerStartMobile = async function (context) {
       return res;
     }).catch((error) => {
       if (mine !== busyApplyGen||context.stopped||context.frozen||target!==view) return;
-      const text = String(error);
-      if (!text.includes('auth') && !text.includes('offline')) {
-        const message = text.includes('autonomy_auto_reply_not_ready') ? '原执行尚未停止，请等待方式切换完成'
-          : text.includes('autonomy_revision_conflict') ? '状态已变化，请重新选择启用时长' : text.replace(/^Error: /, '');
-        if (modeError) modeError.textContent = message;
-        if (!modeError?.getClientRects().length) showToast(message);
-      }
+      const text = String(error?.message || error).replace(/^Error: /, '');
+      // The native dialog is above the app toast. Keep transport errors visible
+      // next to the control while avoiding a second toast outside the dialog.
+      const transportMessage = text === 'offline' ? '桌面 Linger 不在线，重新连接后先核对自动回复状态'
+        : text === 'auth 403' ? '桌面端已关闭手机同步'
+        : text === 'auth 401' ? (token ? '配对已失效，请重新扫码' : '登录已失效，请重新登录') : '';
+      const message = transportMessage || (text.includes('autonomy_auto_reply_not_ready') ? '原执行尚未停止，请等待方式切换完成'
+        : text.includes('autonomy_revision_conflict') ? '状态已变化，请重新选择启用时长' : text);
+      if (modeError) modeError.textContent = message;
+      if ((inlineTransport || !transportMessage) && !modeError?.getClientRects().length) showToast(message);
     }).finally(()=>{if(busyOperationOwners.get(target)===mine){context.automationTransitions.delete(target);context.chatAutomation?.refreshState();}});
   }
 
@@ -16179,9 +16207,13 @@ window.lingerStartMobile = async function (context) {
   $('busy-btn').addEventListener('click', openBusySheet);
   $('busy-close').addEventListener('click', closeBusySheet);
   $('busy-off').addEventListener('click', () => {
-    postBusy({ enabled: false }).then((res) => {
-      if (res && res.ok) showSuccess('这场自动回复已关闭');
-    });
+    const stop = async sessionId => {
+      const res = await postBusy({ sessionId, enabled: false });
+      if (res?.ok && sessionId === view) showSuccess('这场自动回复已关闭');
+      return res;
+    };
+    if (context.chatAutomation?.stopReply) void context.chatAutomation.stopReply(stop);
+    else if (view) void stop(view);
   });
   $('busy-sheet').addEventListener('click', (ev) => {
     const step = ev.target.closest('[data-step]');

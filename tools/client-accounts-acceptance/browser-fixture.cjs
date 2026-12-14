@@ -95,6 +95,8 @@ window.lingerClientAccounts.mountManagement(document.querySelector('main'), asyn
       if (discoverCurrent && surface === 'desktop' && command.action === 'detectCurrent') {
         const delay = detectionDelays.get(clientId);
         if (delay) await delay;
+        if (command.revision !== state.revision) return json(409, { error: '账号列表已改变，请刷新' });
+        if (state.fixtureDetectionError) return json(409, { error: state.fixtureDetectionError });
         const label = `${clientId} fixture D`;
         return json(200, state.accounts.some(row => row.id === 'D')
           ? { status: 'registered', currentId: 'D', label, revision: state.revision }
