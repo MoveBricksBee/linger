@@ -1214,6 +1214,53 @@ fn p0_preview_new_clients_and_workspace_validation() {
 }
 
 #[test]
+fn grok_handoff_rejects_signed_out_targets_and_only_defaults_to_eligible_clients() {
+    let env = TestEnv::new();
+    env.add_session(
+        "chatgpt-grok-gate", "需要转移", Some("chatgpt"), Some(&env.workspace_a),
+        json!({"pageThreadId": "fixture-thread"}),
+        &[("user", "规划任务"), ("assistant", "计划已整理")],
+    );
+    let mut create_env = CreateEnvironment::default();
+    for engine in ["cursor", "grok-bot", "claude", "antigravity", "kiro", "kiro-ide"] {
+        create_env.installations.insert(engine.into(), ClientInstallStatus { installed: false, detail: None });
+    }
+    create_env.installations.insert("grok".into(), ClientInstallStatus::default());
+    let backend = FakeBackend::new(vec![DeliveryOutcome::Accepted]);
+    let runtime = Runtime::open(&env.root.join("grok-login-gate"));
+    runtime.set_backend(backend.clone());
+    let spec = TargetCreateSpec { engine: "grok".into(), ..Default::default() };
+    let preview = |ctx: &CreateEnvironment, target, signed_out| runtime.preview_with_env(
+        &env.store, &env.wait, "chatgpt-grok-gate", None, Some(HandoffTargetMode::CreateNew),
+        target, Some(HandoffMode::NativeArchive), None, false, None, signed_out, None, false, ctx,
+    ).unwrap();
+
+    let default = preview(&create_env, None, false);
+    assert_eq!(default.selected_create_spec.unwrap().engine, "chatgpt");
+    let blocked = default.new_clients.iter().find(|item| item.id == "grok").unwrap();
+    assert!(!blocked.available && blocked.account_blocked);
+    assert!(blocked.unavailable_reason.as_deref().unwrap().contains("登录"));
+    let explicit = preview(&create_env, Some(spec.clone()), false);
+    assert!(!explicit.selected_create_available);
+    assert_eq!(explicit.selected_create_spec.unwrap().engine, "grok");
+    let none = preview(&create_env, None, true);
+    assert!(!none.selected_create_available && none.selected_create_spec.is_none());
+    let error = runtime.start_with_create(
+        &env.store, &env.wait, "op-grok-signed-out", "chatgpt-grok-gate",
+        HandoffTargetMode::CreateNew, None, Some(spec), HandoffMode::NativeArchive,
+        None, false, None, false, None, false, &create_env,
+    ).unwrap_err();
+    assert!(error.contains("登录"), "{error}");
+    assert!(backend.created_specs().is_empty() && backend.sends().is_empty());
+
+    // A verified browser login keeps Grok available for genuine cross-client transfers.
+    create_env.grok_login_blocker = None;
+    let allowed = preview(&create_env, None, false);
+    assert_eq!(allowed.selected_create_spec.unwrap().engine, "grok");
+    assert!(allowed.selected_create_available);
+}
+
+#[test]
 fn p0_start_create_new_offline_idempotent_and_inherits_title() {
     let env = TestEnv::new();
     let ws_a = env.workspace_a.clone();

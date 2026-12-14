@@ -1601,17 +1601,41 @@ pub(crate) fn open_grok_cli_session(
     cwd: &str,
     model: &str,
 ) -> Result<Value, String> {
+    open_grok_session_inner(store, wait, cwd, model, false)
+}
+
+pub(crate) fn open_grok_cli_handoff_session(
+    store: &Store,
+    wait: &WaitState,
+    cwd: &str,
+    model: &str,
+) -> Result<Value, String> {
+    open_grok_session_inner(store, wait, cwd, model, true)
+}
+
+fn open_grok_session_inner(
+    store: &Store,
+    wait: &WaitState,
+    cwd: &str,
+    model: &str,
+    handoff: bool,
+) -> Result<Value, String> {
     let cwd = cwd.trim();
     if cwd.is_empty() {
         return Err("缺少工作区路径".into());
     }
     let cwd = cwd.to_string();
+    let runtime = crate::platforms::grok::runtime_for_creation(store, &cwd, model.trim())?;
+    // At asynchronous execution time, check the actual routed account again
+    // before writing project rules or creating a target session.
+    if handoff {
+        runtime.verify_handoff_account()?;
+    }
     match crate::commands::ensure_workspace_rule(&cwd) {
         Ok(true) => eprintln!("[workspace] grok 项目写入 linger 规则: {cwd}"),
         Ok(false) => {}
         Err(error) => eprintln!("[workspace] grok 项目写规则失败 {cwd}: {error}"),
     }
-    let runtime = crate::platforms::grok::runtime_for_creation(store, &cwd, model.trim())?;
     runtime.attach_wait(wait);
     let linger_id = runtime.create_session(&cwd)?;
     let acp = linger_id

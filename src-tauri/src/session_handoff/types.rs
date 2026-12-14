@@ -344,6 +344,8 @@ pub struct NewTargetClientOption {
     pub default_engine: String,
     pub default_transport: Option<String>,
     pub available: bool,
+    #[serde(default)]
+    pub account_blocked: bool,
     pub unavailable_reason: Option<String>,
     pub requires_workspace: bool,
     pub auto_writes_rules: bool,

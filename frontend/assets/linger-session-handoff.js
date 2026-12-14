@@ -568,7 +568,7 @@
     if (!openState || !openState.advancedOpen || openState.targetMode !== 'create_new') return;
     const state = openState;
     const spec = state.targetCreate;
-    if (!spec?.engine || spec.engine === 'grok-bot') return;
+    if (!spec?.engine || spec.engine === 'grok-bot' || isAccountBlocked(state)) return;
     const key = [spec.engine, spec.transport || '', spec.workspace || ''].join('|');
     if (openState.modelCatalogKey === key && openState.modelCatalog) return;
     openState.modelCatalogKey = key;
@@ -623,11 +623,8 @@
       if (openState.targetMode === 'existing' && preview.selectedTargetId) {
         openState.targetId = preview.selectedTargetId;
       }
-      if (openState.targetMode === 'create_new' && preview.selectedCreateSpec) {
-        openState.targetCreate = {
-          ...(openState.targetCreate || {}),
-          ...preview.selectedCreateSpec,
-        };
+      if (openState.targetMode === 'create_new') {
+        openState.targetCreate = preview.selectedCreateSpec || null;
       }
       openState.loading = false;
       renderModal();
@@ -709,12 +706,18 @@
     }
   }
 
+  function isAccountBlocked(state) {
+    const engine = state?.targetCreate?.engine;
+    return Boolean(engine && state.preview?.newClients?.some(client =>
+      client.accountBlocked && client.defaultEngine === engine));
+  }
+
   async function handleStartTransfer() {
     const state = openState;
     if (!state?.preview || state.loading || state.submitting) return;
     const isCreateNew = state.targetMode === 'create_new';
     if (!isCreateNew && !state.targetId) return;
-    if (isCreateNew && (!state.preview.selectedCreateAvailable || !state.targetCreate?.engine)) return;
+    if (isCreateNew && (!state.preview.selectedCreateAvailable || !state.targetCreate?.engine || isAccountBlocked(state))) return;
     const payload = {
       op: 'start',
       operationId: genOpId('handoff-start'),
@@ -748,6 +751,11 @@
       schedulePolling();
     } catch (err) {
       const message = err?.message || String(err);
+      // The backend rechecks Grok on submit. Refresh its card when that
+      // check rejects a preview made before logout or an account switch.
+      if (openState === state && payload.targetCreate?.engine === 'grok') {
+        await loadPreview();
+      }
       if (openState === state) state.error = message;
       if (!/cancel/i.test(message)) showToast('转移失败：' + message, 'error');
     } finally {
@@ -1067,13 +1075,14 @@
               h.targetEngine +
               ')'
           );
-          const badges = make('div', 'lsh-client-card__badges');
+          const badges = make('div', 'lsh-history-card__badges');
           if (h.targetCreated || h.targetMode === 'create_new') {
             badges.append(make('span', 'lsh-pill lsh-pill--new', '自动新建'));
           }
-          badges.append(
-            make('span', 'lsh-pill' + (h.phase === 'completed' ? ' lsh-pill--online' : ''), formatPhase(h.phase))
-          );
+          const phaseText = formatPhase(h.phase);
+          const phase = make('span', 'lsh-pill' + (h.phase === 'completed' ? ' lsh-pill--online' : ''), phaseText);
+          phase.title = phaseText;
+          badges.append(phase);
           top.append(routeWrap, badges);
           const msg = make('div', 'lsh-history-card__msg', h.statusMessage || '');
           card.append(top, msg);
@@ -1333,10 +1342,10 @@
         const currentSpec = state.targetCreate || preview.selectedCreateSpec || {};
         const selectedClient =
           newClients.find(
-            c =>
+            c => !c.accountBlocked && (
               c.defaultEngine === currentSpec.engine ||
-              (c.variants || []).some(v => v.engine === currentSpec.engine)
-          ) || newClients[0];
+              (c.variants || []).some(v => v.engine === currentSpec.engine))
+          );
 
         const grid = make('div', 'lsh-client-grid');
         for (const client of newClients) {
@@ -1351,6 +1360,7 @@
           card.dataset.newClient = client.id;
           card.dataset.role = 'handoff-client-' + client.id;
           card.setAttribute('aria-pressed', String(Boolean(isSelected)));
+          if (client.accountBlocked) card.setAttribute('aria-disabled', 'true');
           card.dataset.engine = client.defaultEngine;
           const head = make('div', 'lsh-client-card__head');
           head.append(clientIconNode(client.id), make('span', '', client.label));
@@ -1359,8 +1369,8 @@
           badges.append(
             make(
               'span',
-              'lsh-pill ' + (client.available ? 'lsh-pill--online' : 'lsh-pill--warn'),
-              client.available ? '可新建' : '需调整'
+              'lsh-pill ' + (client.available && !client.accountBlocked ? 'lsh-pill--online' : 'lsh-pill--warn'),
+              client.available && !client.accountBlocked ? '可新建' : client.accountBlocked ? '未确认登录' : '需调整'
             ),
             make(
               'span',
@@ -1369,7 +1379,12 @@
             )
           );
           card.append(head, badges);
+          if (client.accountBlocked) {
+            card.append(make('span', 'lsh-client-card__reason',
+              client.unavailableReason || '请先在电脑上登录 Grok CLI'));
+          }
           card.addEventListener('click', () => {
+            if (client.accountBlocked || state.submitting) return;
             const nextAgent = (client.agents || []).find(a => !a.hasExistingSession);
             state.targetCreate = {
               engine: client.defaultEngine,
@@ -1390,6 +1405,9 @@
           grid.append(card);
         }
         body.append(grid);
+        if (!selectedClient && !newClients.some(client => client.available && !client.accountBlocked)) {
+          body.append(make('div', 'lsh-alert', '当前没有可自动新建的客户端。请先登录或调整目标客户端。'));
+        }
 
         if (selectedClient) {
           const cfg = make('div', 'lsh-create-card');
@@ -1561,7 +1579,7 @@
       }
 
       // 4. 目标消息预览（后端同一函数生成）
-      const hasPreviewTarget = isCreateNew ? !!preview.selectedCreateSpec : !!state.targetId;
+      const hasPreviewTarget = isCreateNew ? !!preview.selectedCreateSpec && !isAccountBlocked(state) : !!state.targetId;
       if (hasPreviewTarget && preview.previewPrompt) {
         const prevWrap = make('div', 'lsh-preview');
         const prevTitle = make('p', 'lsh-section-title');
@@ -1606,7 +1624,7 @@
       .flatMap(g => g.sessions)
       .find(t => t.id === state.targetId);
     const targetReady = isCreateMode
-      ? !!preview?.selectedCreateAvailable && !!state.targetCreate?.engine
+      ? !!preview?.selectedCreateAvailable && !!state.targetCreate?.engine && !isAccountBlocked(state)
       : !!selectedTarget?.available;
     const canStart =
       !!preview?.sourceAvailable &&

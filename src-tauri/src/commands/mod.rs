@@ -47,7 +47,7 @@ pub(crate) use client_inventory::inventory_for_host;
 pub(crate) use data::{
     apply_grok_create_prefs, apply_owned_session_params, deliver_stashed_resume_to_wait,
     flush_stashed_resume, grok_compose_models_for_accounts, open_acp_session, open_claude_session,
-    open_grok_cli_session, resolve_phone_reply, resolve_phone_reply_with_delivery, resolve_chatgpt_reply_with_delivery, session_acp_spec, session_is_chatgpt,
+    open_grok_cli_handoff_session, open_grok_cli_session, resolve_phone_reply, resolve_phone_reply_with_delivery, resolve_chatgpt_reply_with_delivery, session_acp_spec, session_is_chatgpt,
     session_is_grok_cli, set_composer_mode, set_grok_session_mode, set_owned_session_mode,
 };
 pub use fsops::*;
