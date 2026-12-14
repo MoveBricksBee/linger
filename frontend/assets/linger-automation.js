@@ -21,8 +21,8 @@
       reply: ['适合明确的步骤：代回固定指令，按时长与次数停止。', '收到当前会话的等待后代回，不负责目标验收。Grok Bot 不支持代回。'],
       project: ['查看已有独立开发任务的进度、计划与成果。', '已有任务可继续管理；新需求请使用「按目标执行」。'],
     };
-    let opened = false, mode = 'session', sessionId = '', selection = 0, loadingSelection = 0, historyToken = '', closing = false, afterClose = null;
-    const scrolls = new Map(), drafts = new Map(), edited = new Set(), applying = new Set();
+    let opened = false, mode = 'session', sessionId = '', opening = 0, selection = 0, loadingSelection = 0, historyToken = '', closing = false, afterClose = null;
+    const scrolls = new Map(), drafts = new Map(), edited = new Set(), applying = new Set(), stoppingReply = new Map();
     const launcher = button('chat-auto-entry', '自动执行', () => {
       setMore(false);
       if (context.automationMode?.() === 'reply' || !window.lingerSessionAutonomy?.reveal()) open();
@@ -119,6 +119,11 @@
       details.querySelectorAll('.busy-delay-note')[1].textContent = '保存设置不清零已用次数。';
       content.append(details); content.querySelector(':scope > .field-note')?.remove();
       const off = root.querySelector('#busy-off'); off.textContent = '停用回复'; actions.prepend(off);
+      const error = sheet.querySelector('#busy-mode-error');
+      if (error) {
+        error.tabIndex = 0; // A long diagnostic can be scrolled with the keyboard.
+        footer.insertBefore(error, actions);
+      }
       on(sheet, 'click', e => {
         const n = e.target.closest('[data-minutes],[data-step],[data-count],[data-unlimited]'); if (!n) return;
         e.preventDefault(); e.stopImmediatePropagation(); const d = draft();
@@ -156,13 +161,16 @@
     }
     function updateFooter() {
       updateHelp();updateGoal();
-      const live = read(), pending = applying.has(sessionId) || context.automationTransitions?.has(sessionId);
+      const live = read(), transitioning = context.automationTransitions?.has(sessionId);
+      const stopping = stoppingReply.has(sessionId);
+      const pending = applying.has(sessionId) || transitioning || stopping;
       let label, disabled, busy = false, hint;
       if (mode === 'reply') {
         const dirty = JSON.stringify(draft()) !== JSON.stringify(normalize(live)), active = live.mode === 'reply';
-        label = pending ? '正在切换，请稍候…' : active ? dirty ? '保存设置' : '已启用自动回复' : live.mode === 'goal' ? '改用自动回复' : '启用自动回复';
+        label = stopping ? (stoppingReply.get(sessionId).unconfirmed ? '停用结果待确认' : '正在停用自动回复…') : transitioning ? '正在切换，请稍候…' : pending ? (active ? '正在保存设置…' : '正在启用自动回复…')
+          : active ? dirty ? '保存设置' : '已启用自动回复' : live.mode === 'goal' ? '改用自动回复' : '启用自动回复';
         disabled = pending || (active && !dirty); busy = !!pending;
-        hint = pending ? '等待原执行停止…' : '';
+        hint = transitioning ? '等待原执行停止…' : '';
       } else {
         const source = views[mode].querySelector(mode === 'session' ? '.lsa-form button[type=submit]' : '.la-form button[type=submit]');
         const loading=loadingSelection===selection;
@@ -173,7 +181,45 @@
       setText(primary, label); primary.disabled = !!disabled || context.frozen || context.stopped; primary.setAttribute('aria-busy', String(busy)); setText(footerHint, hint);
       footer.hidden = (mode === 'project' && !!views.project.querySelector('.la-form[hidden]')) ||
         (mode === 'session' && !!views.session.querySelector('.lsa-form[hidden]'));
-      const off = root.querySelector('#busy-off'); if (off) { off.hidden = mode !== 'reply' || live.mode !== 'reply'; off.disabled = !!pending; }
+      const error = footer.querySelector('#busy-mode-error');
+      if (error) error.hidden = mode !== 'reply';
+      const off = root.querySelector('#busy-off');
+      if(off){
+        const hideOff = mode !== 'reply' || live.mode !== 'reply';
+        if(hideOff&&document.activeElement===off)closeButton.focus({preventScroll:true});
+        off.hidden = hideOff;
+        // Keep the keyboard position while the explicit stop is in flight.
+        off.disabled = !!pending && !stopping;
+        if(stopping)off.setAttribute('aria-disabled','true');
+        else off.removeAttribute('aria-disabled');
+      }
+    }
+    async function stopReply(work) {
+      const id = sessionId;
+      if(!opened||mode!=='reply'||!id||id!==info().sessionId||context.stopped||context.frozen||
+        read().mode!=='reply'||applying.has(id)||stoppingReply.has(id)||context.automationTransitions?.has(id))return;
+      const off = root.querySelector('#busy-off');
+      const hadFocus = document.activeElement === off;
+      footer.querySelector('#busy-mode-error')?.replaceChildren();
+      const attempt = { unconfirmed: false };
+      stoppingReply.set(id, attempt); updateFooter();
+      // A late or absent acknowledgement is not proof the host rejected the
+      // stop. Keep the write locked while the original request is still alive.
+      const deadline = setTimeout(() => {
+        attempt.unconfirmed = true;
+        if (!context.stopped && opened && sessionId === id) refreshState();
+      }, 30000);
+      try { return await work(id); }
+      finally {
+        clearTimeout(deadline);
+        stoppingReply.delete(id);
+        if(!context.stopped&&opened&&sessionId===id){
+          renderReplySettings(); refreshState();
+          if(hadFocus&&mode==='reply'&&read().mode!=='reply'&&document.activeElement===document.body){
+            closeButton.focus({preventScroll:true});
+          }
+        }
+      }
     }
     async function apply() {
       if (!opened || context.frozen || context.stopped || primary.disabled) return;
@@ -182,12 +228,20 @@
         return;
       }
       const id = sessionId, config = { ...draft() }, live = read();
+      const submittedDraft = JSON.stringify(normalize(config));
       config.preserveDuration = live.mode === 'reply' && config.minutes === normalize(live).minutes;
       applying.add(id); updateFooter();
       try {
         const result = await context.applyAutomationReply(config);
-        if (result?.ok && JSON.stringify(drafts.get(id)) === JSON.stringify(normalize(config))) {
-          drafts.delete(id); edited.delete(id); try { context.localStorage.removeItem(draftKey(id)); } catch {}
+        if (result?.ok && JSON.stringify(drafts.get(id)) === submittedDraft) {
+          drafts.delete(id);
+          edited.delete(id);
+          try {
+            // The shared draft may have changed in another window while this
+            // request was in flight. Consume only the settings we submitted.
+            const key = draftKey(id);
+            if (context.localStorage.getItem(key) === submittedDraft) context.localStorage.removeItem(key);
+          } catch {}
         }
       } finally { applying.delete(id); if (!context.stopped && id === sessionId) { renderReplySettings(); refreshState(); } }
     }
@@ -221,7 +275,9 @@
       const managing = opened && mode === 'project';
       const panel = views.session.querySelector('.lsa-panel');
       const detail = panel?.lingerGoalView?.sessionId === info().sessionId ? panel.querySelector('.lsa-summary')?.dataset.label : '';
-      const status = transition || (value === 'reply' ? '自动回复中' : detail || (value === 'goal' ? '按目标执行中' : '未启用'));
+      const uncertainStop = stoppingReply.get(info().sessionId)?.unconfirmed;
+      const status = (uncertainStop ? '停用结果待确认' : transition) ||
+        (value === 'reply' ? '自动回复中' : detail || (value === 'goal' ? '按目标执行中' : '未启用'));
       setText(state, managing ? '已有任务管理' : status);
       state.dataset.active = String(!managing && value !== 'off'); launcher.classList.toggle('is-active', value !== 'off');
       if (!desktop) {
@@ -273,6 +329,7 @@
       }
     }
     function hide() {
+      opening++;
       if (!opened) return;
       for (const view of Object.values(views)) window.lingerInteractions?.cancelView?.(view);
       scrolls.set(sessionId + ':' + mode, body.scrollTop); opened = false; selection++; stopViews(); shell.close(); launcher.setAttribute('aria-expanded', 'false');
@@ -289,8 +346,21 @@
     async function open(preferred, fromHistory = false) {
       if (context.stopped || context.frozen || chat.hidden) return;
       if (closing) { afterClose = () => open(preferred); return; }
-      if (context.prepareAutomation) { try { await context.prepareAutomation(); } catch (e) { context.showAutomationError?.(e); return; } if (context.stopped || context.frozen || chat.hidden) return; }
-      setMore(false); const id = info().sessionId || ''; if (!id) return;
+      const id = info().sessionId || '';
+      if (!id) return;
+      const attempt = ++opening;
+      const stillCurrent = () => attempt === opening && !context.stopped && !context.frozen &&
+        !chat.hidden && info().sessionId === id;
+      if (context.prepareAutomation) {
+        try {
+          if (await context.prepareAutomation(id) === false || !stillCurrent()) return;
+        } catch (error) {
+          if (stillCurrent()) context.showAutomationError?.(error);
+          return;
+        }
+      }
+      setMore(false);
+      if (sessionId !== id) footer.querySelector('#busy-mode-error')?.replaceChildren();
       sessionId = id;
       const selected = preferred && ids[preferred] ? preferred : context.automationMode?.() === 'reply' ? 'reply' : 'session';
       if (!opened) {
@@ -320,7 +390,7 @@
     const outside = e => { const r = shell.getBoundingClientRect(); return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom; };
     on(shell, 'pointerdown', e => { backdropDown = e.target === shell && outside(e); });
     on(shell, 'click', e => { if (backdropDown && e.target === shell && outside(e)) close(); backdropDown = false; });
-    on(shell, 'keydown', e => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(); } }, { capture: true });
+    on(shell, 'keydown', e => { if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); e.stopImmediatePropagation(); close(); } }, { capture: true });
     on(menu, 'click', e => { if (e.target.closest('button')) setMore(false); });
     on(document, 'pointerdown', e => { if (!menu.hidden && !menu.contains(e.target) && !more.contains(e.target)) setMore(false); });
     on(document, 'keydown', e => { if (e.key === 'Escape' && !menu.hidden) { setMore(false, true); e.preventDefault(); } });
@@ -334,7 +404,7 @@
       observer.disconnect(); paintObserver.disconnect(); palette.disconnect();visibility.disconnect(); hide(); shell.remove();launcher.remove();more.remove();menu.remove();delete chat.dataset.chatActions;
       if (!desktop && history.state?.automation?.scope === context.scope) { const state = { ...history.state }; delete state.automation; history.replaceState(state, '', location.href); }
     });
-    context.chatAutomation = { open, openReply: () => open('reply'), close, refreshState, renderReplySettings, isOpen: () => opened, handleHistory };
+    context.chatAutomation = { open, openReply: () => open('reply'), stopReply, close, refreshState, renderReplySettings, isOpen: () => opened, handleHistory };
     sync(); select(mode);
   };
 })();

@@ -83,8 +83,12 @@
 .lsa-goal { font-weight: 650; }
 .lsa-goal[data-preview="true"]:not([hidden]) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .lsa-full-goal { justify-self: start; }
-.lsa-summary:empty, .lsa-plan-step:empty, .lsa-error:empty, .lsa-controls:empty, .lsa-legacy:empty { display: none; }
+.lsa-summary:empty, .lsa-plan-step:empty, .lsa-error:not(.lsa-action-status):empty, .lsa-controls:empty, .lsa-legacy:empty { display: none; }
 .lsa-summary, .lsa-plan-step, .lsa-control-note { color: var(--lsa-muted); }
+.lsa-action-status { padding: 5px 16px 2px; font-size: 13px; }
+.lsa-action-status[data-pending="true"] { color: var(--lsa-muted); }
+.lsa-action-status:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); padding: 0; }
+
 .lsa-stages {
   display: grid;
   grid-template-columns: repeat(4,minmax(0,1fr));

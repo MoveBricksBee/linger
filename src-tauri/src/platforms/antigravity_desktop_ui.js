@@ -182,17 +182,21 @@
     }
     return '';
   };
-  const picker = () => {
+  const picker = (withUserStatus = false) => {
     const button = document.querySelector('button[aria-label^="Select model"]');
     let fiber = button?.[Object.keys(button).find(key => key.startsWith('__reactFiber'))];
     for (let depth = 0; fiber && depth < 40; depth++, fiber = fiber.return) {
       const props = fiber.memoizedProps;
-      if (Array.isArray(props?.modelOptions) && typeof props.setSelectedModel === 'function') return props;
+      // Recent builds put model controls in a wrapper without userStatus.
+      // For identity use the nearest picker that actually owns userStatus.
+      if (Array.isArray(props?.modelOptions) && typeof props.setSelectedModel === 'function' &&
+          (!withUserStatus || Object.hasOwn(props, 'userStatus'))) return props;
     }
+    if (withUserStatus) return null;
     throw Error('Antigravity 模型控件尚未就绪');
   };
   const accountIdentity = () => {
-    const status = picker().userStatus;
+    const status = picker(true)?.userStatus;
     const user = status?.userInfo || status?.user || status?.account || status;
     const clean = value => typeof value === 'string' ? value.trim() : '';
     const email = clean(user?.email || user?.userEmail || status?.email);

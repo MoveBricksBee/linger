@@ -148,6 +148,38 @@ fn schedule_history_is_captured_once_after_validation_and_revision_checks() {
 }
 
 #[test]
+fn schedule_enable_replay_survives_missing_binding_after_restart() {
+    let fixture = Fixture::new();
+    let mut repo = fixture.repo();
+    let mut draft = scheduled_fixture(&fixture, "enable-replay", Some(10_000), None, false);
+    draft.enabled = false;
+    let saved = repo.save_schedule("save", 0, &draft).unwrap();
+    let enabled = repo.control_schedule_with_binding_check(
+        "enable", &saved.id, saved.revision, true, false, |schedule| {
+            assert_eq!(schedule, &saved);
+            Ok(())
+        },
+    ).unwrap();
+    assert!(enabled.enabled);
+    drop(repo);
+
+    let mut repo = fixture.repo();
+    assert_eq!(repo.control_schedule_with_binding_check(
+        "enable", &saved.id, saved.revision, true, false,
+        |_| panic!("committed replay must not revalidate a live binding"),
+    ).unwrap(), enabled);
+    assert_eq!(repo.control_schedule_with_binding_check(
+        "enable", &saved.id, saved.revision, false, false, |_| Ok(()),
+    ).unwrap_err(), "autonomy_operation_conflict");
+    assert_eq!(repo.control_schedule_with_binding_check(
+        "fresh", &saved.id, enabled.revision, true, false,
+        |_| Err("fixture_binding_unavailable".into()),
+    ).unwrap_err(), "fixture_binding_unavailable");
+    assert!(!repo.has_operation("fresh").unwrap());
+    assert_eq!(repo.schedules().unwrap(), vec![enabled]);
+}
+
+#[test]
 fn schedule_time_restart_and_busy_session_never_duplicate_a_goal(){
     let f=Fixture::new();let mut r=f.repo();let draft=scheduled_fixture(&f,"periodic",Some(10_000),Some(60_000),false);
     let saved=r.save_schedule("save",0,&draft).unwrap();assert_eq!(r.save_schedule("save",0,&draft).unwrap(),saved);
@@ -168,11 +200,58 @@ fn schedule_events_are_durable_bounded_and_disable_only_future_runs(){
     r.start_due_schedules(0, OWNER, |_| true).unwrap();let goal=r.list().unwrap().pop().unwrap();
     let disabled=r.control_schedule("disable","events",1,false,false).unwrap();assert_eq!(disabled.revision,2);assert_eq!(r.get(&goal.id).unwrap().phase,Phase::Attaching);
     assert_eq!(r.control_schedule("disable","events",1,false,false).unwrap(),disabled);assert!(r.trigger_schedule("events","issue:2").is_err());
+    assert!(!r.trigger_schedule("events","issue:1").unwrap(), "retry still acknowledges an earlier receipt after disable");
     let enabled=r.control_schedule("enable","events",2,true,false).unwrap();assert_eq!(enabled.revision,3);
     for n in 0..64{assert!(r.trigger_schedule("events",&format!("queued:{n}")).unwrap());}
     assert!(r.trigger_schedule("events","overflow").is_err());assert!(!r.trigger_schedule("events","queued:1").unwrap());
     drop(r);let r=f.repo();assert_eq!(r.schedules().unwrap()[0].pending_events.len(),64);assert_eq!(r.list().unwrap().len(),1);
 }
+#[test]
+fn disabling_event_trigger_does_not_launch_or_consume_old_events_on_reopen() {
+    let f = Fixture::new();
+    let mut r = f.repo();
+    let mut draft = scheduled_fixture(&f, "event-and-clock", Some(60_000), Some(60_000), true);
+    let saved = r.save_schedule("save", 0, &draft).unwrap();
+    assert!(r.trigger_schedule(&draft.id, "issue:1").unwrap());
+    draft.event_enabled = false;
+    let edited = r.save_schedule("only-time", saved.revision, &draft).unwrap();
+    assert_eq!(edited.pending_events.len(), 1);
+    assert!(r.trigger_schedule(&draft.id, "new-event").is_err());
+    assert!(!r.trigger_schedule(&draft.id, "issue:1").unwrap());
+    drop(r);
+
+    let mut r = f.repo();
+    assert!(!r.has_due_schedule(59_999).unwrap());
+    assert!(r.start_due_schedules(59_999, OWNER, |_| true).unwrap().is_empty());
+    assert!(r.has_due_schedule(60_000).unwrap());
+    assert_eq!(r.start_due_schedules(60_000, OWNER, |_| true).unwrap(), vec!["scheduled-session"]);
+    let after_clock = r.schedules().unwrap().pop().unwrap();
+    assert_eq!(after_clock.pending_events, edited.pending_events);
+    assert_eq!(after_clock.next_run_at_ms, Some(120_000));
+}
+
+#[test]
+fn simultaneous_schedule_triggers_alternate_across_restarts_with_a_steady_queue() {
+    let f = Fixture::new();
+    let mut repo = f.repo();
+    let draft = scheduled_fixture(&f, "mixed-triggers", Some(60_000), Some(60_000), true);
+    repo.save_schedule("save", 0, &draft).unwrap();
+    repo.trigger_schedule(&draft.id, "queued-first").unwrap();
+    drop(repo);
+    for (n, expected_next, expected_pending) in [
+        (1, 120_000, 2), (2, 120_000, 2), (3, 240_000, 3), (4, 240_000, 3),
+    ] {
+        let mut repo = f.repo();
+        assert!(repo.trigger_schedule(&draft.id, &format!("event-{n}")).unwrap());
+        assert_eq!(repo.start_due_schedules(n * 60_000, OWNER, |_| true).unwrap(), vec!["scheduled-session"]);
+        let schedule = repo.schedules().unwrap().pop().unwrap();
+        assert_eq!(schedule.next_run_at_ms, Some(expected_next));
+        assert_eq!(schedule.pending_events.len(), expected_pending);
+        let goal = repo.get(schedule.last_goal_id.as_deref().unwrap()).unwrap();
+        repo.transition(&goal.id, goal.generation, Phase::Cancelled).unwrap();
+    }
+}
+
 #[test]
 fn schedule_due_claim_is_atomic_between_two_hosts(){
     let f=Fixture::new();let mut r=f.repo();r.save_schedule("save",0,&scheduled_fixture(&f,"once",Some(1),None,false)).unwrap();drop(r);
@@ -517,6 +596,53 @@ fn ready(r: &mut Repository) -> Goal {
     g
 }
 #[test]
+fn handoff_requires_writer_claim_release_after_pause_or_manual_takeover() {
+    let fixture = Fixture::new();
+    let mut repo = fixture.repo();
+    let goal = ready(&mut repo);
+    assert!(repo.guard_handoff(&goal.id, &goal.thread_id).unwrap_err().contains("托管中"));
+    let paused = repo.control_once("pause", &goal.id, goal.control_revision, ControlAction::Pause).unwrap();
+    assert_eq!(paused.phase, Phase::Paused);
+    let mut runtime = repo.runtime(&goal.id).unwrap();
+    assert!(!runtime.stop_requested);
+    assert!(repo.guard_handoff(&goal.id, &goal.thread_id).unwrap_err().contains("仍在收束"));
+    runtime.manual_takeover = true;
+    runtime.wait_for_manual_turn = true;
+    repo.save_runtime(&goal.id, paused.generation, &runtime).unwrap();
+    drop(repo);
+
+    let mut repo = fixture.repo();
+    assert!(repo.guard_handoff(&goal.id, &goal.thread_id).unwrap_err().contains("仍在收束"));
+    let db = rusqlite::Connection::open(fixture.path()).unwrap();
+    db.execute_batch("ALTER TABLE claims RENAME TO fixture_claims").unwrap();
+    assert!(repo.guard_handoff(&goal.id, &goal.thread_id).is_err());
+    db.execute_batch("ALTER TABLE fixture_claims RENAME TO claims").unwrap();
+    repo.release(&goal.id, "lease", true).unwrap();
+    assert!(repo.guard_handoff(&goal.id, &goal.thread_id).is_ok());
+    repo.control_once("stop", &goal.id, paused.control_revision, ControlAction::Stop).unwrap();
+    assert!(repo.get(&goal.id).unwrap().phase.terminal());
+    assert!(repo.guard_handoff(&goal.id, &goal.thread_id).is_ok());
+}
+
+#[test]
+fn handoff_blocks_writer_claim_from_an_older_terminal_goal() {
+    let fixture = Fixture::new();
+    let mut repo = fixture.repo();
+    let binding = scheduled_fixture(&fixture, "handoff", Some(10_000), None, false).binding;
+    let original = Goal::new("original", "account", "handoff-thread", "original task").unwrap();
+    repo.enroll("original-create", &original, &binding).unwrap();
+    let older = repo.set_mode(&original.id, 0, Mode::Unattended).unwrap();
+    repo.acquire(&older.id, "lease", older.generation, &[Resource::named("writer").unwrap()]).unwrap();
+    repo.transition(&older.id, older.generation, Phase::Cancelled).unwrap();
+    let replacement = Goal::new("replacement", &older.account_id, &older.thread_id, "next task").unwrap();
+    repo.enroll("replacement-create", &replacement, &binding).unwrap();
+    assert!(repo.guard_handoff(&replacement.id, &binding.session_id).unwrap_err().contains("仍在收束"));
+    assert!(repo.guard_handoff(&replacement.id, &older.thread_id).unwrap_err().contains("仍在收束"));
+    repo.release(&older.id, "lease", true).unwrap();
+    assert!(repo.guard_handoff(&replacement.id, &binding.session_id).is_ok());
+}
+
+#[test]
 fn no_automatic_activation() {
     let f = Fixture::new();
     let mut r = f.repo();
@@ -603,6 +729,8 @@ fn acceptance_and_return_are_exclusive_and_replays_keep_the_budget() {
         for phase in [Phase::Running, Phase::Quiescing, Phase::Verifying, Phase::AwaitingAcceptance] {
             repo.transition(&goal.id, goal.generation, phase).unwrap();
         }
+        assert_eq!(repo.control_once("mode-bypass", &goal.id, goal.control_revision,
+            ControlAction::SetMode { mode: Mode::Unattended }).unwrap_err(), "autonomy_decision_required");
         let hash = "a".repeat(64);
         let run = ExecutionState {accepted_artifact_hash: hash.clone(), result_revision: 1, ..Default::default()};
         repo.save_runtime(&goal.id, goal.generation, &run).unwrap();
@@ -634,6 +762,8 @@ fn preparation_requires_recorded_evidence_before_execution() {
     repo.save_runtime(&goal.id, goal.generation, &run).unwrap();
     repo.transition(&goal.id, goal.generation, Phase::NeedsInput).unwrap();
     assert_eq!(repo.control_once("skip", &goal.id, goal.control_revision, ControlAction::Resume).unwrap_err(), "autonomy_decision_required");
+    assert_eq!(repo.control_once("mode-skip", &goal.id, goal.control_revision,
+        ControlAction::SetMode { mode: Mode::Unattended }).unwrap_err(), "autonomy_decision_required");
     assert!(repo.control_once("empty-proof", &goal.id, goal.control_revision,
         ControlAction::ConfirmPreparation {evidence: String::new()}).is_err());
     let paused = repo.control_once("park-preparation", &goal.id, goal.control_revision, ControlAction::Pause).unwrap();
@@ -1124,6 +1254,55 @@ fn active_budget_is_monotonic_and_survives_restart() {
         .set_mode("g", g.control_revision, Mode::Unattended)
         .is_err());
 }
+#[test]
+fn budget_raise_rejects_noop_and_requires_headroom_on_both_dimensions() {
+    let fixture = Fixture::new();
+    let mut repo = fixture.repo();
+    let goal = ready(&mut repo);
+    // Exhaust the round allowance with one genuinely reserved, unconfirmed
+    // delivery; an increase must not treat any pending round as refunded.
+    for round in 1..=goal.max_rounds {
+        let delivery = format!("budget-round-{round}");
+        repo.prepare(&goal.id, goal.generation, "lease", &delivery, "work").unwrap();
+        repo.mark_sending(&delivery).unwrap();
+        if round != goal.max_rounds {
+            repo.settle(&delivery, DeliveryState::Accepted).unwrap();
+            repo.settle(&delivery, DeliveryState::Finished).unwrap();
+        }
+    }
+    repo.transition(&goal.id, goal.generation, Phase::Running).unwrap();
+    let exhausted = repo.record_active(&goal.id, goal.generation, goal.max_active_ms).unwrap();
+    assert_eq!(exhausted.phase, Phase::BudgetExhausted);
+    assert_eq!(exhausted.rounds_reserved, 1);
+    assert_eq!(repo.control_once("no-op", &goal.id, exhausted.control_revision, ControlAction::RaiseBudget {
+        max_rounds: exhausted.max_rounds,
+        max_active_ms: exhausted.max_active_ms,
+    }).unwrap_err(), "autonomy_invalid_budget");
+    assert!(!repo.has_operation("no-op").unwrap());
+    assert_eq!(repo.get(&goal.id).unwrap(), exhausted);
+
+    let partial = repo.control_once("raise-time", &goal.id, exhausted.control_revision, ControlAction::RaiseBudget {
+        max_rounds: exhausted.max_rounds,
+        max_active_ms: exhausted.max_active_ms + 1,
+    }).unwrap();
+    assert_eq!(partial.phase, Phase::BudgetExhausted);
+    assert_eq!(partial.rounds_reserved, 1);
+    assert_eq!(partial.max_active_ms, exhausted.max_active_ms + 1);
+    assert!(!partial.has_budget());
+    assert_eq!(repo.control_once("early-resume", &goal.id, partial.control_revision,
+        ControlAction::Resume).unwrap_err(), "autonomy_budget_exhausted");
+
+    let paused = repo.control_once("raise-rounds", &goal.id, partial.control_revision, ControlAction::RaiseBudget {
+        max_rounds: partial.max_rounds + 1,
+        max_active_ms: partial.max_active_ms,
+    }).unwrap();
+    assert_eq!((paused.phase, paused.mode), (Phase::Paused, Mode::Off));
+    assert!(paused.has_budget());
+    assert_eq!(paused.rounds_reserved, 1);
+    assert_eq!(repo.control_once("resume", &goal.id, paused.control_revision,
+        ControlAction::Resume).unwrap().phase, Phase::Reconciling);
+}
+
 #[test]
 fn verification_failure_returns_to_repair_without_reset() {
     let f = Fixture::new();
@@ -2216,6 +2395,41 @@ fn stop_intent_survives_restart_and_rejects_resume() {
     );
     assert_eq!(r.get("g").unwrap(), stopped);
     assert!(r.runtime("g").unwrap().stop_requested);
+}
+
+#[test]
+fn drained_stop_commits_attention_and_clears_intent_together_after_restart() {
+    let f = Fixture::new();
+    let mut repo = f.repo();
+    let g = ready(&mut repo);
+    repo.prepare("g", g.generation, "lease", "work", "payload").unwrap();
+    repo.mark_sending("work").unwrap();
+    repo.settle("work", DeliveryState::Accepted).unwrap();
+    repo.transition("g", g.generation, Phase::Running).unwrap();
+    let stopping = repo.control_once("stop-then-attention", "g", g.control_revision, ControlAction::Stop).unwrap();
+    let mut state = repo.runtime("g").unwrap();
+    state.attention_after_quiesce = true;
+    state.attention_reason = "必须检查最后一次执行的结果".into();
+    repo.save_runtime("g", stopping.generation, &state).unwrap();
+    assert_eq!(repo.finish_drained_stop("g", stopping.generation, &state).unwrap_err(), "autonomy_delivery_unsettled");
+    repo.settle("work", DeliveryState::Finished).unwrap();
+    repo.release_current("g", "lease", stopping.generation, true).unwrap();
+    drop(repo);
+
+    let mut repo = f.repo();
+    assert!(repo.claim_token("g").unwrap().is_none());
+    assert_eq!(repo.get("g").unwrap().phase, Phase::Quiescing);
+    let state = repo.runtime("g").unwrap();
+    assert!(state.stop_requested, "closing the claim must leave stop recovery durable");
+    let settled = repo.finish_drained_stop("g", stopping.generation, &state).unwrap();
+    assert_eq!(settled.phase, Phase::NeedsInput);
+    drop(repo);
+
+    let repo = f.repo();
+    assert_eq!(repo.get("g").unwrap(), settled);
+    let state = repo.runtime("g").unwrap();
+    assert!(!state.stop_requested && !state.attention_after_quiesce);
+    assert_eq!(state.message, "必须检查最后一次执行的结果");
 }
 
 #[test]

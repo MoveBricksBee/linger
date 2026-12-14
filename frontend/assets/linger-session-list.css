@@ -224,6 +224,10 @@
   color: var(--user-bubble-text, inherit);
 }
 .sl-conversation-feedback { display: flex; align-items: center; gap: 8px; padding: 8px 18px; color: var(--sl-chat-muted); }
+.sl-conversation-feedback-phone {
+  padding-bottom: max(8px, var(--safe-b, env(safe-area-inset-bottom, 0px)));
+}
+.sl-conversation-feedback-phone button { min-width: 44px; min-height: 44px; }
 .sl-conversation-feedback[hidden], .sl-conversation-feedback button[hidden] { display: none; }
 #workflow-conversation-screen .sl-conversation-head { padding-inline: 7px 12px; padding-top: calc(var(--safe-t, 0px) + 3px); }
 #chat-screen .chat-heading[data-workflow] {
@@ -329,16 +333,27 @@ button.sl-phone-badge::after { content: ""; position: absolute; inset: -13px -5p
 .sl-link-row { justify-content: space-between; padding: 6px 0; }
 .sl-record-dialog header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .sl-record-body { max-height: min(64dvh, 520px); margin-top: 10px; overflow: auto; overscroll-behavior: contain; }
+.sl-record-body > p { overflow-wrap: anywhere; }
+.sl-record-body .sl-dialog-button[hidden] { display: none; }
+.sl-record-body .sl-dialog-button[aria-disabled="true"] { opacity: .7; cursor: wait; }
 .sl-record + .sl-record { border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent); }
 .sl-record summary { display: flex; gap: 10px; align-items: baseline; padding: 10px 4px; cursor: pointer; }
 .sl-record-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sl-record-status { font-size: 12px; color: var(--linger-ui-text-muted, var(--muted, currentColor)); }
+.sl-record summary::before {
+  content: ""; flex: 0 0 6px; width: 6px; height: 6px; align-self: center;
+  border: solid currentColor; border-width: 0 1px 1px 0; transform: rotate(-45deg);
+}
+.sl-record[open] summary::before { transform: rotate(45deg); }
+.sl-record-requirement { margin-block: 2px 10px; }
+.sl-record summary .sl-record-status { flex-shrink: 0; }
+.sl-record-status, .sl-record-schedule-timing { font-size: 12px; color: var(--linger-ui-text-muted, var(--muted, currentColor)); }
 .sl-record-detail { padding: 4px 8px 10px; }
 .sl-record-detail p { overflow-wrap: anywhere; white-space: pre-wrap; }
 @media (max-width: 560px) {
   .sl-record-dialog { inset: auto 0 0; margin: 0 auto; width: 100%; max-width: 100%;
     border-radius: 16px 16px 0 0; padding-bottom: max(16px, env(safe-area-inset-bottom)); }
-  .sl-record-dialog .sl-dialog-button { min-height: 44px; }
+  .sl-record-dialog .sl-dialog-button, .sl-record summary { box-sizing: border-box; min-height: 44px; }
+  .sl-record-dialog .sl-dialog-button { min-width: 44px; }
 }
 @media (max-width: 350px) {
   .sl-phone-badge { right: 12px; }

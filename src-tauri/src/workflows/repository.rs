@@ -10,6 +10,11 @@ pub struct Repository {
     sidebar: Mutex<Option<Arc<Vec<WorkflowSummary>>>>,
 }
 
+pub(super) struct StartReceipt<'a> {
+    pub request_id: &'a str,
+    pub fingerprint: String,
+}
+
 const WRITERS_ATTESTED_PREFIX: &str = "writers-attested:";
 
 #[derive(Default)]
@@ -120,6 +125,7 @@ impl Repository {
         tx.execute_batch("
             CREATE TABLE IF NOT EXISTS definitions (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS start_receipts (request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs(id));
             CREATE TABLE IF NOT EXISTS attempts (dispatch_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), body TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS workflow_attempts_run ON attempts(run_id);
             CREATE TABLE IF NOT EXISTS outbox (dispatch_id TEXT PRIMARY KEY REFERENCES attempts(dispatch_id), run_id TEXT NOT NULL REFERENCES runs(id), status TEXT NOT NULL, not_before INTEGER NOT NULL);
@@ -176,9 +182,21 @@ impl Repository {
             .collect()
     }
 
-    pub fn create_run(&self, mut run: WorkflowRun, now: i64) -> Result<WorkflowRun> {
+    pub(super) fn replay_start(&self, receipt: &StartReceipt<'_>) -> Result<Option<WorkflowRun>> {
+        let db = self.db.lock().map_err(sql)?;
+        read_start_receipt(&db, receipt)
+    }
+
+    pub(super) fn create_run(
+        &self, mut run: WorkflowRun, now: i64, receipt: Option<&StartReceipt<'_>>,
+    ) -> Result<WorkflowRun> {
         let mut db = self.db.lock().map_err(sql)?;
-        let tx = db.transaction().map_err(sql)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(sql)?;
+        if let Some(receipt) = receipt {
+            if let Some(previous) = read_start_receipt(&tx, receipt)? {
+                return Ok(previous);
+            }
+        }
         run.revision = 1;
         tx.execute(
             "INSERT INTO runs(id,revision,body) VALUES(?1,?2,?3)",
@@ -194,6 +212,12 @@ impl Repository {
         }
         let details = WorkflowEventBefore::default().details(&run, "run_started");
         persist(&tx, &run, "run_started", now, details)?;
+        if let Some(receipt) = receipt {
+            tx.execute(
+                "INSERT INTO start_receipts(request_id,fingerprint,run_id) VALUES(?1,?2,?3)",
+                params![receipt.request_id, receipt.fingerprint, run.id],
+            ).map_err(sql)?;
+        }
         tx.commit().map_err(sql)?;
         self.invalidate_sidebar();
         Ok(run)
@@ -654,12 +678,32 @@ impl Repository {
         Ok(())
     }
     pub fn native_events(&self) -> Result<Vec<(String, String, super::adapter::ClientEvent)>> {
+        self.read_native_events(false, None)
+    }
+
+    pub(super) fn scheduler_native_events(&self) -> Result<Vec<(String, String, super::adapter::ClientEvent)>> {
+        self.read_native_events(true, None)
+    }
+
+    pub(super) fn native_events_for_attempt(&self, dispatch: &str, session: &str) -> Result<Vec<(String, String, super::adapter::ClientEvent)>> {
+        self.read_native_events(false, Some((dispatch, session)))
+    }
+
+    fn read_native_events(&self, scheduler_only: bool, attempt: Option<(&str, &str)>) -> Result<Vec<(String, String, super::adapter::ClientEvent)>> {
         let db = self.db.lock().map_err(sql)?;
-        let mut query = db
-            .prepare("SELECT n.id,n.run_id,n.body FROM native_inbox n JOIN runs r ON n.run_id=r.id WHERE json_extract(r.body,'$.status') NOT IN ('succeeded','stopped','failed') ORDER BY n.rowid LIMIT 100")
-            .map_err(sql)?;
+        // Parked evidence remains available to manual reconciliation. Exclude
+        // it before the scheduler's global limit so later runs can still drain.
+        let mut query = db.prepare("
+            SELECT n.id,n.run_id,n.body
+            FROM native_inbox n JOIN runs r ON n.run_id=r.id
+            WHERE json_extract(r.body,'$.status') NOT IN ('succeeded','stopped','failed')
+              AND (NOT ?1 OR json_extract(r.body,'$.status') = 'stopping'
+                   OR substr(coalesce(json_extract(r.body,'$.reason'),''), 1, length(?2)) <> ?2)
+              AND (?3 IS NULL OR (json_extract(n.body,'$.dispatch_id')=?3 AND json_extract(n.body,'$.session_id')=?4))
+            ORDER BY n.rowid LIMIT CASE WHEN ?3 IS NULL THEN 100 ELSE -1 END
+        ").map_err(sql)?;
         let rows = query
-            .query_map([], |r| {
+            .query_map(params![scheduler_only, "runtime_error:", attempt.map(|a| a.0), attempt.map(|a| a.1)], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -762,6 +806,19 @@ impl Repository {
             recovered += 1;
         }
         Ok(recovered)
+    }
+}
+
+fn read_start_receipt(db: &Connection, receipt: &StartReceipt<'_>) -> Result<Option<WorkflowRun>> {
+    let existing: Option<(String, String)> = db.query_row(
+        "SELECT fingerprint, run_id FROM start_receipts WHERE request_id=?1",
+        [receipt.request_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(sql)?;
+    match existing {
+        Some((fingerprint, run_id)) if fingerprint == receipt.fingerprint =>
+            read_run(db, &run_id).map(Some),
+        Some(_) => Err("workflow_start_request_conflict".into()),
+        None => Ok(None),
     }
 }
 

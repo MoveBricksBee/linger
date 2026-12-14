@@ -126,14 +126,30 @@ impl DesktopLogin {
     }
 
     fn current() -> Option<Self> {
+        Self::observe().ok()
+    }
+
+    fn observe() -> Result<Self, String> {
+        let missing = || "ChatGPT 主窗口没有返回可核验的账号和工作区，请检查登录后重新检测".to_owned();
         #[cfg(test)]
         {
-            TEST_DESKTOP_USAGE.with_borrow(Self::from_usage)
+            TEST_DESKTOP_USAGE.with_borrow(Self::from_usage).ok_or_else(missing)
         }
         #[cfg(not(test))]
         {
-            let usage = crate::platforms::chatgpt_desktop::read_account_quota().ok()?;
-            Self::from_usage(&usage)
+            use crate::platforms::chatgpt_desktop as desktop;
+            let usage = desktop::read_account_quota().map_err(|error| {
+                if error == "ChatGPT 主窗口调试连接未就绪" {
+                    "Linger 未连接 ChatGPT 主窗口；仅登录 Codex CLI 不会自动登记，请连接桌面端或手动导入 Codex 配置"
+                } else if error.contains("登录已失效") {
+                    "ChatGPT 桌面端登录已失效，请重新登录后检测"
+                } else if error.contains("适配器需要更新") {
+                    "当前 ChatGPT 窗口版本无法读取账号，请更新 Linger 或手动导入 Codex 配置"
+                } else {
+                    "暂时无法读取 ChatGPT 主窗口账号，请检查桌面连接后重新检测"
+                }
+            })?;
+            Self::from_usage(&usage).ok_or_else(missing)
         }
     }
 
@@ -540,7 +556,7 @@ fn register(state: &mut Registry, directory: PathBuf, usage: &Value) -> Result<(
 fn observe_codex_current(state: &Registry) -> Result<current::Observed<Profile>, String> {
     observe_codex_with(
         state,
-        DesktopLogin::current,
+        DesktopLogin::observe,
         || home(None),
         |directory| crate::quota::registered_profile_usage(
             directory, "", Instant::now() + Duration::from_secs(12),
@@ -550,17 +566,17 @@ fn observe_codex_current(state: &Registry) -> Result<current::Observed<Profile>,
 
 fn observe_codex_with(
     state: &Registry,
-    desktop: impl Fn() -> Option<DesktopLogin>,
+    desktop: impl Fn() -> Result<DesktopLogin, String>,
     directory: impl FnOnce() -> Result<PathBuf, String>,
     usage: impl FnOnce(&Path) -> Result<Value, String>,
 ) -> Result<current::Observed<Profile>, String> {
-    let login = desktop().ok_or("请打开已登录的 ChatGPT 主窗口后重试")?;
+    let login = desktop()?;
     if let Some(profile) = login.profile(&state.accounts) {
         return Ok(current::Observed::Registered { id: profile.id.clone(), label: profile.label.clone() });
     }
     let directory = directory()?;
     let profile = registration_profile(directory.clone(), &usage(&directory)?)?;
-    if !desktop().is_some_and(|after| login.same_account(&after)) {
+    if !desktop().is_ok_and(|after| login.same_account(&after)) {
         return Err("ChatGPT 桌面端登录已变化，请重新检测".into());
     }
     if !login.matches(&profile) {
@@ -990,8 +1006,12 @@ mod tests {
     fn client_account_current_codex_checks_workspace_and_rereads_desktop() {
         let state = Registry::default();
         let observed = usage("person", "work", 0);
-        let desktop = || DesktopLogin::from_usage(&observed);
+        let desktop = || DesktopLogin::from_usage(&observed).ok_or_else(|| "no identity".into());
         let directory = || Ok(PathBuf::from("default"));
+        let offline = observe_codex_with(&state, || Err("未连接主窗口".into()),
+            || panic!("offline desktop must not inspect the CLI login"),
+            |_| panic!("offline desktop must not inspect the CLI account"));
+        assert_eq!(offline.err().as_deref(), Some("未连接主窗口"));
         let wrong_workspace = observe_codex_with(&state, desktop, directory, |_| {
             Ok(usage("person", "personal", 0))
         });
@@ -1001,6 +1021,7 @@ mod tests {
         let switching_desktop = || {
             let attempt = reads.replace(reads.get() + 1);
             DesktopLogin::from_usage(&usage("person", if attempt == 0 { "work" } else { "personal" }, 0))
+                .ok_or_else(|| "no identity".into())
         };
         assert!(observe_codex_with(&state, switching_desktop, directory, |_| Ok(observed.clone()))
             .err().unwrap().contains("登录已变化"));

@@ -425,7 +425,7 @@
     thread.tabIndex = 0;
     const messages = node('div', 'sl-conversation-messages');
     thread.append(messages);
-    const feedback = node('div', 'sl-conversation-feedback');
+    const feedback = node('div', desktop ? 'sl-conversation-feedback' : 'sl-conversation-feedback sl-conversation-feedback-phone');
     feedback.setAttribute('role', 'status');
     const notice = node('span', '');
     const retry = node('button', 'sl-dialog-button', '重试');
@@ -487,31 +487,57 @@
       const id = run.id;
       const request = { signature: requested, controller: new AbortController() };
       pending = request;
-      if (!rendered.size) {
+      const retrying = retry.getAttribute('aria-disabled') === 'true';
+      if (!rendered.size || retrying) {
         notice.textContent = '正在加载会话…';
-        retry.hidden = retry.getAttribute('aria-disabled') !== 'true';
+        retry.hidden = !retrying;
         feedback.hidden = false;
       }
+      const signal = request.controller.signal;
+      const timer = setTimeout(() => request.controller.abort(Error('workflow_conversation_timeout')), 15000);
+      const interrupted = new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
       try {
         const args = desktop ? { runId: id } : { action: 'conversation', runId: id };
-        const result = await host('workflow_conversation', args, '/api/workflows',
-          { background: true, signal: request.controller.signal });
-        if (pending !== request || run?.id !== id) return;
-        if (result?.runId !== id || !Array.isArray(result.messages)) throw Error('workflow_conversation_unavailable');
-        if (result.revision < revision || result.revision < (run.revision || 0)) return;
-        revision = result.revision;
-        paint(result.messages);
-        feedback.hidden = true;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          // Mobile can stop the fetch; native invocations may still reply after the deadline.
+          const result = await Promise.race([
+            interrupted,
+            host('workflow_conversation', args, '/api/workflows', { background: true, signal }),
+          ]);
+          // Live reply changes can supersede a read without changing the run revision.
+          if (pending !== request || run?.id !== id || request.signature !== requested) return;
+          if (result?.runId !== id || !Array.isArray(result.messages) || !Number.isSafeInteger(result.revision)) {
+            throw Error('workflow_conversation_unavailable');
+          }
+          if (result.revision < revision || result.revision < (run.revision || 0)) {
+            // Check a lagging read once more. Do not leave an empty thread
+            // indefinitely on the loading screen if the host is still behind.
+            continue;
+          }
+          revision = result.revision;
+          paint(result.messages);
+          const retryHadFocus = document.activeElement === retry;
+          feedback.hidden = true;
+          if (retryHadFocus && thread.isConnected) thread.focus({ preventScroll: true });
+          return;
+        }
+        throw Error('workflow_conversation_stale');
       } catch (error) {
-        if (pending !== request) return;
+        if (pending !== request || request.signature !== requested) return;
         if (String(error?.message || error).includes('workflow_conversation_unavailable')) {
           rendered.clear();
           messages.replaceChildren();
         }
-        notice.textContent = '会话暂时无法加载';
+        notice.textContent = error?.message === 'workflow_conversation_stale'
+          ? '会话状态尚未同步，请重试。'
+          : error?.message === 'workflow_conversation_timeout' || signal.reason?.message === 'workflow_conversation_timeout'
+          ? '会话读取超时，请重试。' : '会话暂时无法加载';
         retry.hidden = false;
         feedback.hidden = false;
       } finally {
+        clearTimeout(timer);
         if (pending === request) {
           pending = null;
           if (request.signature !== requested) void refresh();
@@ -521,6 +547,7 @@
 
     function update(next, force = false) {
       if (next?.id !== run?.id) clear();
+      else if (next && (next.revision || 0) < (run?.revision || 0)) return;
       run = next;
       if (!run) return;
       root.dataset.workflowConversation = run.id;
@@ -536,15 +563,35 @@
     return { update, focus: () => title.focus({ preventScroll: true }), dispose() { run = null; clear(); } };
   }
 
-  const links = ids => host('session_link_states', { ids }, '/api/sessions/links', { background: true });
-  const restore = id => desktop
+  const links = (ids, signal) => host('session_link_states', { ids }, '/api/sessions/links', { background: true, signal });
+  const restore = (id, signal) => desktop
     ? host('restore_deleted_session_exact', { id })
-    : host('', { sessionId: id }, '/api/sessions/restore');
-  const automation = request => desktop
+    : host('', { sessionId: id }, '/api/sessions/restore', { signal });
+  const automation = (request, signal) => desktop
     ? host('session_autonomy_request', { request })
-    : host('', request, '/api/session-autonomy');
+    : host('', request, '/api/session-autonomy', { signal });
+
+  async function recordRequest(dialog, send) {
+    if (!dialog.open) throw Error('record_dialog_closed');
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const signal = controller.signal;
+    const timer = setTimeout(abort, 15000);
+    dialog.addEventListener('close', abort, { once: true });
+    const interrupted = new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+    try {
+      // Native invokes can still settle after the client has stopped waiting.
+      return await Promise.race([interrupted, Promise.resolve().then(() => send(signal))]);
+    } finally {
+      clearTimeout(timer);
+      dialog.removeEventListener('close', abort);
+    }
+  }
 
   function recordDialog(title, show) {
+    if (document.getElementById('sl-record-dialog')?.open) return null;
     const dialog = node('dialog', 'sl-removal-dialog sl-record-dialog');
     const heading = node('h2', '', title);
     heading.id = 'sl-record-dialog-heading';
@@ -560,60 +607,186 @@
     dialog.append(header, body);
     document.body.append(dialog);
     dialog.addEventListener('close', () => dialog.remove(), { once: true });
-    if (show) show(dialog);
-    else dialog.showModal();
-    return {dialog, body};
+    try {
+      if (show) show(dialog);
+      else dialog.showModal();
+    } finally {
+      if (!dialog.open) dialog.remove();
+    }
+    return dialog.open ? {dialog, body, close} : null;
+  }
+
+  function readRecordPanel({ dialog, body, close }, read, errorText, render) {
+    const notice = node('p', '', '正在读取…');
+    const retry = node('button', 'sl-dialog-button', '重试读取');
+    retry.type = 'button';
+    retry.hidden = true;
+    body.replaceChildren(notice, retry);
+    let pending = false;
+    async function load() {
+      if (pending || !dialog.open) return;
+      pending = true;
+      retry.setAttribute('aria-disabled', 'true');
+      notice.textContent = '正在读取…';
+      try {
+        const result = await recordRequest(dialog, read);
+        if (!dialog.open) return;
+        const retryHadFocus = document.activeElement === retry;
+        render(result);
+        if (retryHadFocus) {
+          (body.querySelector('button:not([hidden]), summary') || close).focus({ preventScroll: true });
+        }
+      } catch {
+        if (!dialog.open) return;
+        notice.textContent = errorText;
+        retry.hidden = false;
+      } finally {
+        pending = false;
+        retry.removeAttribute('aria-disabled');
+      }
+    }
+    retry.onclick = load;
+    return load();
   }
 
   async function openSchedule(block, show) {
-    const {dialog, body} = recordDialog('定时或事件规则', show);
-    try {
-      const response = await automation({ action:'schedules' });
-      const schedule = response.schedules?.find(row => row.id === block.executionId);
-      if (!dialog.open) return;
+    const panel = recordDialog('定时或事件规则', show);
+    if (!panel) return;
+    const {dialog, body, close} = panel;
+    return readRecordPanel(panel, signal => automation({ action:'schedules' }, signal),
+      '暂时无法读取这条规则。', response => {
+      if (!Array.isArray(response?.schedules)) throw Error('schedule_state_unavailable');
+      let schedule = response.schedules.find(row => row.id === block.executionId);
       if (!schedule?.enabled || schedule.archived) {
         body.textContent = '规则已停用或当前账号无法查看';
         return;
       }
-      body.replaceChildren(node('p','',schedule.title || block.title));
+      const title = node('p', '', schedule.title || block.title);
+      const timing = node('p', 'sl-record-schedule-timing');
+      function paintTiming() {
+        const triggers = [];
+        if (Number.isSafeInteger(schedule.nextRunAtMs)) {
+          triggers.push('下次运行：' + new Date(schedule.nextRunAtMs).toLocaleString('zh-CN'));
+        }
+        if (Number.isSafeInteger(schedule.intervalMs) && schedule.intervalMs > 0) {
+          triggers.push('每 ' + (schedule.intervalMs / 60_000) + ' 分钟');
+        }
+        if (schedule.eventEnabled) triggers.push(triggers.length ? '同时监听事件触发' : '监听事件触发');
+        timing.textContent = triggers.join(' · ');
+        timing.hidden = !triggers.length;
+      }
+      paintTiming();
+      body.replaceChildren(title, timing);
       const disable = node('button', 'sl-dialog-button', '停用这条规则');
       disable.type = 'button';
-      disable.onclick = async () => {
-        disable.disabled = true;
+      const status = node('p', 'sl-record-status');
+      status.hidden = true;
+      let operationId, refreshRequired = false;
+      function finish(text) {
+        if (!dialog.open) return;
+        const disableHadFocus = document.activeElement === disable;
+        body.textContent = text;
+        if (disableHadFocus) close.focus({ preventScroll: true });
+      }
+      function adoptLatest(latest) {
+        if (!dialog.open) return;
+        if (!latest) {
+          finish('当前账号无法查看这条规则，请重新核对会话。');
+        } else if (!Number.isSafeInteger(latest.revision) || latest.revision <= schedule.revision) {
+          throw Error('schedule_revision_unavailable');
+        } else if (latest.enabled === false || latest.archived) {
+          finish('规则已停用。现在可以重试移入回收站。');
+        } else if (latest.enabled === true) {
+          schedule = latest;
+          operationId = undefined;
+          refreshRequired = false;
+          title.textContent = latest.title || block.title;
+          paintTiming();
+          disable.textContent = '停用更新后的规则';
+          status.textContent = '规则已更新，请核对后再停用。';
+        } else {
+          throw Error('schedule_state_unavailable');
+        }
+      }
+      async function refreshRule() {
+        refreshRequired = true;
+        disable.textContent = '重新读取规则';
         try {
-          const operationId = 'disable-schedule-' + crypto.getRandomValues(new Uint32Array(4)).join('-');
-          await automation({ action:'control_schedule', operationId, scheduleId:schedule.id,
-            expectedRevision:schedule.revision, enabled:false, archived:false });
-          if (dialog.open) body.textContent = '规则已停用。现在可以重试移入回收站。';
+          const latest = await recordRequest(dialog, signal => automation({ action:'schedules' }, signal));
+          if (!Array.isArray(latest?.schedules)) throw Error('schedule_state_unavailable');
+          adoptLatest(latest.schedules.find(row => row.id === schedule.id));
         } catch {
-          if (dialog.open) body.append(node('p','sl-record-status','停用未确认，请重新打开核对规则状态。'));
+          if (dialog.open) status.textContent = '暂时无法核对新版规则，请重试读取。';
+        }
+      }
+      disable.onclick = async () => {
+        if (!dialog.open || disable.getAttribute('aria-disabled') === 'true') return;
+        // Keep the focused button in the tab order while suppressing repeats.
+        disable.setAttribute('aria-disabled','true');
+        window.lingerInteractions?.busy(disable, true);
+        status.textContent = refreshRequired ? '正在读取新版规则…' : '正在停用规则…';
+        status.hidden = false;
+        try {
+          if (refreshRequired) return await refreshRule();
+          operationId ||= 'disable-schedule-' + crypto.getRandomValues(new Uint32Array(4)).join('-');
+          const result = await recordRequest(dialog, signal => automation({
+            action:'control_schedule', operationId, scheduleId:schedule.id,
+            expectedRevision:schedule.revision, enabled:false, archived:false,
+          }, signal));
+          const receipt = result?.schedules?.find(row => row.id === schedule.id);
+          if (!receipt || !Number.isSafeInteger(receipt.revision) || receipt.revision <= schedule.revision) {
+            throw Error('schedule_disable_not_confirmed');
+          }
+          adoptLatest(receipt);
+        } catch (error) {
+          if (!dialog.open) return;
+          if (error?.code === 'autonomy_schedule_revision_conflict' ||
+              String(error?.message || error) === 'autonomy_schedule_revision_conflict') {
+            await refreshRule();
+            return;
+          }
+          status.textContent = '停用尚未确认，可重试核对。';
+          status.hidden = false;
+          disable.textContent = '重试核对停用';
+        } finally {
+          window.lingerInteractions?.busy(disable, false);
+          disable.removeAttribute('aria-disabled');
         }
       };
-      body.append(disable);
-    } catch {
-      body.textContent = '暂时无法读取这条规则';
-    }
+      body.append(disable, status);
+    });
   }
 
   async function openAutomationRecords({show, go} = {}) {
-    const {dialog, body} = recordDialog('自动执行记录', show);
+    const panel = recordDialog('自动执行记录', show);
+    if (!panel) return;
+    const {dialog, body} = panel;
     const phaseLabels = {
       completed:'已完成', cancelled:'已停止', paused:'已暂停', awaiting_acceptance:'等你验收',
       waiting_quota:'等待额度', waiting_resource:'等待资源', needs_input:'需要处理',
       reconciling:'待核对', budget_exhausted:'预算用尽', quiescing:'正在收束',
     };
-    try {
-      const response = await automation({action:'status'});
-      if (response.available === false) throw Error(response.error);
-      const records = (response.goals || []).filter(row => row.goal && row.sessionId).reverse();
-      if (!dialog.open) return;
+    return readRecordPanel(panel, signal => automation({ action:'status' }, signal),
+      '暂时无法读取自动执行记录。', response => {
+      if (response?.available === false || !Array.isArray(response?.goals)) throw Error('automation_records_unavailable');
+      const records = response.goals.filter(row => row.goal && row.sessionId).reverse();
       const renderLinks = [];
       const ids = [...new Set(records.map(row => row.sessionId))];
+      const restoring = new Set();
+      // Every record for the same recycled session must share uncertain write state.
+      const restoreOutcomes = new Map();
+      const paintLinks = () => { if (dialog.open) for (const row of renderLinks) row.paint(); };
       let refreshing;
       function refreshLinks() {
         if (!dialog.open || !ids.length) return Promise.resolve();
-        if (!refreshing) refreshing = links(ids).then(destinations => {
-          if (dialog.open) for (const paint of renderLinks) paint(destinations);
+        if (!refreshing) refreshing = recordRequest(dialog, signal => links(ids, signal)).then(destinations => {
+          if (!destinations || typeof destinations !== 'object' || Array.isArray(destinations)) {
+            throw Error('session_link_state_unavailable');
+          }
+          if (dialog.open) for (const row of renderLinks) row.update(destinations);
+        }).catch(error => {
+          if (dialog.open) for (const row of renderLinks) row.unavailable();
+          throw error;
         }).finally(() => { refreshing = null; });
         return refreshing;
       }
@@ -624,40 +797,103 @@
         summary.append(node('span', 'sl-record-title', record.goal.requirement), node('small','sl-record-status',
           phaseLabels[record.goal.phase] || '执行中'));
         const detail = node('div', 'sl-record-detail');
+        detail.append(node('p', 'sl-record-requirement', record.goal.requirement));
         if (record.result?.summary) detail.append(node('p','',record.result.summary));
-        const action = node('div', 'sl-link-control', '正在核对会话…');
-        let drawnLink;
-        renderLinks.push(destinations => {
-          const destination = destinations?.[record.sessionId];
-          const status = destination?.status || 'missing';
-          const key = JSON.stringify([status, destination?.id]);
-          if (drawnLink === key) return;
-          drawnLink = key;
-          action.replaceChildren();
-          if (status === 'active') {
-            const button = node('button','sl-dialog-button','打开会话');
-            button.onclick = () => {
-              if (go) go(dialog, destination.id);
-              else { dialog.close(); window.lingerOpenListSession?.(destination.id); }
-            };
-            action.append(button);
-          } else if (status === 'trash') {
-            const button = node('button','sl-dialog-button','恢复会话');
-            button.onclick = async () => {
-              button.disabled = true;
-              try {
-                await restore(destination.id);
-                if (refreshing) await refreshing.catch(() => {});
-                await refreshLinks();
-              } catch {
-                action.append(node('span','sl-record-status','恢复失败，请重试'));
-              } finally {
-                button.disabled = false;
-              }
-            };
-            action.append(node('span','sl-record-status','原会话在回收站'), button);
-          } else action.textContent = '原会话已删除或不可用';
+        const action = node('div', 'sl-link-control');
+        const label = node('span', 'sl-record-status', '正在核对会话…');
+        const button = node('button', 'sl-dialog-button');
+        button.type = 'button';
+        const status = node('span', 'sl-record-status');
+        status.setAttribute('role', 'status');
+        action.append(label, button, status);
+        let destination, linkUnavailable = false, checking = false, verifyOnly = false;
+        function paint() {
+          const active = destination?.status === 'active' && destination.id;
+          const trash = destination?.status === 'trash' && destination.id;
+          const visible = Boolean(active || trash || (!destination && linkUnavailable));
+          if (!visible && document.activeElement === button) summary.focus({ preventScroll: true });
+          button.hidden = !visible;
+          if (checking || (trash && restoring.has(trash))) button.setAttribute('aria-disabled', 'true');
+          else button.removeAttribute('aria-disabled');
+          label.hidden = Boolean(active);
+          label.textContent = trash ? (restoreOutcomes.has(trash) && !status.textContent
+            ? '原会话仍在回收站，恢复结果待核对' : '原会话在回收站') :
+            destination ? '原会话已删除或不可用' :
+              linkUnavailable && !checking ? '暂时无法核对原会话' : '正在核对会话…';
+          button.textContent = active ? '打开会话' :
+            verifyOnly || !destination || restoreOutcomes.has(trash) ? '重新核对会话' : '恢复会话';
+        }
+        paint();
+        renderLinks.push({
+          paint,
+          update(destinations) {
+            const next = destinations[record.sessionId] || { status: 'missing' };
+            if (next.status !== 'trash' || (destination && next.id !== destination.id)) {
+              verifyOnly = false;
+              status.textContent = '';
+            }
+            destination = next;
+            linkUnavailable = false;
+            paint();
+          },
+          unavailable() {
+            if (destination) return;
+            linkUnavailable = true;
+            paint();
+          },
         });
+        button.onclick = async () => {
+          if (!dialog.open || checking) return;
+          if (!destination && linkUnavailable) {
+            checking = true;
+            paint();
+            try { await refreshLinks(); } catch { /* Row retains the retry affordance. */ }
+            finally {
+              checking = false;
+              if (dialog.open) paint();
+            }
+            return;
+          }
+          if (!destination?.id) return;
+          const { id } = destination;
+          if (destination.status === 'active') {
+            if (go) go(dialog, id);
+            else { dialog.close(); window.lingerOpenListSession?.(id); }
+            return;
+          }
+          if (destination.status !== 'trash' || restoring.has(id)) return;
+          const checkOnly = verifyOnly || restoreOutcomes.has(id);
+          checking = true;
+          restoring.add(id);
+          status.textContent = checkOnly ? '正在核对会话…' : '正在恢复会话…';
+          paintLinks();
+          try {
+            if (!checkOnly) {
+              // If the client times out, the host may still commit. Subsequent
+              // clicks in this dialog may verify the target but never resend it.
+              restoreOutcomes.set(id, 'uncertain');
+              const result = await recordRequest(dialog, signal => restore(id, signal)).catch(() => null);
+              if (result === true || result?.restored === true) restoreOutcomes.set(id, 'acknowledged');
+              else if (result === false || result?.restored === false) restoreOutcomes.delete(id);
+            }
+            // Any read started before the restore may still report the old link.
+            if (refreshing) await refreshing.catch(() => {});
+            await refreshLinks();
+            if (!dialog.open || destination?.status !== 'trash' || destination.id !== id) return;
+            verifyOnly = false;
+            const outcome = restoreOutcomes.get(id);
+            status.textContent = outcome === 'acknowledged' ? '恢复已提交，等待会话状态同步。' :
+              outcome === 'uncertain' ? '恢复尚未确认，可重新核对状态。' : '未能恢复会话，请重试。';
+          } catch {
+            if (!dialog.open || destination?.status !== 'trash' || destination.id !== id) return;
+            verifyOnly = true;
+            status.textContent = '暂时无法核对恢复结果，请重新核对。';
+          } finally {
+            checking = false;
+            restoring.delete(id);
+            paintLinks();
+          }
+        };
         detail.append(action);
         item.append(summary,detail);
         body.append(item);
@@ -669,9 +905,7 @@
         dialog.addEventListener('close', () => clearInterval(timer), { once: true });
         refreshQuietly();
       }
-    } catch {
-      body.textContent = '暂时无法读取自动执行记录';
-    }
+    });
   }
 
   window.lingerSessionList = {

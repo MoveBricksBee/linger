@@ -78,11 +78,14 @@ fn idle(snapshot: &Value) -> bool {
 
 pub(crate) fn resume(store: &Store, wait: &WaitState, session: &str, pause_id: &str,
     check_only: bool, origin: SendOrigin) -> Result<Value, String> {
-    crate::session_autonomy_runtime::guard_send(session, false)?;
-    crate::workflows::runtime::guard_send(session)?;
     resume_with(store, wait, session, pause_id, check_only,
         || super::chatgpt_desktop::resume_snapshot(store, session),
-        || super::chatgpt_desktop::submit(store, wait, session, CONTINUE.into(), Vec::new(), origin))
+        || {
+            // Only a send that passed pause, receipt and idle checks can
+            // request a manual takeover. submit() owns the autonomy guard.
+            crate::workflows::runtime::guard_send(session)?;
+            super::chatgpt_desktop::submit(store, wait, session, CONTINUE.into(), Vec::new(), origin)
+        })
 }
 
 fn resume_with(store: &Store, wait: &WaitState, session: &str, pause_id: &str, check_only: bool,
@@ -217,6 +220,21 @@ mod tests {
         assert_eq!(lab.run(false,||panic!(),||panic!("new input supersedes pause"))["resumed"],true);
         lab.store.op_append_message("chatgpt-resume-test","assistant".into(),"done".into(),false).unwrap();
         assert!(!mark_paused(&lab.store,"chatgpt-resume-test","idle",false).unwrap());
+    }
+
+    #[test]
+    fn resume_readback_never_reaches_the_manual_takeover_send_boundary() {
+        let lab = Lab::new("readback");
+        let sends = std::cell::Cell::new(0);
+        let send = || { sends.set(sends.get() + 1); Ok(json!(true)) };
+        let result = resume_with(&lab.store,&lab.wait,"chatgpt-resume-test","stale",false,
+            || panic!("stale marker must not probe"),send);
+        assert!(result.is_err());
+        assert_eq!(lab.run(true,||panic!("readback must not probe"),send)["ready"],true);
+        assert_eq!(lab.run(false,||Ok(json!({"threadState":"loading"})),send)["deliveryRejected"],true);
+        assert_eq!(sends.get(),0);
+        assert_eq!(lab.run(false,||Ok(json!({"threadState":"idle"})),send)["resumed"],true);
+        assert_eq!(sends.get(),1);
     }
 
     #[test]

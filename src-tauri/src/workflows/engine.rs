@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use super::{
     adapter::{self, ClientEvent, DeliveryObservation, DeliveryReceipt, WorkflowAdapter},
     context,
-    repository::Repository,
+    repository::{Repository, StartReceipt},
     result::{self, OutputStatus, Verdict},
     types::*,
     Result,
@@ -55,7 +55,7 @@ pub fn start(
     review_workspace: Option<String>,
     now: i64,
 ) -> Result<WorkflowRun> {
-    start_in_client(repo, definition, requirement, task_title, None, sessions, run_workspace, review_workspace, now)
+    start_in_client(repo, definition, requirement, task_title, None, sessions, run_workspace, review_workspace, now, None)
 }
 
 pub(super) fn start_in_client(
@@ -68,6 +68,7 @@ pub(super) fn start_in_client(
     run_workspace: Option<String>,
     review_workspace: Option<String>,
     now: i64,
+    receipt: Option<&StartReceipt<'_>>,
 ) -> Result<WorkflowRun> {
     definition.validate()?;
     if requirement.trim().is_empty() {
@@ -117,7 +118,7 @@ pub(super) fn start_in_client(
         updated_at: now,
     };
     queue(&mut run, now, None)?;
-    repo.create_run(run, now)
+    repo.create_run(run, now, receipt)
 }
 
 fn queue(run: &mut WorkflowRun, now: i64, correction: Option<(&str, &str)>) -> Result<()> {
@@ -459,12 +460,6 @@ pub fn observe(
                 .last()
                 .and_then(|a| a.correction_snapshot_id.clone())
         });
-        if let Some(diff) = &event.code_diff {
-            run.code_diff = diff.clone();
-        }
-        if let Some(checks) = &event.verification {
-            run.verification = checks.clone();
-        }
         let parsed = result::parse(&event.body, &event.dispatch_id, role);
         let artifact = Artifact {
             id: id("artifact-"),
@@ -527,7 +522,18 @@ pub fn observe(
             return Ok(true);
         }
         if role == Role::Execute {
+            // Do not overwrite accepted code evidence with an unsuccessful attempt.
+            if run.code_snapshot_id != snapshot {
+                run.code_diff.clear();
+                run.verification = serde_json::Value::Null;
+            }
             run.code_snapshot_id = snapshot.clone();
+            if let Some(diff) = &event.code_diff {
+                run.code_diff = diff.clone();
+            }
+            if let Some(checks) = &event.verification {
+                run.verification = checks.clone();
+            }
         }
         if role == Role::Review
             && run.definition.steps.iter().any(|s| s.role == Role::Execute)
@@ -1201,4 +1207,38 @@ pub fn check_timeout(repo: &Repository, id: &str, revision: u64, now: i64) -> Re
         run.reason = Some("workflow_timeout".into());
         Ok(true)
     })
+}
+
+#[cfg(test)]
+mod start_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn start_request_receipt_replays_after_reopen_without_a_second_outbox_intent() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("workflow.db");
+        let definition: WorkflowDefinition = serde_json::from_value(serde_json::json!({
+            "schemaVersion":1,"id":"receipt-test","revision":0,"name":"Workflow",
+            "steps":[{"id":"text","name":"Text","role":"text","instruction":"Write","target":{"engine":"claude"}}]
+        })).unwrap();
+        let begin = |repo: &Repository, session: &str, receipt: Option<&StartReceipt<'_>>| {
+            start_in_client(
+                repo, definition.clone(), "Write a summary".into(), None, None,
+                BTreeMap::from([("text".into(), session.into())]), None, None, 100, receipt,
+            )
+        };
+        let first = StartReceipt { request_id: "req-test", fingerprint: "original".into() };
+        let original = begin(&Repository::open(&path).unwrap(), "claude-first", Some(&first)).unwrap();
+        let repo = Repository::open(&path).unwrap();
+        assert_eq!(repo.replay_start(&first).unwrap().unwrap().id, original.id);
+        assert_eq!(begin(&repo, "claude-second", Some(&first)).unwrap().id, original.id);
+        let conflict = StartReceipt { request_id: "req-test", fingerprint: "different".into() };
+        assert_eq!(begin(&repo, "claude-second", Some(&conflict)).err().as_deref(),
+            Some("workflow_start_request_conflict"));
+        assert_eq!(repo.runs().unwrap().len(), 1);
+        assert_eq!(repo.pending_dispatches(100).unwrap().len(), 1);
+        assert!(repo.lease_owner("claude-second").unwrap().is_none());
+        assert_ne!(begin(&repo, "claude-second", None).unwrap().id, original.id);
+        assert_eq!(repo.pending_dispatches(100).unwrap().len(), 2);
+    }
 }

@@ -1,7 +1,8 @@
 //! Production scheduling and native completion ingress. Transport callbacks only
 //! enqueue durable evidence; snapshots and tests run on per-run worker threads.
-use super::{adapter::*, engine, repository::Repository, review_evidence, types::*, workspace::Workspace, Result};
+use super::{adapter::*, engine, repository::{Repository, StartReceipt}, review_evidence, types::*, workspace::Workspace, Result};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
@@ -808,12 +809,36 @@ pub fn start(
     requirement: String,
     task_title: Option<String>,
     list_engine: Option<String>,
+    request_id: Option<String>,
 ) -> Result<WorkflowRun> {
+    let repo = app.state::<Repository>();
+    let receipt = request_id.as_deref().map(|request_id| {
+        if request_id.is_empty() || request_id.len() > 96 ||
+            !request_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_') {
+            return Err("invalid_workflow_start_request_id".to_owned());
+        }
+        let payload = serde_json::to_vec(&(&definition, &requirement, &task_title, &list_engine))
+            .map_err(|error| error.to_string())?;
+        Ok(StartReceipt { request_id, fingerprint: format!("{:x}", Sha256::digest(payload)) })
+    }).transpose()?;
+    let _preparation = PREPARATION.lock().map_err(|_| "workflow_preparation_lock")?;
+    if let Some(receipt) = &receipt {
+        if let Some(run) = repo.replay_start(receipt)? {
+            return Ok(run);
+        }
+    }
     definition.validate()?;
     if requirement.trim().is_empty() {
         return Err("empty_requirement".into());
     }
     let task_title = task_title.as_deref().map(validate_task_title).transpose()?;
+    let store = app.state::<crate::store::Store>();
+    let wait = app.state::<crate::wait::WaitState>();
+    // Reject stale or busy selections before preparing a checkout or creating
+    // any dedicated client sessions that would have no run to own them.
+    for step in definition.steps.iter().filter(|step| step.target.session_id.is_some()) {
+        existing_step_target(step, &store, &wait, &repo, None)?;
+    }
     if definition
         .steps
         .iter()
@@ -835,11 +860,7 @@ pub fn start(
                 .ok_or("antigravity_requires_open_native_project")?,
         )?;
     }
-    let store = app.state::<crate::store::Store>();
-    let wait = app.state::<crate::wait::WaitState>();
-    let repo = app.state::<Repository>();
     let runtime = app.state::<Arc<Runtime>>();
-    let _preparation=PREPARATION.lock().map_err(|_|"workflow_preparation_lock")?;
     let mut preparation = claim_preparation(app, &repo)?;
     let code = definition.steps.iter().any(|s| s.role == Role::Execute);
     let launch = |mut definition: WorkflowDefinition, ws: Option<&Workspace>| -> Result<WorkflowRun> {
@@ -865,7 +886,7 @@ pub fn start(
         if let Some(w) = ws { w.ensure_branch()?; }
         engine::start_in_client(&repo, definition, requirement, task_title, list_engine, sessions,
             ws.map(|w| super::workspace::display_path(&w.execution())),
-            ws.map(|w| super::workspace::display_path(&w.review())), crate::store::now_ms())
+            ws.map(|w| super::workspace::display_path(&w.review())), crate::store::now_ms(), receipt.as_ref())
     };
     let run = if code {
         let source = super::workspace::project_root(Path::new(definition.workspace.as_deref().ok_or("workspace_required")?))?;
@@ -881,6 +902,79 @@ pub fn start(
     preparation.rollback = false;
     crate::bridge::request_state_push();
     Ok(run)
+}
+
+fn existing_step_target(
+    step: &StepDefinition,
+    store: &crate::store::Store,
+    wait: &crate::wait::WaitState,
+    repo: &Repository,
+    current_run: Option<&str>,
+) -> Result<crate::store::Session> {
+    let existing = step.target.session_id.as_ref().ok_or("selected_session_missing")?;
+    store.guard_recycling(existing)?;
+    let (found, aliases) = store
+        .read(|d| {
+            let rows = &d.sessions.sessions;
+            let found = rows.iter().find(|s| &s.id == existing)?;
+            let aliases = crate::session_list::unclaimed_aliases(rows, found)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            Some((found.clone(), aliases))
+        })
+        .ok_or("selected_session_missing")?;
+    for id in std::iter::once(existing).chain(aliases.iter()) {
+        if repo.lease_owner(id)?.as_deref().is_some_and(|owner| Some(owner) != current_run) {
+            return Err("workflow_session_already_owned".into());
+        }
+        if wait.is_replying(id) {
+            return Err("selected_session_busy".into());
+        }
+    }
+    if super::adapter::session_engine(&found) != Some(step.target.engine.as_str()) {
+        return Err("selected_session_engine_mismatch".into());
+    }
+    if step.target.engine == "chatgpt" && step.target.transport.as_deref().is_some_and(|transport|
+        (transport == "silent") != (found.extra.get("chatgptTransport").and_then(Value::as_str) == Some("silent"))) {
+        return Err("selected_session_transport_mismatch".into());
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+#[test]
+fn workflow_existing_target_preflight_rejects_invalid_reuse_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::load(dir.path().to_path_buf());
+    let wait = crate::wait::WaitState::default();
+    let repo = Repository::memory();
+    let mut template = super::types::default_template();
+    let step = &mut template.steps[1];
+    let session = "chatgpt-reused-fixture";
+    step.target.engine = "chatgpt".into();
+    step.target.session_id = Some(session.into());
+    step.target.transport = Some("silent".into());
+    let preflight = || existing_step_target(step, &store, &wait, &repo, None);
+    assert_eq!(preflight().err().as_deref(), Some("selected_session_missing"));
+    assert!(store.read(|data| data.sessions.sessions.is_empty()));
+    store.op_upsert_empty_session(session).unwrap();
+    let stamp = |engine: &str, transport: &str| {
+        store.mutate_sessions(|data| {
+            let row = data.sessions.iter_mut().find(|row| row.id == session).unwrap();
+            row.extra.insert("platform".into(), json!(engine));
+            row.extra.insert("chatgptTransport".into(), json!(transport));
+        }).unwrap();
+    };
+    stamp("grok", "silent");
+    assert_eq!(preflight().err().as_deref(), Some("selected_session_engine_mismatch"));
+    stamp("chatgpt", "desktop");
+    assert_eq!(preflight().err().as_deref(), Some("selected_session_transport_mismatch"));
+    stamp("chatgpt", "silent");
+    assert_eq!(preflight().unwrap().id, session);
+    wait.start_replying_from_user(session, session);
+    assert_eq!(preflight().err().as_deref(), Some("selected_session_busy"));
+    assert_eq!(store.read(|data| data.sessions.sessions.len()), 1);
+    assert!(repo.runs().unwrap().is_empty());
 }
 
 fn bind_step(
@@ -904,32 +998,9 @@ fn bind_step(
     let cwd_display = super::workspace::display_path(&cwd);
     let cwd_text = cwd_display.as_str();
     let session = if let Some(existing) = &step.target.session_id {
-        store.guard_recycling(existing)?;
-        let (found, aliases) = store
-            .read(|d| {
-                let rows = &d.sessions.sessions;
-                let found = rows.iter().find(|s| &s.id == existing)?;
-                let aliases = crate::session_list::unclaimed_aliases(rows, found)
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>();
-                Some((found.clone(), aliases))
-            })
-            .ok_or("selected_session_missing")?;
-        for id in std::iter::once(existing).chain(aliases.iter()) {
-            if repo.lease_owner(id)?.as_deref().is_some_and(|owner| Some(owner) != current_run) {
-                return Err("workflow_session_already_owned".into());
-            }
-            if wait.is_replying(id) { return Err("selected_session_busy".into()); }
-        }
-        if super::adapter::session_engine(&found) != Some(step.target.engine.as_str()) {
-            return Err("selected_session_engine_mismatch".into());
-        }
+        let found = existing_step_target(step, store, wait, repo, current_run)?;
         if step.target.engine == "grok-bot" {
             crate::platforms::grok_bot::bound_workflow_agent(store, existing)?;
-        }
-        if step.target.engine=="chatgpt" && step.target.transport.as_deref().is_some_and(|t|
-            (t=="silent") != (found.extra.get("chatgptTransport").and_then(Value::as_str)==Some("silent"))) {
-            return Err("selected_session_transport_mismatch".into());
         }
         if step.role == Role::Review && crate::platforms::chatgpt_native::is_silent(store, existing) {
             crate::platforms::chatgpt_native::check_workflow_review_session(store, existing)?;
@@ -1633,12 +1704,13 @@ impl WorkflowAdapter for NativeAdapter<'_> {
             }
         }
         let repo = self.app.state::<Repository>();
-        let Ok(rows) = repo.native_events() else { return DeliveryObservation::Unknown };
-        let mut matching = rows.iter().filter(|(_, _, e)| e.dispatch_id == a.dispatch_id && e.session_id == a.session_id);
-        if matching.clone().any(|(_, _, e)| e.kind.completion_candidate()) {
+        let Ok(matching) = repo.native_events_for_attempt(&a.dispatch_id, &a.session_id) else {
+            return DeliveryObservation::Unknown;
+        };
+        if matching.iter().any(|(_, _, e)| e.kind.completion_candidate()) {
             return DeliveryObservation::Accepted { turn_id: a.dispatch_id.clone() };
         }
-        if matching.next().is_none() {
+        if matching.is_empty() {
             let store = self.app.state::<crate::store::Store>();
             if let Ok(Some(owner)) = repo.lease_owner(&a.session_id) {
                 if let Ok(run) = repo.run(&owner) {
@@ -1717,7 +1789,7 @@ impl WorkflowAdapter for NativeAdapter<'_> {
 fn tick(app: &AppHandle, writer_retries: &mut HashMap<String, WriterRetry>) -> Result<()> {
     let repo = app.state::<Repository>();
     let runtime = app.state::<Arc<Runtime>>();
-    let inbox = repo.native_events()?;
+    let inbox = repo.scheduler_native_events()?;
     reconcile_common_writers(app, &runtime, writer_retries)?;
     for run in repo.runs()? {
         let events = repo.events(
@@ -1842,15 +1914,10 @@ fn load_workspace(repo: &Repository, run: &WorkflowRun) -> Result<Option<Workspa
         .transpose()
 }
 
-/// Formatting-only follow-ups reuse the first delivery's frozen tests. The
-/// writer was explicitly told not to run commands again for the correction.
 fn execution_checks(
     workspace: &Workspace, run: &WorkflowRun, attempt: &StepAttempt, snapshot: &str,
     stop: impl Fn() -> bool,
 ) -> Result<Value> {
-    if attempt.format_corrections > 0 && run.verification["snapshotId"].as_str() == Some(snapshot) {
-        return Ok(run.verification.clone());
-    }
     let mut checks = super::verification::run(
         &workspace.execution(), snapshot, &run.definition.verification_commands,
         run.definition.limits.remaining_ms(run.timing_started_at(), attempt.started_at, crate::store::now_ms())
@@ -1863,6 +1930,27 @@ fn execution_checks(
         Err(error) => checks["executorReportError"] = json!(error),
     }
     Ok(checks)
+}
+
+/// Format-only corrections reuse the original dispatch's frozen evidence,
+/// even when its answer never became the accepted run result.
+pub(super) fn correction_execution_bundle(
+    repo: &Repository, run: &WorkflowRun, attempt: &StepAttempt, snapshot: &str,
+) -> Result<Value> {
+    let original = run.attempts.iter().rev().nth(1)
+        .filter(|original| original.step_index == attempt.step_index && original.format_corrections == 0)
+        .ok_or("correction_snapshot_missing")?;
+    if let Some(bundle) = repo.meta(&format!("snapshot:{}", original.dispatch_id))? {
+        if bundle["snapshot"].as_str() != Some(snapshot) {
+            return Err("verification_snapshot_mismatch".into());
+        }
+        return Ok(bundle);
+    }
+    // Legacy hosts could have recorded the first checks directly on the run.
+    if run.verification["snapshotId"].as_str() == Some(snapshot) {
+        return Ok(json!({"snapshot":snapshot,"diff":run.code_diff,"checks":run.verification}));
+    }
+    Err("correction_verification_missing".into())
 }
 
 /// Attach a late report to a settled run. Already-issued prompts and verdicts
@@ -2035,26 +2123,24 @@ fn work(app: &AppHandle, id: &str, pending: Option<(String, String, ClientEvent)
                         let bundle = if let Some(existing) = repo.meta(&key)? {
                             existing
                         } else {
-                            let snapshot = if run.active_attempt().unwrap().format_corrections > 0 {
-                                run.active_attempt()
-                                    .unwrap()
-                                    .correction_snapshot_id
-                                    .clone()
-                                    .ok_or("correction_snapshot_missing")?
+                            let value = if active.format_corrections > 0 {
+                                let snapshot = active.correction_snapshot_id.as_deref().ok_or("correction_snapshot_missing")?;
+                                correction_execution_bundle(&repo, &run, active, snapshot)?
                             } else {
-                                ws.checkpoint("Linger execution snapshot")?
+                                let snapshot = ws.checkpoint("Linger execution snapshot")?;
+                                let checks = execution_checks(&ws, &run, active, &snapshot, || {
+                                    repo.run(id)
+                                        .map(|r| r.status == RunStatus::Stopping)
+                                        .unwrap_or(true)
+                                })?;
+                                json!({"snapshot":snapshot,"diff":ws.diff(&snapshot)?,"checks":checks})
                             };
-                            let checks = execution_checks(&ws, &run, active, &snapshot, || {
-                                repo.run(id)
-                                    .map(|r| r.status == RunStatus::Stopping)
-                                    .unwrap_or(true)
-                            })?;
-                            if !ws.snapshot_is_current(&snapshot)? {
+                            let snapshot = value["snapshot"].as_str().ok_or("verification_snapshot_mismatch")?;
+                            if !ws.snapshot_is_current(snapshot)? {
                                 return Err(
                                     "verification_changed_snapshot_requires_reconciliation".into(),
                                 );
                             }
-                            let value = json!({"snapshot":snapshot,"diff":ws.diff(&snapshot)?,"checks":checks});
                             repo.put_meta(&key, &value)?;
                             value
                         };

@@ -510,12 +510,17 @@ pub fn request(app: &AppHandle, body: Value) -> Result<Value> {
             let identity = crate::quota::chatgpt_execution_identity();
             let owner = chatgpt_owner(&identity);
             return state.with_repo(|r|{
-                let schedule = visible_schedules(r, owner)?.into_iter().find(|s| s.id == schedule_id)
-                    .ok_or("autonomy_goal_account_changed")?;
-                if enabled && !archived && !schedules::binding_is_current(&app.state::<Store>(), &schedule) {
-                    return Err("原会话不可用，请先恢复会话".into());
+                if !visible_schedules(r, owner)?.into_iter().any(|s| s.id == schedule_id) {
+                    return Err("autonomy_goal_account_changed".into());
                 }
-                r.control_schedule(&operation_id,&schedule_id,expected_revision,enabled,archived)?;
+                r.control_schedule_with_binding_check(
+                    &operation_id, &schedule_id, expected_revision, enabled, archived, |schedule| {
+                        if !schedules::binding_is_current(&app.state::<Store>(), schedule) {
+                            return Err("原会话不可用，请先恢复会话".into());
+                        }
+                        Ok(())
+                    },
+                )?;
                 Ok(json!({"schedules":visible_schedules(r,owner)?}))
             });
         },
@@ -631,7 +636,9 @@ pub fn request(app: &AppHandle, body: Value) -> Result<Value> {
             let _dispatch = dispatch_boundary()?;
             authorize_goal(&state,&goal_id)?;
             let prior = state.with_repo(|r| r.get(&goal_id))?;
-            if matches!(control,ControlAction::Resume) && prior.control_revision==expected_revision {
+            if matches!(control, ControlAction::Resume | ControlAction::SetMode { mode: Mode::Unattended })
+                && prior.control_revision == expected_revision
+            {
                 if let Some(binding) = state.with_repo(|r| r.binding(&goal_id))? {
                     app.state::<Store>().guard_recycling(&binding.session_id)?;
                 }
@@ -1066,17 +1073,7 @@ pub(crate) fn guard_handoff(session: &str) -> Result<()> {
         Err(e) => return Err(e),
     };
     if let Some(goal) = found {
-        if !goal.phase.terminal() && goal.mode == Mode::Unattended {
-            return Err("该会话正处于「按目标执行」托管中，请先停止或完成后再转移".into());
-        }
-        if state
-            .with_repo(|r| {
-                Ok(r.runtime(&goal.id)?.stop_requested && r.claim_token(&goal.id)?.is_some())
-            })
-            .unwrap_or(false)
-        {
-            return Err("托管原回合仍在收束，确认停止后再转移".into());
-        }
+        state.with_repo(|repo| repo.guard_handoff(&goal.id, session))?;
     }
     Ok(())
 }

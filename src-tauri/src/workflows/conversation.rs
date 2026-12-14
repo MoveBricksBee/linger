@@ -94,7 +94,7 @@ mod tests {
         })).unwrap();
         let mut run = engine::start_in_client(&repo, definition, "原始任务".into(), None, Some("grok".into()),
             BTreeMap::from([("plan".into(), "chatgpt-shared".into()), ("text".into(), "claude-shared".into())]),
-            None, None, 100).unwrap();
+            None, None, 100, None).unwrap();
         assert_eq!(repo.run(&run.id).unwrap().list_engine.as_deref(), Some("grok"));
         let first = run.attempts[0].clone();
         run.attempts[0].artifact_id = Some("artifact-plan".into());

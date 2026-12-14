@@ -25,6 +25,36 @@
   let eventRefreshQueued=false;
   let runSyncLost=false,runAnnouncement;
   const answerDrafts=new Map();
+  const pendingRunExports=new Set();
+  const localStartScope={};
+  const startRequestsByScope=new WeakMap();
+  const startScope=()=>desktop?localStartScope:window.lingerMobileApi||localStartScope;
+  const startBinding=scope=>desktop?'desktop':scope.workflowReceiptScope?.()||null;
+  function startRequests(scope){
+    if(!startRequestsByScope.has(scope))startRequestsByScope.set(scope,new Map());
+    return startRequestsByScope.get(scope);
+  }
+  async function startStorageKey(binding,key){
+    if(!binding||!crypto.subtle)return '';
+    try{
+      const bytes=new TextEncoder().encode(JSON.stringify(['linger-workflow-start-v1',binding,key]));
+      const digest=await crypto.subtle.digest('SHA-256',bytes);
+      return 'linger.workflow.start.'+Array.from(new Uint8Array(digest),v=>v.toString(16).padStart(2,'0')).join('');
+    }catch{return '';}
+  }
+  function readStartReceipt(key){
+    if(!key)return null;
+    try{
+      const id=sessionStorage.getItem(key);
+      return /^workflow-[a-f0-9-]{32,36}$/.test(id||'')?id:null;
+    }catch{return null;}
+  }
+  function saveStartReceipt(key,id){
+    if(key)try{sessionStorage.setItem(key,id);}catch{}
+  }
+  function clearStartReceipt(key,id){
+    if(key&&readStartReceipt(key)===id)try{sessionStorage.removeItem(key);}catch{}
+  }
   let repairChoice=null;
   const storedProjectGroups=new WeakMap();
   const modelCatalogs=new Map();
@@ -118,19 +148,39 @@
   function silentTransportSteps(definition){return (definition?.steps||[]).filter(step=>step.target?.engine==='chatgpt'&&(step.target.transport==='silent'||step.target.sessionId&&sessionTransport(state.sessions.find(s=>s.id===step.target.sessionId))==='silent'));}
   function requireTransportSupport(definition){if(!supportsSilentTransport()&&silentTransportSteps(definition).length)throw Error('电脑端尚未确认支持工作流静默后台，本次操作未提交。草稿已保留，请更新电脑端后重试。');}
   async function checkedDefinition(source,forRun=false){
-    state.catalog=await api('catalog');
-    requireTransportSupport(source);
-    const existing=(source.steps||[]).filter(step=>step.target?.engine==='chatgpt'&&step.target.sessionId);
-    if(existing.length){state.sessions=await api('sessions');existing.forEach(step=>{const transport=sessionTransport(state.sessions.find(s=>s.id===step.target.sessionId));if(transport)step.target.transport=transport;});requireTransportSupport(source);}
-    if(!state.catalog.projectBranchExecution&&(source.branch||forRun&&source.steps.some(s=>s.role==='execute'))){
+    const definition=clone(source);
+    const generation=openGeneration,scope=startScope(),binding=startBinding(scope);
+    const existing=(definition.steps||[]).filter(step=>step.target?.engine==='chatgpt'&&step.target.sessionId);
+    const {catalog,sessions}=await boundedWorkflowRequest(async signal=>{
+      const options={signal};
+      const catalog=await api('catalog',undefined,options);
+      const sessions=existing.length&&!signal.aborted?await api('sessions',undefined,options):null;
+      return {catalog,sessions};
+    },15000,'读取电脑端工作流配置超时，本次操作未提交。草稿已保留，请重试。');
+    if(generation!==openGeneration||scope!==startScope()||binding!==startBinding(scope)){
+      throw Error('工作流视图或连接已变化，本次操作未提交。草稿已保留。');
+    }
+    state.catalog=catalog;
+    if(sessions)state.sessions=sessions;
+    requireTransportSupport(definition);
+    for(const step of existing){
+      const transport=sessionTransport(state.sessions.find(s=>s.id===step.target.sessionId));
+      if(!transport)continue;
+      if(step.target.transport&&step.target.transport!==transport){
+        throw Error('所选 ChatGPT 会话的运行通道已变化，请重新选择会话。草稿已保留，本次操作未提交。');
+      }
+      // Only resolve a legacy unspecified channel in the outgoing copy.
+      if(!step.target.transport)step.target.transport=transport;
+    }
+    requireTransportSupport(definition);
+    if(!state.catalog.projectBranchExecution&&(definition.branch||forRun&&definition.steps.some(s=>s.role==='execute'))){
       throw Error('请先更新电脑端 Linger，再使用项目分支开发。');
     }
-    for(const step of source.steps){
+    for(const step of definition.steps){
       const cap=workflowClients().find(client=>client.engine===step.target.engine);
       if(!cap||step.role&&!cap.supportedRoles.includes(step.role))throw Error('当前电脑不支持「'+engineName(step.target.engine)+'」承担这个职责，请重新选择客户端。');
       if(step.role==='execute'&&cap.executionTransport&&step.target.transport!==cap.executionTransport)throw Error('ChatGPT 执行代码需要使用静默后台会话。');
     }
-    const definition=clone(source);
     if(definition.limits&&!state.catalog.optionalTimeouts){
       const limits=definition.limits;
       if(limits.stepTimeoutMs==null||limits.runTimeoutMs==null||limits.runTimeoutMs>86400000)
@@ -157,7 +207,7 @@
       b.dataset.transport=id;b.dataset.wfFocus='transport:'+id;choices.append(b);
     });box.append(choices,note);paint();return box;
   }
-  function showError(error,action){if(error?.wfRefreshTicket!=null&&error.wfRefreshTicket!==state.ticket)return;const raw=String(error&&error.message||error);const messages={workflow_revision_conflict:state.mode==='edit'?'模板已被另一端修改。可先复制保留当前草稿，再重新选择原模板合并修改。':'状态已被另一端更新，已刷新记录，请检查后重新操作。',delivery_still_in_progress:'任务仍在投递中，请等投递完成后再核对停止。',run_timeout:'本次运行已超过总时限，请停止并新建运行。',execution_requires_workspace:'执行代码前，请选择 Git 仓库根目录对应的项目分组。',invalid_workflow_limits:'自定义时限须为正数，两项都填写时总时限应不少于单步时限。'};state.error=messages[raw]||projectError(raw,action);if(notice){notice.textContent=state.error;notice.hidden=false;notice.setAttribute('role','alert');}}
+  function showError(error,action){if(error?.wfRefreshTicket!=null&&error.wfRefreshTicket!==state.ticket)return;const raw=String(error&&error.message||error);const messages={workflow_revision_conflict:action==='retarget'?'步骤已被另一端更新。可先复制当前草稿，关闭后重新打开此步骤。':state.mode==='edit'?'模板已被另一端修改。可先复制保留当前草稿，再重新选择原模板合并修改。':'状态已被另一端更新，已刷新记录，请检查后重新操作。',delivery_still_in_progress:'任务仍在投递中，请等投递完成后再核对停止。',run_timeout:'本次运行已超过总时限，请停止并新建运行。',execution_requires_workspace:'执行代码前，请选择 Git 仓库根目录对应的项目分组。',invalid_workflow_limits:'自定义时限须为正数，两项都填写时总时限应不少于单步时限。'};state.error=messages[raw]||projectError(raw,action);if(notice){notice.textContent=state.error;notice.hidden=false;notice.setAttribute('role','alert');}}
   function clearError(){
     state.error='';
     if(notice)notice.hidden=true;
@@ -177,6 +227,7 @@
       const detail=writerConflicts[reason];
       return action==='start'?'工作流未启动。'+detail+'可先保存模板，待资源释放后再点「开始运行」。':detail;
     }
+    if(reason==='workflow_start_request_conflict')return '这次启动编号已用于其他内容，请核对运行记录后再操作。';
     if(reason.startsWith('chatgpt_execution_requires_silent'))return 'ChatGPT 执行代码需要使用静默后台会话。';
     if(reason==='review_requires_separate_session')return 'Review 和执行代码需要使用不同的会话，请为其中一步另选会话。';
     if(reason==='review_development_workspace_changed')return '评审期间项目工作区发生了变化。请核对改动后重新执行和评审。';
@@ -199,6 +250,8 @@
     if(reason==='workflow_writers_not_confirmed')return '请先确认后台任务已停止，再提交复审。';
     if(reason==='workflow_manual_review_writer_busy')return '本次运行的会话仍在执行。请等修复结束后再提交复审。';
     if(reason==='workflow_manual_review_workspace_changed')return '无法核对本次运行的开发目录，请检查原项目目录。';
+    if(reason==='selected_session_missing'&&action==='start')return '有步骤使用的会话已不可用。请回到对应步骤重新选择会话。';
+    if(reason==='selected_session_engine_mismatch'||reason==='selected_session_transport_mismatch')return '所选会话的客户端或运行通道已变化。请回到对应步骤重新选择会话。';
     if(reason==='workflow_manual_review_session_changed'||reason==='selected_session_missing')return '本次运行的评审会话暂时无法核对，请在关联会话中检查。';
     if(reason==='workflow_session_in_trash')return '关联会话在回收站，恢复后即可继续。';
     if(reason==='workflow_review_evidence_required')return '请先补充本轮评审所需的证据。';
@@ -413,7 +466,7 @@
       : '/api/workflows';
     let value;
     if(window.lingerMobileApi)value=await window.lingerMobileApi(endpoint,payload||undefined,{...options,showNetworkProgress:false});
-    else{const response=await fetch(endpoint+(endpoint.includes('?')?'&':'?')+auth,payload?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{});value=await response.json();if(!response.ok)throw Error(value?.error||'工作流连接失败');}
+    else{const response=await fetch(endpoint+(endpoint.includes('?')?'&':'?')+auth,{...(payload?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{}),signal:options?.signal});value=await response.json();if(!response.ok){const error=Error(value?.error||'工作流连接失败');error.status=response.status;throw error;}}
     if(value?.error)throw Error(value.error);
     if(name==='get_run')return value.run;
     if(name==='legacy_events')return value.events;
@@ -445,8 +498,8 @@
           displaySelection(rows);
         }catch(error){if(!menu.isConnected)return;dismiss(menu);throw error;}
       }
-      rows.forEach(([id,title,disabled,description])=>{
-        const item=button(title,()=>{change(id,description);dismiss(menu);refreshSelection();},'wf-option');
+      rows.forEach(([id,title,disabled,description,data])=>{
+        const item=button(title,()=>{change(id,description,data);dismiss(menu);refreshSelection();},'wf-option');
         if(description)item.append(node('small','wf-choice-detail',description));
         item.disabled=!!disabled;item.setAttribute('role','option');item.setAttribute('aria-selected',String(id===value));menu.append(item);
       });
@@ -963,6 +1016,13 @@
     clearError();
     state.busy=true;
     syncBusyControls();
+    // A disabled action can lose keyboard focus. Keep it in the current
+    // modal scope until the original control is restored or the view changes.
+    const pendingScope=state.open&&(dialog||root.querySelector('.wf-panel'));
+    if(pendingScope){
+      if(!pendingScope.hasAttribute('tabindex'))pendingScope.tabIndex=-1;
+      pendingScope.focus({preventScroll:true});
+    }
     updateStatus();
     const finish=buttonProgress(trigger);
     let completed=false;
@@ -1023,15 +1083,58 @@
     const incomplete=d.steps.find(s=>!s.name.trim()||!s.instruction.trim());if(incomplete)invalidConfig('每一步都需要名称和指令',!incomplete.name.trim()?'步骤名称':'这一步要做什么',incomplete.id);
     if(d.steps.some((s,index)=>s.role==='review'&&!d.steps.slice(0,index).some(previous=>previous.role==='execute')))throw Error('代码 Review 前需要执行代码步骤；复核文本请选“文本处理”。');
   }
+  function canonicalSavedTemplate(definition){
+    const {revision:_,limits={},...template}=definition;
+    const {customTimeouts,...storedLimits}=limits;
+    const legacyDefaults=!customTimeouts&&storedLimits.stepTimeoutMs===1800000&&storedLimits.runTimeoutMs===7200000;
+    // These are the native template serializer's defaults. Keep all other
+    // fields in the comparison rather than accepting a partial match.
+    const canonical={
+      ...template,
+      workspace:template.workspace??null,
+      branch:template.branch??null,
+      runtimeFiles:template.runtimeFiles??[],
+      verificationCommands:template.verificationCommands??[],
+      limits:{...storedLimits,maxReworks:storedLimits.maxReworks??defaultRepairRounds,
+        stepTimeoutMs:legacyDefaults?null:storedLimits.stepTimeoutMs??null,
+        runTimeoutMs:legacyDefaults?null:storedLimits.runTimeoutMs??null},
+      steps:template.steps.map(step=>({
+        ...step,inputs:step.inputs??[],repairTarget:step.repairTarget??null,
+        maxReworks:step.maxReworks??null,confirmAfter:step.confirmAfter??false,
+        target:{...step.target,transport:step.target.transport??null,sessionId:step.target.sessionId??null,
+          model:step.target.model??null,effort:step.target.effort??null,modelParams:step.target.modelParams??[],
+          maxMode:step.target.maxMode??null,mode:step.target.mode??null},
+      })),
+    };
+    return JSON.stringify(canonical,(_key,value)=>value&&typeof value==='object'&&!Array.isArray(value)
+      ?Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]])):value);
+  }
   async function save(){return busy(async()=>{
     validConfig();
     const definition=await checkedDefinition(state.definition);
-    const saved=await api('save',{definition});
+    const nextRevision=definition.revision+1;
+    let saved;
+    try{
+      saved=await api('save',{definition});
+      if(saved?.id!==definition.id||saved.revision!==nextRevision)throw Error('尚未确认模板是否已保存，请核对后再试。');
+    }catch(error){
+      const latest=await api('list').catch(()=>null);
+      const candidate=Array.isArray(latest)&&latest.find(template=>template.id===definition.id&&template.revision===nextRevision);
+      if(!candidate||!Array.isArray(candidate.steps)||canonicalSavedTemplate(candidate)!==canonicalSavedTemplate(definition))throw error;
+      state.templates=latest;
+      saved=candidate;
+    }
     requireSavedTransports(definition,saved);
+    if(state.templates.some(template=>template.id===saved.id)){
+      state.templates=state.templates.map(template=>template.id===saved.id?saved:template);
+    }else state.templates=[...state.templates,saved];
     setDefinition(saved);
-    await refresh(false);
+    // Secondary overview failure does not undo an acknowledged save.
+    void refresh(false).catch(()=>{});
   },{success:'模板已保存'});}
   async function start(){return busy(async()=>{
+    const scope=startScope(), binding=startBinding(scope);
+    const stillBound=()=>startScope()===scope&&startBinding(scope)===binding;
     validConfig();
     const d=state.definition;
     if(!d.workspace?.trim()){
@@ -1047,22 +1150,107 @@
     const definition = await checkedDefinition(d, true);
     const listEngine = desktop ? localStorage.getItem('linger:client-engine') || 'cursor'
       : document.getElementById('engine-more')?.dataset.engine;
-    state.run = await api('start', { definition, requirement: state.requirement, taskTitle: taskTitle || null, listEngine: listEngine || null });
+    if(!stillBound())throw Error('当前连接已变化，未启动工作流。');
+    const input={definition,requirement:state.requirement,taskTitle:taskTitle||null,listEngine:listEngine||null};
+    const key=JSON.stringify(input),pending=startRequests(scope);
+    const storageKey=await startStorageKey(binding,key);
+    if(!stillBound())throw Error('当前连接已变化，未启动工作流。');
+    let requestId=pending.get(key)||readStartReceipt(storageKey);
+    const retrying=Boolean(requestId);
+    if(retrying&&state.catalog.startReceipts!==true){
+      throw Error('上次启动未确认，当前电脑不支持安全重试。请先在运行记录中核对，不要重复启动。');
+    }
+    if(!requestId)requestId=newId();
+    pending.set(key,requestId);
+    saveStartReceipt(storageKey,requestId);
+    // A dropped reply is not proof that start failed. Retry this exact
+    // request, not another run; identical input can start again once confirmed.
+    let run;
+    const controller=desktop?null:new AbortController();
+    const timer=controller?setTimeout(()=>controller.abort(),45_000):null;
+    try{
+      run=await api('start',{...input,requestId},{signal:controller?.signal});
+    }catch(error){
+      if(controller?.signal.aborted){
+        throw Error('启动回执超时，原运行可能已创建。可用原配置重试核对；修改后启动会成为新请求。');
+      }
+      const reason=String(error?.message||error).replace(/^runtime_error:\s*/,'');
+      // A rejection can disprove this attempt, not an earlier delivery
+      // whose receipt we haven't seen. Preserve its key across all retries.
+      if(!retrying&&((error?.status>=400&&error.status<500&&error.status!==408&&reason!=='workflow_start_request_conflict')
+        ||['workflow_writer_busy:team','workflow_writer_busy:autonomy','autonomy_resource_busy'].includes(reason))){
+        pending.delete(key);
+        clearStartReceipt(storageKey,requestId);
+      }
+      throw error;
+    }finally{
+      if(timer!==null)clearTimeout(timer);
+    }
+    if(typeof run?.id!=='string'||!run.id)throw Error('工作流启动尚未确认，请重试核对。');
+    pending.delete(key);
+    clearStartReceipt(storageKey,requestId);
+    if(!stillBound())return;
     state.taskTitle = '';
     state.mode = 'run';
-    await refresh(false);
+    applyRunReceipt(run,run.id);
   },{action:'start'});}
+  function applyRunReceipt(run,expectedId){
+    if(!run?.id||run.id!==expectedId)throw Error('尚未确认操作结果，请先刷新运行记录核对。');
+    const index=state.runs.findIndex(entry=>entry.id===run.id);
+    // A completed control still confirms its own effect, but an overview
+    // may already show a later change from another device.
+    let latest=run;
+    for(const known of [state.run,state.runs[index]]){
+      if(known?.id===run.id&&known.revision>latest.revision)latest=known;
+    }
+    state.run=latest;
+    if(index<0)state.runs=[latest,...state.runs];
+    else state.runs=state.runs.map((entry,i)=>i===index?latest:entry);
+    // A subsequent list read can fail independently of the confirmed mutation.
+    void refresh(true,{background:true});
+  }
   function answerIdentity(run){
     const attempt=[...(run.attempts||[])].reverse().find(a=>a.stepIndex===run.currentStep);
     return JSON.stringify([run.id,run.currentStep,attempt?.dispatchId||'',run.reason||'']);
   }
-  function writeAnswer(run,key,text){if(text)answerDrafts.set(key,{runId:run.id,step:run.currentStep,text});else answerDrafts.delete(key);state.answer=text;}
+  function writeAnswer(run,key,text){
+    if(text)answerDrafts.set(key,{runId:run.id,step:run.currentStep,text,submitted:answerDrafts.get(key)?.submitted||[]});
+    else answerDrafts.delete(key);
+    state.answer=text;
+  }
+  function pruneAnsweredDrafts(run){
+    for(const [key,draft] of answerDrafts){
+      if(draft.runId!==run.id)continue;
+      if(draft.submitted.some(({revision,text})=>text===draft.text&&run.userAnswers?.[run.answerReceipts?.[revision]]===text)){
+        answerDrafts.delete(key);
+      }
+    }
+  }
   async function control(action,expectedQuestion=null){
     const r=state.run;if(!r){showError('请先选择运行记录');return;}
     if((action==='answer'||expectedQuestion!==null)&&(r.status!=='needs_input'||expectedQuestion!==answerIdentity(r))){showError('问题状态已经变化，未发送内容已保留，请先核对当前问题。');render();return;}
     const text=action==='answer'?(answerDrafts.get(expectedQuestion)?.text||''):null;
     if(action==='answer'&&!text.trim()){showError('先填写补充信息');return;}
-    return busy(async()=>{state.run=await api('control',{runId:r.id,revision:r.revision,action,text});if(action==='answer'&&answerDrafts.get(expectedQuestion)?.text===text)answerDrafts.delete(expectedQuestion);await refresh(false);});
+    return busy(async()=>{
+      const draft=action==='answer'&&answerDrafts.get(expectedQuestion);
+      if(draft&&!draft.submitted.some(sent=>sent.revision===r.revision&&sent.text===text)){
+        draft.submitted=[...draft.submitted.slice(-7),{revision:r.revision,text}];
+      }
+      let updated;
+      try{
+        updated=await sendWorkflowControl(r.id,r.revision,action,text);
+      }catch(error){
+        // The host may already have applied this mutation. Read its state,
+        // but never automatically issue the control request again.
+        if(error?.workflowDeadline)void refresh(true,{background:true});
+        throw error;
+      }
+      if(action==='reconcile'&&updated?.id===r.id&&updated.revision===r.revision){
+        throw Error('暂未找到可核对的投递回执。请查看原会话，确认状态后再试。');
+      }
+      applyRunReceipt(updated,r.id);
+      if(action==='answer'&&answerDrafts.get(expectedQuestion)?.text===text)answerDrafts.delete(expectedQuestion);
+    });
   }
   async function preview(step){
     clearError();const definition=clone(state.definition),requirement=state.requirement||'（本次任务）',inputs={};
@@ -1117,8 +1305,11 @@
     }
   }
   async function importMessage(opener){
-    const data=await window.__TAURI_INTERNALS__.invoke('get_state');
-    if(!opener.isConnected||!state.open)return;
+    const current=()=>opener.isConnected&&state.open;
+    let data;
+    try{data=await window.__TAURI_INTERNALS__.invoke('get_state');}
+    catch(error){if(!current())return;throw error;}
+    if(!current())return;
     const session=(data.sessions||[]).find(s=>s.id===data.activeSessionId);
     const messages=(session?.messages||[]).filter(m=>m.body?.trim());
     if(!messages.length)throw Error('当前会话没有可导入的文字消息');
@@ -1137,7 +1328,7 @@
     if(target.engine!=='chatgpt')return null;
     const fixed=role==='execute'?cap?.executionTransport:null;
     if(!fixed&&!target.sessionId)return transportPicker(target,changed);
-    const transport=fixed||sessionTransport(state.sessions.find(s=>s.id===target.sessionId))||target.transport;
+    const transport=fixed||target.transport||sessionTransport(state.sessions.find(s=>s.id===target.sessionId));
     const row=node('div','wf-fixed-property');
     row.append(node('span','wf-label','运行通道'),node('span','',transport?transportLabel(transport):'沿用所选会话的固定通道'));
     return row;
@@ -1162,7 +1353,7 @@
           .map(s=>{
             if(reserved.has(s.id))return [s.id,s.title||s.id,true,'已用于「'+roleName(separateRole)+'」步骤'];
             const detail=cursorReview?'需为 Ask 模式':chatgptReview&&sessionTransport(s)==='silent'?'需为只读静默会话':null;
-            return [s.id,s.title||s.id,false,detail];
+            return [s.id,s.title||s.id,false,detail,sessionTransport(s)];
           });
         if(!needsSession){
           const detail=cursorReview?'自动使用 Ask 模式':chatgptReview&&target.transport==='silent'?'以只读模式启动':null;
@@ -1171,10 +1362,15 @@
         const hint=loaded&&!rows.length?'未找到 Agent，请先在电脑上打开并登录 Grok Bot':'选择已绑定的 Agent 会话';
         return [['',hint,true],...rows];
       };
-      box.append(choice(needsSession?'Agent 会话':'会话',target.sessionId||'',sessions(),id=>{
+      box.append(choice(needsSession?'Agent 会话':'会话',target.sessionId||'',sessions(),(id,_description,transport)=>{
         target.sessionId=id||null;
-        if(target.engine==='chatgpt')setStepTransport(target,fixed||(id?sessionTransport(state.sessions.find(s=>s.id===id)):target.transport)||'desktop');
-      },async()=>{state.sessions=await api('sessions',{engine:target.engine});return sessions(true);},'正在加载会话…',changed));
+        if(target.engine==='chatgpt')setStepTransport(target,fixed||(id?transport:target.transport)||'desktop');
+      },async menu=>{
+        const received=await api('sessions',{engine:target.engine});
+        if(!menu.isConnected)return [];
+        state.sessions=received;
+        return sessions(true);
+      },'正在加载会话…',changed));
     }
     const transport=transportField(target,role,cap,changed);
     if(transport)box.append(transport);
@@ -1186,7 +1382,8 @@
     return box;
   }
   function retarget(step){
-    const run=state.run,draft={...step,target:{...step.target,sessionId:step.target.engine==='grok-bot'?step.target.sessionId:null}};
+    const run=state.run,revision=run.revision;
+    const draft={...step,target:{...step.target,sessionId:step.target.engine==='grok-bot'?step.target.sessionId:null}};
     const dialog=node('div','wf-reader wf-retarget');dialog.setAttribute('role','dialog');dialog.setAttribute('aria-label','修改待执行步骤');
     const properties=node('div');
     function paint(){
@@ -1199,9 +1396,28 @@
       button('保存修改',()=>busy(async()=>{
         if(draft.target.engine==='grok-bot'&&!draft.target.sessionId)throw Error('请选择 Grok Bot Agent 会话。');
         const definition=await checkedDefinition({steps:[draft]});
-        const next=await api('retarget',{runId:run.id,revision:state.run.revision,stepId:step.id,target:definition.steps[0].target,instruction:draft.instruction});
-        requireSavedTransports(definition,next.definition);state.run=next;dismiss(dialog);await refresh(false);
-      },{success:'步骤已更新'}),'wf-btn wf-primary'),button('取消',()=>dismiss(dialog)));
+        const request={runId:run.id,revision,stepId:step.id,target:definition.steps[0].target,instruction:draft.instruction};
+        const expected={...run.definition,steps:run.definition.steps.map(item=>item.id===step.id?
+          {...item,target:request.target,instruction:request.instruction}:item)};
+        const current=()=>dialog.isConnected&&state.run?.id===run.id;
+        let next;
+        try{
+          next=await boundedWorkflowRequest(
+            signal=>api('retarget',request,{signal}),
+            30000,'修改步骤的回执超时，结果尚未确认。请先核对最新运行。'
+          );
+        }catch(error){
+          if(!current())return;
+          next=await readWorkflowRun(run.id).catch(()=>null);
+          if(!current())return;
+          // A higher revision alone could be another client's edit. Only
+          // reconcile the exact intended definition at the expected revision.
+          if(next?.id!==run.id||next.revision!==revision+1||!Array.isArray(next.definition?.steps)||
+              canonicalSavedTemplate(next.definition)!==canonicalSavedTemplate(expected))throw error;
+        }
+        if(!current())return;
+        requireSavedTransports(definition,next.definition);applyRunReceipt(next,run.id);dismiss(dialog);
+      },{action:'retarget',success:'步骤已更新'}),'wf-btn wf-primary'),button('取消',()=>dismiss(dialog)));
     present(dialog,properties.querySelector('button'));
   }
   function editStepName(card) {
@@ -1336,10 +1552,26 @@
         return;
       }
       return busy(async()=>{
-        await api('delete',{id:d.id,revision:d.revision});
-        state.definition=null;draftBaseline='';
+        try{
+          await api('delete',{id:d.id,revision:d.revision});
+        }catch(error){
+          // A read can confirm the requested outcome without retrying a write.
+          const latest=await api('list').catch(()=>null);
+          if(!Array.isArray(latest)||latest.some(template=>template.id===d.id))throw error;
+          state.templates=latest;
+        }
+        state.templates=state.templates.filter(template=>template.id!==d.id);
+        if(state.templates.length)setDefinition(state.templates[0]);
+        else{
+          state.definition=null;
+          state.invalidVerification=null;
+          draftBaseline='';
+        }
         if(!desktop)state.phoneScreen='list';
-        try{await refresh(false);}finally{if(sheet)dismiss(sheet,false);}
+        if(sheet)dismiss(sheet,false);
+        // Fence older overview reads, but don't turn a confirmed deletion into
+        // an error or leave its controls locked if the subsequent read fails.
+        void refresh(false).catch(()=>{});
       },{success:'模板已删除'});
     },'wf-btn wf-danger'));
     body.append(heading);
@@ -1457,15 +1689,23 @@
     if(restored===false||restored?.restored===false)throw Error('暂时无法恢复关联会话。');
   }
 
-  async function refreshSessionLinks(section) {
-    if (!section?.isConnected || section.dataset.pending === 'true') return;
+  function refreshSessionLinks(section,{fresh=false}={}) {
+    if(!section?.isConnected)return Promise.resolve(false);
+    const pending=section._wfLinksRead;
+    if(pending)return fresh?pending.then(()=>refreshSessionLinks(section)):pending;
+    const request=readSessionLinks(section).finally(()=>{
+      if(section._wfLinksRead===request)delete section._wfLinksRead;
+    });
+    return section._wfLinksRead=request;
+  }
+
+  async function readSessionLinks(section) {
     const rows = [...section.querySelectorAll('[data-workflow-session]')];
     const ids = [...new Set(rows.map(row => row.dataset.workflowSession))];
-    if (!ids.length) return;
-    section.dataset.pending = 'true';
+    if (!ids.length) return false;
     try {
       const links = await sessionLinkStates(ids);
-      if (!links || !section.isConnected) return;
+      if (!links || !section.isConnected) return false;
       for (const row of rows) {
         const id = row.dataset.workflowSession, link = links[id];
         const status = link?.status || 'missing';
@@ -1473,22 +1713,37 @@
         row.dataset.status = status;
         row.dataset.target = link?.id || '';
         const target = row.querySelector('.sl-link-control');
+        const returnFocus=target.contains(document.activeElement);
         const text = status === 'active' ? '打开会话' : status === 'trash' ? '原会话在回收站' : '原会话已删除或不可用';
         if (status === 'active') {
           target.replaceChildren(button(text, () => window.lingerOpenListSession?.(link.id), 'wf-btn'));
         } else if (status === 'trash') {
           const restore = pendingButton('恢复会话', async () => {
-            await restoreWorkflowSession(link.id);
-            await refreshSessionLinks(section);
+            let failed=false;
+            try{await restoreWorkflowSession(link.id);}
+            catch{failed=true;}
+            // A failed acknowledgement may still mean the host committed the restore.
+            const refreshed=await refreshSessionLinks(section,{fresh:true});
+            if(!section.isConnected||!section.open)return;
+            if(refreshed&&row.dataset.status==='active')return;
+            if(!refreshed)throw Error('暂时无法核对恢复结果，请先刷新关联会话再重试。');
+            throw Error(failed?'暂时无法恢复关联会话，请重试。':'恢复尚未确认，请稍后再核对。');
           });
           target.replaceChildren(node('span','wf-sub',text), restore);
         } else target.replaceChildren(node('span','wf-sub',text));
+        if(returnFocus)(target.querySelector('button')||section.querySelector('summary'))?.focus({preventScroll:true});
       }
+      return true;
     } catch {
       if (section.isConnected) {
-        for (const row of rows) if (!row.dataset.status) row.querySelector('.sl-link-control').textContent = '暂时无法核对会话';
+        for (const row of rows) if (!row.dataset.status) {
+          const target=row.querySelector('.sl-link-control');
+          target.setAttribute('role','status');
+          target.textContent = '暂时无法核对会话';
+        }
       }
-    } finally { section.dataset.pending = 'false'; }
+      return false;
+    }
   }
 
   function runSessionLinks(run, rows) {
@@ -1648,23 +1903,37 @@
       }
       pending = input.disabled = save.disabled = cancel.disabled = true;
       const finish = buttonProgress(save);
+      const current=()=>dialog.isConnected&&state.run?.id===run.id;
       try {
-        const updated = await api('rename_run', { runId: run.id, expectedTitle, title });
-        if (!dialog.isConnected || state.run?.id !== run.id) return;
-        state.run = { ...state.run, taskTitle: updated.taskTitle };
-        state.runs = state.runs.map(row => row.id === run.id ? { ...row, taskTitle: updated.taskTitle } : row);
+        let updated;
+        try{
+          updated=await api('rename_run',{runId:run.id,expectedTitle,title});
+        }catch(error){
+          if(!current())return;
+          const latest=await api('get_run',{runId:run.id}).catch(()=>null);
+          if(!current())return;
+          if(latest?.id===run.id&&runTaskTitle(latest)===title){
+            // The write committed; only its acknowledgement was lost.
+            updated=latest;
+          }else{
+            if(String(error?.message||error)==='workflow_task_title_conflict'){
+              if(latest?.id===run.id){
+                expectedTitle=runTaskTitle(latest);
+                status.textContent='当前名称是「'+expectedTitle+'」。再次保存会应用你的输入。';
+              }else status.textContent='任务名已更新，请重新打开后再改名。';
+            }else status.textContent='暂时无法确认任务名称是否已保存，请重试。';
+            return;
+          }
+        }
+        if(!current())return;
+        state.run={...state.run,taskTitle:updated.taskTitle};
+        state.runs=state.runs.map(row=>row.id===run.id?{...row,taskTitle:updated.taskTitle}:row);
+        // Renames do not change the execution revision. Fence any older
+        // overview poll before showing the acknowledged title.
+        void refresh(true,{background:true});
         dismiss(dialog);
         render(true);
         window.lingerInteractions?.announce('任务名称已更新');
-      } catch (error) {
-        if (!dialog.isConnected) return;
-        if (String(error?.message || error) === 'workflow_task_title_conflict') {
-          const latest = await api('get_run', { runId: run.id }).catch(() => null);
-          if (latest) {
-            expectedTitle = runTaskTitle(latest);
-            status.textContent = '当前名称是「' + expectedTitle + '」。再次保存会应用你的输入。';
-          } else status.textContent = '任务名已更新，请重新打开后再改名。';
-        } else status.textContent = '保存任务名失败，请重试。';
       } finally {
         finish();
         pending = input.disabled = save.disabled = cancel.disabled = false;
@@ -1694,6 +1963,56 @@
   function syncTaskPreview(){
     const preview=body?.querySelector('.wf-task-preview');
     if(preview?.clientHeight)preview.nextElementSibling.hidden=preview.scrollHeight<=preview.clientHeight+1;
+  }
+
+  function runExportButton(run){
+    const generation=openGeneration,scope=startScope(),binding=startBinding(scope);
+    const key=JSON.stringify([generation,run.id]);
+    const current=()=>state.open&&openGeneration===generation&&state.mode==='run'
+      &&(desktop||state.phoneScreen==='detail')&&state.run?.id===run.id
+      &&startScope()===scope&&startBinding(scope)===binding;
+    const activeControl=()=>body.querySelector('[data-wf-focus="export-run"]');
+    const showPending=(target,pending)=>{
+      if(!target)return;
+      if(pending)target.setAttribute('aria-disabled','true');
+      else target.removeAttribute('aria-disabled');
+      target.setAttribute('aria-busy',String(pending));
+      window.lingerInteractions?.busy(target,pending);
+    };
+    const control=button('导出记录',async()=>{
+      if(!current()||pendingRunExports.has(key))return;
+      pendingRunExports.add(key);
+      showPending(control,true);
+      clearError();
+      let exported=false;
+      try{
+        const value=await boundedWorkflowRequest(
+          signal=>api('export',{runId:run.id},{signal}),
+          30000,'导出超时，未下载文件。请重试。'
+        );
+        if(!current())return;
+        if(value?.run?.id!==run.id)throw Error('导出的记录与当前运行不匹配，未下载。');
+        const link=node('a');
+        link.href=URL.createObjectURL(new Blob([JSON.stringify(value,null,2)],{type:'application/json'}));
+        link.download=run.id+'.json';
+        link.click();
+        setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+        exported=true;
+      }catch(error){
+        if(current())throw error;
+      }finally{
+        pendingRunExports.delete(key);
+        showPending(control,false);
+        if(current()){
+          const target=activeControl();
+          showPending(target,false);
+          if(exported)window.lingerInteractions?.receipt?.(target,'已导出','导出文件已生成');
+        }
+      }
+    },desktop?'wf-btn':'wf-btn wf-run-link wf-run-export');
+    control.dataset.wfFocus='export-run';
+    if(pendingRunExports.has(key))showPending(control,true);
+    return control;
   }
 
   function phoneRunInfo(run,exportButton){
@@ -1776,9 +2095,9 @@
     panel.append(node('p','wf-sub','后续评审意见也会返回这个步骤。返工继续使用本次开发分支，在现有改动上修复并重新评审。'));
     const submit=button('开始返工',()=>busy(async()=>{
       if(!selected||state.run?.id!==run.id||state.run.revision!==run.revision)throw Error('workflow_revision_conflict');
-      state.run=await api('control',{runId:run.id,revision:run.revision,action:'assign_repair_target',text:selected.id});
+      const updated=await api('control',{runId:run.id,revision:run.revision,action:'assign_repair_target',text:selected.id});
+      applyRunReceipt(updated,run.id);
       repairChoice=null;
-      await refresh(false);
     }),'wf-btn wf-primary');
     submit.dataset.wfFocus='start-review-repair';
     submit.disabled=!selected;
@@ -1876,8 +2195,11 @@
       const snapshot=node('p','wf-verification-snapshot');
       snapshot.append(node('span','','评审快照'),node('code','',run.codeSnapshotId));
       const diff=node('section');
-      if(run.codeDiff)diff.append(verificationDetails(node('summary','','代码差异'),()=>verificationCode(run.codeDiff,'diff')));
-      else diff.append(node('h4','','代码差异'),node('p','wf-sub','无差异'));
+      if(hostStatus==='mismatch'){
+        diff.append(node('h4','','代码差异'),node('p','wf-sub','差异未确认属于当前评审快照，暂不展示。'));
+      }else if(run.codeDiff){
+        diff.append(verificationDetails(node('summary','','代码差异'),()=>verificationCode(run.codeDiff,'diff')));
+      }else diff.append(node('h4','','代码差异'),node('p','wf-sub','无差异'));
       content.append(snapshot,diff,verificationSection('宿主验证',hostVerification,hostStatus));
       if(executorReportError){
         const section=verificationSection('执行方记录',null,'unlinked');
@@ -2118,9 +2440,21 @@
     const raw=String(error?.message||error);
     return raw==='workflow_revision_conflict'?'运行进度已更新，请查看聊天中的最新状态。':projectError(raw);
   }
+  function sendWorkflowControl(runId,revision,action,text){
+    return boundedWorkflowRequest(
+      signal=>api('control',{runId,revision,action,text},{signal}),
+      30000,'操作回执超时，操作结果尚未确认。请先核对运行状态后再试。'
+    );
+  }
+  function readWorkflowRun(runId){
+    return boundedWorkflowRequest(
+      signal=>api('get_run',{runId},{signal}),
+      15000,'读取运行详情超时，请重新打开运行记录。'
+    );
+  }
   async function chatControl(runId,revision,action,text=null){
     chatRequests++;
-    try{return await api('control',{runId,revision,action,text});}
+    try{return await sendWorkflowControl(runId,revision,action,text);}
     finally{chatRequests--;}
   }
   async function submitChatRepair(review,sessionId,text){
@@ -2139,7 +2473,7 @@
     }
     catch(error){
       // An acknowledgement can be lost after commit. Read the exact admitted request before retrying.
-      const run=account===chatAccount&&await api('get_run',{runId}).catch(()=>null);
+      const run=account===chatAccount&&await readWorkflowRun(runId).catch(()=>null);
       if(account===chatAccount&&admitted(run))return run;
       throw Error(chatError(error));
     }
@@ -2161,7 +2495,7 @@
     if(!answer)throw Error('请填写补充说明。');
     const {id,repairChat:{revision},receiptOnly}=run,account=chatAccount;
     const pin=text=>window.lingerSessionList?.pinChatAnswer(storage,sessionId,run,text);
-    const readReceipt=async()=>account===chatAccount&&await api('get_run',{runId:id}).catch(()=>null);
+    const readReceipt=async()=>account===chatAccount&&await readWorkflowRun(id).catch(()=>null);
     const confirm=latest=>{
       if(account!==chatAccount||latest?.id!==id)return null;
       const accepted=latest.userAnswers?.[latest.answerReceipts?.[revision]];
@@ -2326,7 +2660,7 @@
         say(type==='submit_manual_review'?'已提交当前改动，等待复审。':'已提交，正在更新进度。');
       };
       const load=async()=>{
-        const full=await api('get_run',{runId:run.id});
+        const full=await readWorkflowRun(run.id);
         if(!alive())return null;
         if(!full||(full.lastReview??null)!==(reviewId??null))throw Error('评审结果已更新，请查看最新一轮。');
         return full;
@@ -2497,9 +2831,12 @@
     actions.append(copy);
     if(sessionId&&!directRepair){
       const open=pendingButton(prepareDraft?'继续修复':'打开原执行会话',async()=>{
-        const generation=openGeneration;
-        const current=()=>state.open&&openGeneration===generation&&state.run?.id===run.id&&
-          state.run.status==='stopped'&&state.run.lastReview===run.lastReview;
+        const generation=openGeneration,scope=startScope(),binding=startBinding(scope);
+        const current=()=>state.open&&openGeneration===generation&&state.mode==='run'
+          &&(desktop||state.phoneScreen==='detail')&&startScope()===scope&&startBinding(scope)===binding
+          &&state.run?.id===run.id&&state.run.revision===run.revision&&state.run.status==='stopped'
+          &&state.run.lastReview===run.lastReview&&!state.run.reviewFollowupClosed;
+        if(!current())return;
         try{
           const link=(await sessionLinkStates([sessionId]))?.[sessionId];
           if(!current())return;
@@ -2547,8 +2884,7 @@
       if(target)panel.append(target.label);
       panel.append(repairInstructionField(run.id,run.lastReview));
       const start=button('修复并复审',()=>busy(async()=>{
-        state.run=await repairFromReview(run,target?.select.value);
-        await refresh(false);
+        applyRunReceipt(await repairFromReview(run,target?.select.value),run.id);
       }),writerCheck?'wf-btn':'wf-btn wf-primary');
       start.dataset.wfFocus='repair-and-review';
       start.disabled=Boolean(writerCheck);
@@ -3062,6 +3398,7 @@
     const needsReviewEvidence=run.status==='needs_input'&&rows[run.currentStep]?.step.role==='review'
       && reviewResult(run,rows[run.currentStep].step,rows[run.currentStep].attempt).verdict==='blocked';
     const retryPreparation=run.status==='needs_input'&&run.manualReview?.snapshotPending;
+    pruneAnsweredDrafts(run);
     const question=answerIdentity(run),expired=runExpired(run),canAnswer=run.status==='needs_input'&&!expired&&!manualRepair&&!retryPreparation;state.answer=answerDrafts.get(question)?.text||'';
     const backgroundStopPrompt='请先在电脑上检查本次运行的 AI 会话，以及它启动的终端命令和后台程序。确认它们都已停止，避免其他自动任务同时修改文件。';
     let writerCheck;
@@ -3098,8 +3435,8 @@
           const submit=button(label,()=>busy(fn),'wf-btn wf-primary');
           parent.append(submit);
         },async text=>{
-          state.run=await answerChatQuestion({id:run.id,repairChat:{revision:run.revision}},text,false);
-          await refresh(false);
+          const updated=await answerChatQuestion({id:run.id,repairChat:{revision:run.revision}},text,false);
+          applyRunReceipt(updated,run.id);
         }));
       }else if(stoppedAfterReview){
         if(run.manualReview&&!manualReviewFinished&&run.reason&&run.reason!=='manual_review_preparing')view.append(runReasonNotice(run));
@@ -3122,20 +3459,16 @@
     if(run.lastReview&&(stoppedAfterReview||manualRepair||awaitingReviewDecision||needsReviewEvidence)){
       actions.append(button('结束跟进',()=>control('finish_review_followup')));
     }
-    if(writerCheck&&!stoppedAfterReview&&!run.reviewFollowupClosed)(run.writerCheck==='checking'?view:actions).append(writerCheck);
-    if(run.status==='needs_reconcile'){
-      const reconcile=button('核对原客户端',()=>control('reconcile'),desktop?'wf-btn':'wf-btn wf-run-reconcile');
+    // Closing review follow-up does not attest that its background writers stopped.
+    if(writerCheck&&!stoppedAfterReview)(run.writerCheck==='checking'?view:actions).append(writerCheck);
+    const latestOutbox=run.attempts?.at(-1)?.outbox;
+    const reconcileBeforeStop=run.status==='stopping'&&latestOutbox==='unknown'&&!run.manualReview?.snapshotPending;
+    if(run.status==='needs_reconcile'||reconcileBeforeStop){
+      reconcile.dataset.wfFocus='run-reconcile';
       if(desktop)actions.append(reconcile);else actions.prepend(reconcile);
     }
-    if(['needs_reconcile','stopping'].includes(run.status)&&!run.manualReview?.snapshotPending){const confirm=button('我已核对：确已停止',()=>{if(window.confirm(backgroundStopPrompt+'确认后会解除会话占用。'))return control('confirm_stopped');},'wf-btn wf-danger');confirm.disabled=run.attempts?.at(-1)?.outbox==='dispatching';if(confirm.disabled)confirm.title='等待当前投递完成后才能确认停止';actions.append(confirm);}
-    const exportButton=pendingButton('导出记录',async()=>{
-      const value=await api('export',{runId:run.id});
-      const link=node('a');
-      link.href=URL.createObjectURL(new Blob([JSON.stringify(value,null,2)],{type:'application/json'}));
-      link.download=run.id+'.json';
-      link.click();
-      setTimeout(()=>URL.revokeObjectURL(link.href),1000);
-    },desktop?'wf-btn':'wf-btn wf-run-link wf-run-export');
+    if(['needs_reconcile','stopping'].includes(run.status)&&!run.manualReview?.snapshotPending){const confirm=button('我已核对：确已停止',()=>{if(window.confirm(backgroundStopPrompt+'确认后会解除会话占用。'))return control('confirm_stopped');},'wf-btn wf-danger');confirm.disabled=latestOutbox==='dispatching';if(confirm.disabled)confirm.title='等待当前投递完成后才能确认停止';actions.append(confirm);}
+    const exportButton=runExportButton(run);
     if(desktop)actions.append(exportButton);
     if(actions.childElementCount&&(desktop||!canAnswer))view.append(actions);
     if(!desktop&&pauseNote)view.append(pauseNote);
@@ -3342,6 +3675,30 @@
   }
   function workflowEvent(){return refreshRun(true);}
   function flushEventRefresh(){if(eventRefreshQueued&&!refreshPending&&!state.busy){eventRefreshQueued=false;queueMicrotask(workflowEvent);}}
+  async function boundedWorkflowRequest(request,timeoutMs,timeoutMessage){
+    const controller=new AbortController();
+    let timer;
+    const deadline=new Promise((_,reject)=>{
+      timer=setTimeout(()=>{
+        reject(Object.assign(Error(timeoutMessage),{workflowDeadline:true}));
+        controller.abort();
+      },timeoutMs);
+    });
+    try{
+      // Native IPC cannot be aborted. Racing its reply still releases the
+      // caller and drops any late result.
+      return await Promise.race([request(controller.signal),deadline]);
+    }finally{clearTimeout(timer);}
+  }
+  function readWorkflowOverview(runsOnly,background){
+    return boundedWorkflowRequest(async signal=>{
+      const options={background,signal};
+      if(runsOnly)return {runs:await api('runs',undefined,options)};
+      if(!desktop)return api('overview',undefined,options);
+      const [templates,runs,catalog]=await Promise.all([api('list'),api('runs'),api('catalog')]);
+      return {templates,runs,catalog};
+    },15000,'读取工作流状态超时，请稍后重试。');
+  }
   async function refresh(draw=true,{background=false,manual=false}={}){
     const ticket=++state.ticket;
     const foreground=draw&&!background;
@@ -3356,11 +3713,8 @@
     }
     let refreshed=false,runContextChanged=false,historyChanged=false;
     try{
-      let templates,runs,catalog;
       const runsOnly=background&&!!state.catalog;
-      if(runsOnly)runs=await api('runs',undefined,{background:true});
-      else if(desktop)[templates,runs,catalog]=await Promise.all([api('list'),api('runs'),api('catalog')]);
-      else ({templates,runs,catalog}=await api('overview',undefined,{background}));
+      const {templates,runs,catalog}=await readWorkflowOverview(runsOnly,background);
       if(ticket!==state.ticket)return false;
       historyChanged=runSyncLost||runs.length!==state.runs.length||runs.some((run,i)=>{
         const previous=state.runs[i];
@@ -3369,6 +3723,7 @@
       });
       runSyncLost=false;
       state.runs=runs;
+      if(answerDrafts.size)for(const run of runs)pruneAnsweredDrafts(run);
       if(state.run){const latest=runs.find(r=>r.id===state.run.id);if(latest){runContextChanged=state.run.status!==latest.status||answerIdentity(state.run)!==answerIdentity(latest);state.run=latest;}}
       if(!runsOnly){
         state.templates=templates;state.catalog=catalog;
@@ -3445,13 +3800,26 @@
     const load = open({skipTemplatePicker:true});
     const generation = openGeneration;
     const current = () => openingRun === request && state.open && generation === openGeneration;
-    if (wasOpen) render();
+    if(wasOpen){clearError();render();}
     try {
       await load;
       if (!current()) return;
-      const run = state.runs.find(row => row.id === id) || await api('get_run', {runId:id});
-      if (!current()) return;
-      if (!run) throw Error('未找到这条工作流运行记录。');
+      const listed=()=>state.runs.find(row=>row.id===id);
+      let run=listed();
+      if(!run){
+        try{run=await readWorkflowRun(id);}
+        catch(error){
+          if(!current())return;
+          run=listed();
+          if(!run)throw error;
+        }
+      }
+      if(!current())return;
+      // An overview read may already contain a newer revision by the time
+      // an older exact lookup returns. Do not revive its obsolete controls.
+      const latest=listed();
+      if(latest&&(run?.id!==id||(latest.revision??-1)>=(run.revision??-1)))run=latest;
+      if(run?.id!==id)throw Error('未找到这条工作流运行记录。');
       state.run = run;
       state.mode = 'run';
       state.phoneScreen = 'detail';
@@ -3562,6 +3930,11 @@
       root.querySelectorAll('.wf-menu').forEach(menu=>{if(!menu.parentElement.contains(event.target))dismiss(menu);});
     });
     root.addEventListener('keydown',event=>{
+      // Escape/Tab can belong to the input method's candidate picker.
+      if((event.isComposing||event.keyCode===229)&&(event.key==='Escape'||event.key==='Tab')){
+        event.stopPropagation();
+        return;
+      }
       const topPopup=()=>[...root.querySelectorAll('.wf-reader,.wf-picker,.wf-menu')].at(-1);
       const popup=topPopup();
       if(event.key==='Escape'){
@@ -3572,6 +3945,7 @@
         return;
       }
       if(event.key!=='Tab')return;
+      if(state.busy){event.preventDefault();return;}
       // A listbox is part of the form, not a nested modal. Leave it from
       // the trigger's position, even if choices are still loading.
       const leavingMenu=popup?.classList.contains('wf-menu');
