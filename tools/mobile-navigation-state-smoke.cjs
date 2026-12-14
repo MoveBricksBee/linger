@@ -4,7 +4,8 @@ const assert=require('node:assert/strict'), fs=require('node:fs'), path=require(
 const {spawn}=require('node:child_process');
 const runtime=require('./decision-test-runtime.cjs');
 const puppeteer=runtime.puppeteer();
-const out=process.argv[2]&&path.resolve(process.argv[2]);if(out)fs.mkdirSync(out,{recursive:true});
+const outArg=process.argv.slice(2).find(arg=>!arg.startsWith('--'));
+const out=outArg&&path.resolve(outArg);if(out)fs.mkdirSync(out,{recursive:true});
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 (async()=>{
  const mock=spawn(process.execPath,[path.join(__dirname,'mobile-ui-mock.cjs')],{env:{...process.env,LINGER_MOBILE_MOCK_PORT:'0'},windowsHide:true,stdio:['ignore','pipe','pipe']});
@@ -42,6 +43,40 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
    const p=await point.jsonValue();await point.dispose();await page.touchscreen.tap(p.x,p.y);
   };
   const shot=async name=>{if(out)await page.screenshot({path:path.join(out,name+'.png')})};
+  if(process.argv.includes('--reply-sounds')){
+   await page.setViewport({width:320,height:650,isMobile:true,hasTouch:true});
+   const openSounds=async()=>{
+    await page.$eval('#mobile-account-entry',n=>n.click());
+    await page.waitForSelector('#mobile-account-panel[open] #alerts-btn',{visible:true});
+    await page.$eval('#alerts-btn',n=>n.click());
+    await page.waitForSelector('#alerts-sheet:not([hidden])',{visible:true});
+   };
+   await openSounds();
+   const tone='.alerts-sound-profile select', preview='.alerts-sound-profile button';
+   await page.waitForSelector(tone,{visible:true});
+   assert.deepEqual(await page.$$eval(tone+' option',rows=>rows.map(n=>n.textContent)),['默认双音','清露','木铃','微风']);
+   for(const item of [tone,preview])assert.ok(await page.$eval(item,n=>{
+    const r=n.getBoundingClientRect();return r.height>=44&&r.left>=0&&r.right<=innerWidth;
+   }));
+   await page.evaluate(()=>{
+    window.__testPlayback=[];
+    HTMLMediaElement.prototype.play=function(){window.__testPlayback.push({muted:this.muted,url:this.src});return Promise.resolve();};
+    HTMLMediaElement.prototype.pause=function(){};
+   });
+   await page.select(tone,'breeze');
+   assert.equal(await page.evaluate(()=>window.__testPlayback.length),0);
+   assert.equal(await page.evaluate(()=>localStorage.getItem('linger.mobile.sound.profile.v1')),'breeze');
+   await tap(preview);
+   const plays=await page.evaluate(()=>window.__testPlayback);
+   assert.equal(plays.length,1);assert.equal(plays[0].muted,false);assert.match(plays[0].url,/^blob:/);
+   await shot('phone-sounds-320');
+   await page.reload({waitUntil:'domcontentloaded'});await page.waitForSelector('.session-item');
+   await openSounds();
+   assert.equal(await page.$eval(tone,n=>n.value),'breeze');
+   assert.deepEqual(errors,[]);
+   console.log('Mobile sound settings passed: 320px, four profiles, silent selection, one preview, persisted.');
+   return;
+  }
   const chat=async()=>{
    await page.$eval('#status-filter [data-status="waitingUser"]',el=>{if(!el.classList.contains('on'))el.click();});
    await tap('.session-item[data-session-id="s1"]');await page.waitForFunction(()=>!document.getElementById('chat-screen').hidden);

@@ -5,7 +5,7 @@
   const nativeWindow = window, nativeDocument = document;
   const nativeFetch = window.fetch.bind(window);
   const devicePreferenceKeys = [...window.lingerMobileAppearance.storageKeys,
-    'linger.mobile.dnd.v1', 'linger.mobile.sound.v1', 'linger.mobile.client'];
+    'linger.mobile.dnd.v1', 'linger.mobile.sound.v1', 'linger.mobile.sound.profile.v1', 'linger.mobile.client'];
   // Preferences may be unavailable even when IndexedDB works (private mode or
   // blocked site storage). Drafts never rely on this best-effort adapter.
   const memoryPreferences = new Map();

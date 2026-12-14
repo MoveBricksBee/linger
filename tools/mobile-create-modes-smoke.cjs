@@ -397,7 +397,9 @@ if (out) fs.mkdirSync(out, { recursive: true });
       await page.waitForSelector(checklist,{hidden:true});
       await waitForDraft('s3',edited);
       await page.waitForSelector('#send-btn:not([disabled])');
-      await tap('#send-btn');
+      const acknowledged=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/reply'
+        && JSON.parse(response.request().postData() || '{}').text===edited);
+      await Promise.all([acknowledged,tap('#send-btn')]);
       await waitForDraft('s3','');
       assert.deepEqual(repairReplies.map(({text})=>text),[edited+'\n\n'+body,edited]);
       await require('./workflow-chat-repair-smoke.cjs')(page, {

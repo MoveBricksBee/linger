@@ -64,7 +64,7 @@
   const newId = () => 'workflow-'+(crypto.randomUUID?.()||Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join(''));
   const clone = v => JSON.parse(JSON.stringify(v));
   const node = (tag,cls,text) => {const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
-  let actionOpener=null;
+  let actionOpener=null, popupSequence=0;
   function button(text,fn,cls='wf-btn'){
     const control=node('button',cls,text);
     control.type='button';
@@ -334,6 +334,7 @@
     return target;
   }
   function present(dialog,initial,sheetHeading,opener=actionOpener||document.activeElement){
+    popupSequence++;
     const parentDialog=opener?.closest('.wf-picker,.wf-reader');dialog.setAttribute('aria-modal','true');
     if(parentDialog)parentDialog.inert=true;
     const identity=focusIdentity(opener),sheet=!desktop&&sheetHeading?phoneSheet(dialog,sheetHeading):null;
@@ -1115,10 +1116,19 @@
     const nextRevision=definition.revision+1;
     let saved;
     try{
-      saved=await api('save',{definition});
+      saved=await boundedWorkflowRequest(
+        signal=>api('save',{definition},{signal}),
+        30000,'保存回执超时，结果尚未确认。草稿已保留，请核对后再试。'
+      );
       if(saved?.id!==definition.id||saved.revision!==nextRevision)throw Error('尚未确认模板是否已保存，请核对后再试。');
     }catch(error){
-      const latest=await api('list').catch(()=>null);
+      let latest;
+      try{
+        latest=await boundedWorkflowRequest(
+          signal=>api('list',undefined,{signal}),
+          15000,'暂时无法核对模板保存结果。草稿已保留，请先刷新模板列表。'
+        );
+      }catch(readError){throw readError?.workflowDeadline?readError:error;}
       const candidate=Array.isArray(latest)&&latest.find(template=>template.id===definition.id&&template.revision===nextRevision);
       if(!candidate||!Array.isArray(candidate.steps)||canonicalSavedTemplate(candidate)!==canonicalSavedTemplate(definition))throw error;
       state.templates=latest;
@@ -1305,7 +1315,8 @@
     }
   }
   async function importMessage(opener){
-    const current=()=>opener.isConnected&&state.open;
+    const startedAt=popupSequence;
+    const current=()=>opener.isConnected&&state.open&&startedAt===popupSequence&&!root.querySelector('.wf-reader,.wf-picker');
     let data;
     try{data=await window.__TAURI_INTERNALS__.invoke('get_state');}
     catch(error){if(!current())return;throw error;}
@@ -1553,10 +1564,19 @@
       }
       return busy(async()=>{
         try{
-          await api('delete',{id:d.id,revision:d.revision});
+          await boundedWorkflowRequest(
+            signal=>api('delete',{id:d.id,revision:d.revision},{signal}),
+            30000,'删除回执超时，结果尚未确认。请先核对模板列表。'
+          );
         }catch(error){
           // A read can confirm the requested outcome without retrying a write.
-          const latest=await api('list').catch(()=>null);
+          let latest;
+          try{
+            latest=await boundedWorkflowRequest(
+              signal=>api('list',undefined,{signal}),
+              15000,'暂时无法核对模板删除结果，请先刷新模板列表。'
+            );
+          }catch(readError){throw readError?.workflowDeadline?readError:error;}
           if(!Array.isArray(latest)||latest.some(template=>template.id===d.id))throw error;
           state.templates=latest;
         }
@@ -1891,6 +1911,11 @@
     form.append(nameField, status, save);
     dialog.append(heading, form);
     dialog._wfDismiss = () => { if (!pending) dismiss(dialog); };
+    dialog.tabIndex=-1;
+    dialog.addEventListener('keydown',event=>{
+      if(pending&&event.key==='Tab'&&!event.isComposing)event.preventDefault();
+    });
+
     form.addEventListener('submit', async event => {
       event.preventDefault();
       if (pending) return;
@@ -1901,16 +1926,21 @@
         input.focus();
         return;
       }
-      pending = input.disabled = save.disabled = cancel.disabled = true;
+      pending=true;
+      dialog.focus({preventScroll:true});
+      input.disabled=save.disabled=cancel.disabled=true;
       const finish = buttonProgress(save);
       const current=()=>dialog.isConnected&&state.run?.id===run.id;
       try {
         let updated;
         try{
-          updated=await api('rename_run',{runId:run.id,expectedTitle,title});
+          updated=await boundedWorkflowRequest(
+            signal=>api('rename_run',{runId:run.id,expectedTitle,title},{signal}),
+            30000,'改名回执超时，结果尚未确认。'
+          );
         }catch(error){
           if(!current())return;
-          const latest=await api('get_run',{runId:run.id}).catch(()=>null);
+          const latest=await readWorkflowRun(run.id).catch(()=>null);
           if(!current())return;
           if(latest?.id===run.id&&runTaskTitle(latest)===title){
             // The write committed; only its acknowledgement was lost.
@@ -2589,7 +2619,7 @@
   }
 
   function targetSelect(targets){
-    const select=node('select');
+    const select=node('select','wf-repair-select');
     for(const step of targets){
       const option=node('option','',step.name);
       option.value=step.id;
@@ -3714,8 +3744,18 @@
     let refreshed=false,runContextChanged=false,historyChanged=false;
     try{
       const runsOnly=background&&!!state.catalog;
-      const {templates,runs,catalog}=await readWorkflowOverview(runsOnly,background);
+      const {templates,runs:incomingRuns,catalog}=await readWorkflowOverview(runsOnly,background);
       if(ticket!==state.ticket)return false;
+      // A current request can still carry an older persisted snapshot.
+      // Preserve known execution revisions without suppressing same-revision metadata.
+      const knownRuns=new Map(state.runs.map(run=>[run.id,run]));
+      if(state.run&&(!knownRuns.has(state.run.id)||state.run.revision>knownRuns.get(state.run.id).revision)){
+        knownRuns.set(state.run.id,state.run);
+      }
+      const runs=incomingRuns.map(run=>{
+        const known=knownRuns.get(run.id);
+        return known&&known.revision>run.revision?known:run;
+      });
       historyChanged=runSyncLost||runs.length!==state.runs.length||runs.some((run,i)=>{
         const previous=state.runs[i];
         return run.id!==previous.id||run.revision==null||run.revision!==previous.revision||

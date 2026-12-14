@@ -335,6 +335,8 @@ button.sl-phone-badge::after { content: ""; position: absolute; inset: -13px -5p
 .sl-record-body { max-height: min(64dvh, 520px); margin-top: 10px; overflow: auto; overscroll-behavior: contain; }
 .sl-record-body > p { overflow-wrap: anywhere; }
 .sl-record-body .sl-dialog-button[hidden] { display: none; }
+/* Keep the entire focus indicator inside the clipped record scroll area. */
+.sl-record-body :is(.sl-dialog-button, summary):focus-visible { outline-offset: -2px; }
 .sl-record-body .sl-dialog-button[aria-disabled="true"] { opacity: .7; cursor: wait; }
 .sl-record + .sl-record { border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent); }
 .sl-record summary { display: flex; gap: 10px; align-items: baseline; padding: 10px 4px; cursor: pointer; }

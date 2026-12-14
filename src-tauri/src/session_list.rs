@@ -462,7 +462,9 @@ pub(crate) fn links(store: &Store, ids: &BTreeSet<&str>) -> Value {
             ),
             (data.sessions.sessions.iter().collect(), "active"),
         ] {
-            let rows = rows.into_iter().filter(|row| visible(row, account.as_deref()));
+            let rows = rows.into_iter().filter(|row| {
+                visible(row, account.as_deref()) && !crate::platforms::chatgpt_lifecycle::deleted(row)
+            });
             // A real ID wins over an alias in the same list. Live rows win over trash.
             for exact in [false, true] {
                 for session in rows.clone().rev() {
@@ -676,6 +678,31 @@ mod tests {
         assert_eq!(done["sessionWorkflowRuns"][0]["repairChat"]["stage"], "closed");
         assert!(done["sessions"].as_array().unwrap().iter().all(|row| row["sessionList"]["repairStage"].is_null()));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn session_links_skip_native_tombstones_but_keep_recoverable_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path().to_path_buf());
+        for id in ["remote-live", "remote-trash", "local-trash"] {
+            store.op_upsert_empty_session(id).unwrap();
+        }
+        store.op_delete_sessions(&["remote-trash".into(), "local-trash".into()]).unwrap();
+        store.mutate_sessions(|data| {
+            let live = data.sessions.iter_mut().find(|row| row.id == "remote-live").unwrap();
+            live.extra.insert(crate::platforms::chatgpt_lifecycle::FIELD.into(), json!({"state":"deleted"}));
+            let trash = &mut data.deleted_sessions.iter_mut()
+                .find(|row| row.session.id == "remote-trash").unwrap().session;
+            trash.extra.insert(crate::platforms::chatgpt_lifecycle::FIELD.into(), json!({"state":"deleted"}));
+        }).unwrap();
+        let ids = BTreeSet::from(["remote-live", "remote-trash", "local-trash"]);
+        let projection = links(&store, &ids);
+        assert!(!restore_exact(&store, "remote-trash").unwrap());
+        assert_eq!(projection, json!({
+            "local-trash": { "id":"local-trash", "title":projection["local-trash"]["title"], "status":"trash" }
+        }));
+        assert!(restore_exact(&store, "local-trash").unwrap());
+        assert_eq!(links(&store, &ids)["local-trash"]["status"], "active");
     }
 
     #[test]

@@ -404,7 +404,7 @@
       observer.disconnect(); paintObserver.disconnect(); palette.disconnect();visibility.disconnect(); hide(); shell.remove();launcher.remove();more.remove();menu.remove();delete chat.dataset.chatActions;
       if (!desktop && history.state?.automation?.scope === context.scope) { const state = { ...history.state }; delete state.automation; history.replaceState(state, '', location.href); }
     });
-    context.chatAutomation = { open, openReply: () => open('reply'), stopReply, close, refreshState, renderReplySettings, isOpen: () => opened, handleHistory };
+    context.chatAutomation = { open, openReply: () => open('reply'), stopReply, close, refreshState, renderReplySettings, isOpen: () => opened, isClosing: () => closing, handleHistory };
     sync(); select(mode);
   };
 })();
