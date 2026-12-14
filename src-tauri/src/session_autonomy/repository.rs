@@ -114,6 +114,7 @@ impl Repository {
             CREATE TABLE IF NOT EXISTS intents(id TEXT PRIMARY KEY,goal TEXT NOT NULL REFERENCES goals(id),state TEXT NOT NULL,body TEXT NOT NULL);
             CREATE UNIQUE INDEX IF NOT EXISTS one_active_intent ON intents(goal) WHERE state IN ('prepared','sending','unknown','accepted');
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,goal TEXT NOT NULL,kind TEXT NOT NULL,body TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS schedule_start_by_goal ON events(goal,seq) WHERE kind='scheduled_start';
             CREATE TABLE IF NOT EXISTS bindings(goal TEXT PRIMARY KEY REFERENCES goals(id),body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS runtime(goal TEXT PRIMARY KEY REFERENCES goals(id),body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY,goal TEXT NOT NULL REFERENCES goals(id),fingerprint TEXT NOT NULL,body TEXT NOT NULL);

@@ -182,7 +182,7 @@ module.exports = async function checkChatRepair(page, { sessionId, reviewSession
   await page.waitForFunction(() => document.querySelector('.wf-repair-context-mode')?.textContent.includes('含图片'));
   await page.click(send);
   await page.waitForSelector('.wf-repair-context', { hidden: true });
-  assert.equal(await ordinaryCount(), originalCount + 1, 'a repair with an image uses the ordinary attachment delivery');
+  await expectOrdinary(originalCount + 1, 'a repair with an image uses the ordinary attachment delivery');
   assert.equal((await calls()).length, 3);
   const manual = panel + ' button:nth-of-type(2)';
   await page.$eval(manual, el => el.scrollIntoView({ block: 'nearest' }));
@@ -269,7 +269,12 @@ module.exports = async function checkChatRepair(page, { sessionId, reviewSession
   await condition(() => __chatRepairFixture.calls.at(-1)?.action==='takeover');
   await stage('choose_target');
   await page.click(repairButton);
-  await page.waitForSelector(reviewerCard+' .wf-chat-repair-target select',{visible:true});
+  const targetPicker=reviewerCard+' .wf-chat-repair-target select';
+  await page.waitForSelector(targetPicker,{visible:true});
+  assert.ok(await page.$eval(targetPicker,n=>{
+    const rect=n.getBoundingClientRect();
+    return rect.height>=(n.closest('#workflow-chat-repair')?44:36) && rect.left>=0 && rect.right<=innerWidth && document.activeElement===n;
+  }), 'The coding-step picker fits the viewport and receives focus when opened');
   await page.click(reviewerCard+' .wf-chat-repair-target button');
   await condition(() => __chatRepairFixture.calls.at(-1)?.action==='repair_and_review');
   assert.equal(JSON.parse((await calls()).at(-1).text).targetStep,'execute');

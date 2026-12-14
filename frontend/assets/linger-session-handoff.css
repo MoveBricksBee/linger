@@ -73,7 +73,7 @@
   overflow: hidden;
   border: 1px solid var(--linger-ui-border-subtle, var(--line, rgba(128, 128, 128, 0.25)));
   background: var(--linger-ui-surface-elevated, var(--bg, #ffffff));
-  color: var(--linger-ui-text-primary, var(--ink, #111827));
+  color: var(--linger-ui-text-primary, var(--linger-ui-text, var(--text, var(--ink, #111827))));
   box-shadow: 0 22px 60px rgba(0, 0, 0, 0.32);
   font-family: inherit;
 }
@@ -480,7 +480,7 @@
   color: var(--linger-ui-danger, #dc2626);
   border-color: color-mix(in srgb, var(--linger-ui-danger, #dc2626) 35%, transparent);
 }
-.lsh-btn:disabled {
+.lsh-btn:disabled, .lsh-btn[aria-disabled="true"] {
   opacity: 0.48;
   cursor: not-allowed;
 }
@@ -570,6 +570,7 @@
   gap: 10px;
 }
 .lsh-field {
+  min-inline-size: 0;
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -586,15 +587,34 @@
   flex-wrap: wrap;
 }
 .lsh-select {
-  flex: 1 1 200px;
-  min-width: 0;
-  width: 100%;
-  padding: 6px 9px;
+  flex: none;
+  min-inline-size: 0;
+  inline-size: 100%;
+  max-inline-size: 100%;
+  -webkit-appearance: none;
+  appearance: none;
+  block-size: 36px;
+  padding: 6px 30px 6px 10px;
   border-radius: 8px;
-  border: 1px solid var(--linger-ui-border-subtle, var(--line, rgba(128, 128, 128, 0.26)));
-  background: var(--linger-ui-surface-elevated, var(--bg, #ffffff));
+  border: 1px solid var(--linger-ui-border, var(--control-border, #8490a3));
+  background-color: var(--linger-ui-surface-elevated, var(--surface, var(--bg, #fff)));
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='m1 1 5 5 5-5' fill='none' stroke='%23778399' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 12px 8px;
   color: inherit;
-  font-size: 12.5px;
+  font: inherit;
+  font-size: 13px;
+  text-overflow: ellipsis;
+}
+.lsh-field__row > .lsh-select {
+  /* This basis is a width here, not a height in the column fields. */
+  flex: 1 1 200px;
+  inline-size: auto;
+}
+.lsh-dialog--mobile .lsh-select {
+  block-size: 44px;
+  font-size: 16px;
 }
 .lsh-variant-pills {
   display: flex;
@@ -631,8 +651,8 @@
 }
 .lsh-advanced-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  gap: 10px;
 }
 .lsh-create-hint {
   font-size: 11.5px;
@@ -680,6 +700,26 @@
 .lsh-target__reason {
   flex-wrap: wrap;
 }
-.lsh-advanced-grid {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+@media (max-width: 480px) {
+  .lsh-dialog--mobile .lsh-advanced-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+
+/* Keep recovery controls readable even when the current status is long. */
+@media (max-width: 480px) {
+  .lsh-banner { flex-wrap: wrap; }
+  .lsh-banner__copy { flex-basis: 100%; }
+  .lsh-banner__title { white-space: normal; overflow-wrap: anywhere; }
+  .lsh-banner__actions { flex: 0 1 auto; }
+}
+.lsh-dialog--mobile .lsh-header,
+.lsh-dialog--mobile .lsh-body,
+.lsh-dialog--mobile .lsh-footer {
+  padding-inline-start: max(16px, env(safe-area-inset-left, 0px));
+  padding-inline-end: max(16px, env(safe-area-inset-right, 0px));
+}
+.lsh-body { overscroll-behavior: contain; }
+@media (max-height: 420px) {
+  .lsh-header { flex: none; padding-block: 8px; }
+  .lsh-footer { padding-top: 8px; }
 }

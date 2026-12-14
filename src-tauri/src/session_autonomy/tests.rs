@@ -231,6 +231,33 @@ fn disabling_event_trigger_does_not_launch_or_consume_old_events_on_reopen() {
 }
 
 #[test]
+fn due_schedules_share_one_session_fairly_across_restart() {
+    let fixture = Fixture::new();
+    let mut repo = fixture.repo();
+    for id in ["first", "second"] {
+        let draft = scheduled_fixture(&fixture, id, Some(60_000), Some(60_000), false);
+        repo.save_schedule(&format!("save-{id}"), 0, &draft).unwrap();
+    }
+    drop(repo);
+
+    for (now, expected, first_runs, second_runs) in [
+        (60_000, "first", 1, 0),
+        (120_000, "second", 1, 1),
+        (180_000, "first", 2, 1),
+        (240_000, "second", 2, 2),
+    ] {
+        let mut repo = fixture.repo();
+        assert_eq!(repo.start_due_schedules(now, OWNER, |_| true).unwrap(), vec!["scheduled-session"]);
+        let rows = repo.schedules().unwrap();
+        assert_eq!((rows[0].run_count, rows[1].run_count), (first_runs, second_runs));
+        let winner = rows.iter().find(|row| row.id == expected).unwrap();
+        let goal = repo.get(winner.last_goal_id.as_deref().unwrap()).unwrap();
+        assert_eq!(goal.phase, Phase::Attaching);
+        repo.transition(&goal.id, goal.generation, Phase::Cancelled).unwrap();
+    }
+}
+
+#[test]
 fn simultaneous_schedule_triggers_alternate_across_restarts_with_a_steady_queue() {
     let f = Fixture::new();
     let mut repo = f.repo();

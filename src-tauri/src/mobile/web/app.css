@@ -2778,6 +2778,43 @@ html[data-theme="light"] .turn-live .hljs-comment { color: var(--muted); }
 .alerts-actions .send-btn.wide { flex: 1 1 100%; }
 .alerts-check { color: var(--text); font-size: 14px; }
 .alerts-check input { width: 18px; height: 18px; accent-color: var(--accent); }
+.alerts-sound-profile { align-items: flex-end; }
+.alerts-sound-profile label { display: grid; gap: 6px; flex: 1 1 150px; min-width: 0; color: var(--text); font-size: 14px; }
+.alerts-sound-profile select,
+.decision-queue-select {
+  -webkit-appearance: none;
+  appearance: none;
+  box-sizing: border-box;
+  flex: none;
+  inline-size: 100%;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  block-size: 44px;
+  padding: 0 32px 0 10px;
+  border: 1px solid var(--border, currentColor);
+  border-radius: 8px;
+  background: var(--surface, Canvas) url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2712%27 height=%278%27 viewBox=%270 0 12 8%27%3E%3Cpath d=%27M1 1l5 5 5-5%27 fill=%27none%27 stroke=%27%23838da2%27 stroke-width=%271.6%27 stroke-linecap=%27round%27/%3E%3C/svg%3E") no-repeat right 11px center;
+  color: var(--text, CanvasText);
+  font: inherit;
+  font-size: 16px;
+  text-overflow: ellipsis;
+}
+:is(.alerts-sound-profile select, .decision-queue-select):focus-visible {
+  outline: 2px solid var(--accent, currentColor);
+  outline-offset: 2px;
+}
+@media (forced-colors: active) {
+  .alerts-sound-profile select,
+  .decision-queue-select {
+    -webkit-appearance: auto;
+    appearance: auto;
+    background-image: none;
+    border-color: ButtonText;
+    padding-inline-end: 8px;
+  }
+}
+.alerts-sound-profile button { min-height: 44px; min-width: 44px; }
+
 
 /* ---- 会话页边缘右滑返回：聊天页叠在列表上跟手。两层都 fixed 铺满并补不透明底，
    列表不再左移视差，避免中间露出 body / WebView 灰缝。层级：抽屉 20 / toast 30 仍在其上。
@@ -3582,7 +3619,7 @@ html[data-theme="light"] #chat-screen.swiping {
 }
 .decision-option input:checked { border: 4.5px solid var(--accent); background: #fff; }
 .decision-option input[type="checkbox"] { border-radius: 4px; }
-.decision-queue-select { width:100%;min-height:44px;flex:none;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px;font:inherit; }
+
 .linger-global-decisions { flex:none;padding:8px 12px;border-bottom:1px solid var(--border);max-height:30vh;overflow:auto; }
 .linger-global-decisions summary { min-height:44px;align-content:center;cursor:pointer;overflow-wrap:anywhere; }
 .linger-global-decisions p { color:var(--muted);font-size:12px;line-height:1.6; }

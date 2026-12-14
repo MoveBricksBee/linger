@@ -1378,7 +1378,7 @@ summary.wf-run-step-heading { cursor: pointer; }
 .wf-repair-instructions, .wf-review-evidence-input, .wf-chat-repair-target { margin-block: 5px; }
 .wf-repair-instructions > summary { cursor: pointer; color: var(--wf-accent); }
 .wf-chat-repair .wf-field { margin-block: 5px; }
-.wf-chat-repair .wf-field textarea, .wf-chat-repair .wf-field select {
+.wf-chat-repair .wf-field textarea {
   box-sizing: border-box;
   width: 100%;
   min-height: 40px;
@@ -1464,4 +1464,41 @@ summary.wf-run-step-heading { cursor: pointer; }
 }
 @media (prefers-reduced-motion: no-preference) {
   .wf-review-finding > summary::after,.wf-review-retry > summary::after { transition: transform 150ms var(--wf-ease); }
+}
+
+/* The exact same field appears in the workflow panel and in the chat composer. */
+:is(.wf-overlay, .wf-chat-repair) .wf-repair-select {
+  -webkit-appearance: none;
+  appearance: none;
+  box-sizing: border-box;
+  flex: none;
+  inline-size: 100%;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  block-size: 36px;
+  padding: 0 32px 0 10px;
+  border: 1px solid var(--wf-line);
+  border-radius: 8px;
+  color: var(--wf-ink);
+  background: var(--wf-canvas) url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2712%27 height=%278%27 viewBox=%270 0 12 8%27%3E%3Cpath d=%27M1 1l5 5 5-5%27 fill=%27none%27 stroke=%27%23838da2%27 stroke-width=%271.6%27 stroke-linecap=%27round%27/%3E%3C/svg%3E") no-repeat right 11px center;
+  font: inherit;
+  text-overflow: ellipsis;
+}
+:is(.wf-overlay, .wf-chat-repair) .wf-repair-select:focus-visible {
+  outline: 2px solid var(--wf-accent);
+  outline-offset: 2px;
+}
+.wf-overlay[data-wf-client="phone"] .wf-repair-select,
+#workflow-chat-repair .wf-repair-select {
+  block-size: 44px;
+  font-size: 16px;
+}
+@media (forced-colors: active) {
+  :is(.wf-overlay, .wf-chat-repair) .wf-repair-select {
+    -webkit-appearance: auto;
+    appearance: auto;
+    background-image: none;
+    border-color: ButtonText;
+    padding-inline-end: 8px;
+  }
 }

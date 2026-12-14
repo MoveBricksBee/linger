@@ -762,6 +762,8 @@
     if (!panel) return;
     const {dialog, body} = panel;
     const phaseLabels = {
+      attaching:'正在连接会话', ready:'等待执行', running:'执行中',
+      verifying:'检查结果中', repair:'正在修复',
       completed:'已完成', cancelled:'已停止', paused:'已暂停', awaiting_acceptance:'等你验收',
       waiting_quota:'等待额度', waiting_resource:'等待资源', needs_input:'需要处理',
       reconciling:'待核对', budget_exhausted:'预算用尽', quiescing:'正在收束',
@@ -795,7 +797,7 @@
         const item = node('details', 'sl-record');
         const summary = node('summary');
         summary.append(node('span', 'sl-record-title', record.goal.requirement), node('small','sl-record-status',
-          phaseLabels[record.goal.phase] || '执行中'));
+          Object.hasOwn(phaseLabels, record.goal.phase) ? phaseLabels[record.goal.phase] : '状态未知'));
         const detail = node('div', 'sl-record-detail');
         detail.append(node('p', 'sl-record-requirement', record.goal.requirement));
         if (record.result?.summary) detail.append(node('p','',record.result.summary));
@@ -812,16 +814,21 @@
           const trash = destination?.status === 'trash' && destination.id;
           const visible = Boolean(active || trash || (!destination && linkUnavailable));
           if (!visible && document.activeElement === button) summary.focus({ preventScroll: true });
-          button.hidden = !visible;
-          if (checking || (trash && restoring.has(trash))) button.setAttribute('aria-disabled', 'true');
-          else button.removeAttribute('aria-disabled');
-          label.hidden = Boolean(active);
-          label.textContent = trash ? (restoreOutcomes.has(trash) && !status.textContent
+          const disabled = checking || Boolean(trash && restoring.has(trash));
+          const hideLabel = Boolean(active);
+          const labelText = trash ? (restoreOutcomes.has(trash) && !status.textContent
             ? '原会话仍在回收站，恢复结果待核对' : '原会话在回收站') :
             destination ? '原会话已删除或不可用' :
               linkUnavailable && !checking ? '暂时无法核对原会话' : '正在核对会话…';
-          button.textContent = active ? '打开会话' :
+          const buttonText = active ? '打开会话' :
             verifyOnly || !destination || restoreOutcomes.has(trash) ? '重新核对会话' : '恢复会话';
+          // Background polls should only announce a real change to the live region.
+          if (button.hidden !== !visible) button.hidden = !visible;
+          if (disabled && button.getAttribute('aria-disabled') !== 'true') button.setAttribute('aria-disabled', 'true');
+          else if (!disabled && button.hasAttribute('aria-disabled')) button.removeAttribute('aria-disabled');
+          if (label.hidden !== hideLabel) label.hidden = hideLabel;
+          if (label.textContent !== labelText) label.textContent = labelText;
+          if (button.textContent !== buttonText) button.textContent = buttonText;
         }
         paint();
         renderLinks.push({
@@ -830,7 +837,7 @@
             const next = destinations[record.sessionId] || { status: 'missing' };
             if (next.status !== 'trash' || (destination && next.id !== destination.id)) {
               verifyOnly = false;
-              status.textContent = '';
+              if (status.textContent) status.textContent = '';
             }
             destination = next;
             linkUnavailable = false;

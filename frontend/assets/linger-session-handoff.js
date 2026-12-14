@@ -213,6 +213,17 @@
       el.hidden = true;
       return;
     }
+    const presentation = JSON.stringify([
+      sid, relevant.id, relevant.revision, relevant.phase, relevant.sourceId, relevant.targetId,
+      relevant.sourceTitle, relevant.targetTitle, relevant.sourceEngine, relevant.targetEngine,
+      relevant.statusMessage, relevant.targetCreateFailed, pendingHandoffActions.has(relevant.id),
+    ]);
+    if (!el.hidden && el.dataset.lshPresentation === presentation) return;
+    const active = document.activeElement;
+    const focusedAction = el.dataset.lshHandoffId === relevant.id && el.contains?.(active)
+      ? active?.dataset?.lshAction : null;
+    el.dataset.lshPresentation = presentation;
+    el.dataset.lshHandoffId = relevant.id;
     el.hidden = false;
     el.className = 'lsh-banner' + (
       relevant.phase === 'delivery_unknown' || relevant.phase === 'summary_needs_confirm'
@@ -233,6 +244,10 @@
     const actions = make('div', 'lsh-banner__actions');
     appendHandoffActionButtons(actions, relevant, true);
     el.replaceChildren(copy, actions);
+    if (focusedAction) {
+      [...(actions.querySelectorAll?.('button') || [])]
+        .find(button => button.dataset.lshAction === focusedAction)?.focus({ preventScroll: true });
+    }
   }
 
   function appendHandoffActionButtons(container, handoff, compact = false) {
@@ -240,7 +255,15 @@
     const addBtn = (label, extraCls, onClick) => {
       const btn = make('button', cls + (extraCls ? ' ' + extraCls : ''), label);
       btn.type = 'button';
-      btn.disabled = pendingHandoffActions.has(handoff.id);
+      const pending = pendingHandoffActions.has(handoff.id);
+      if (compact) {
+        // A pending action must remain focusable, but cannot submit again.
+        btn.dataset.lshAction = label;
+        btn.dataset.lshHandoffId = handoff.id;
+        if (pending) btn.setAttribute('aria-disabled', 'true');
+      } else {
+        btn.disabled = pending;
+      }
       btn.addEventListener('click', async e => {
         e.stopPropagation();
         if (pendingHandoffActions.has(handoff.id)) return;
@@ -839,8 +862,10 @@
     if (groups) groups.scrollTop = groupScroll;
     if (keepFocus) {
       const candidates = [...(dialog.querySelectorAll?.(focusableControls) || [])].filter(el => el.tabIndex >= 0);
-      const replacement = targetFocus
-        ? candidates.find(el => el.dataset.targetId === targetFocus)
+      const actionId = focused?.dataset?.lshHandoffId;
+      const action = focused?.dataset?.lshAction;
+      const replacement = actionId && action
+        ? candidates.find(el => el.dataset.lshHandoffId === actionId && el.dataset.lshAction === action)
         : candidates.find(el => el.tagName === focused.tagName && el.className === focused.className &&
             el.dataset.role === focused.dataset.role && el.textContent === focused.textContent);
       (focused === dialog ? dialog : replacement || closeBtn).focus?.({ preventScroll: true });
@@ -963,6 +988,10 @@
 
       if (!isCreateNew) {
         const groupsWrap = make('div', 'lsh-groups');
+        groupsWrap.setAttribute('role', 'radiogroup');
+        groupsWrap.setAttribute('aria-label', '已有目标会话');
+        const availableTargets = (preview.groups || []).flatMap(group => group.sessions).filter(target => target.available);
+        const tabTarget = availableTargets.find(target => target.id === state.targetId) || availableTargets[0];
         if (!preview.groups?.length) {
           const empty = make('div', 'lsh-empty', '没有其他可用的已有会话');
           groupsWrap.append(empty);
@@ -985,7 +1014,7 @@
               );
               row.dataset.targetId = target.id;
               row.dataset.engine = target.engine;
-              row.tabIndex = target.available ? 0 : -1;
+              row.tabIndex = tabTarget?.id === target.id ? 0 : -1;
               row.setAttribute('role', 'radio');
               row.setAttribute('aria-checked', state.targetId === target.id ? 'true' : 'false');
               row.setAttribute('aria-disabled', target.available ? 'false' : 'true');
@@ -1047,9 +1076,23 @@
                 };
                 row.addEventListener('click', selectTarget);
                 row.addEventListener('keydown', e => {
-                  if (e.target !== row || ![' ', 'Enter'].includes(e.key)) return;
+                  if (e.target !== row) return;
+                  if ([' ', 'Enter'].includes(e.key)) {
+                    e.preventDefault();
+                    selectTarget();
+                    return;
+                  }
+                  const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
+                  if (!step) return;
                   e.preventDefault();
-                  selectTarget();
+                  const index = availableTargets.indexOf(target);
+                  const next = availableTargets[(index + step + availableTargets.length) % availableTargets.length];
+                  const nextRow = [...groupsWrap.querySelectorAll('[data-target-id]')]
+                    .find(candidate => candidate.dataset.targetId === next.id);
+                  if (nextRow && nextRow !== row) {
+                    nextRow.focus();
+                    nextRow.click();
+                  }
                 });
               }
               gEl.append(row);
@@ -1267,6 +1310,7 @@
               (state.advancedOpen ? '▾ 收起高级选项' : '▸ 高级创建选项（模型 / 模式，可选，默认沿用客户端配置）')
             );
             advBtn.type = 'button';
+            advBtn.setAttribute('aria-expanded', state.advancedOpen ? 'true' : 'false');
             advBtn.addEventListener('click', () => {
               state.advancedOpen = !state.advancedOpen;
               renderModal();
@@ -1284,7 +1328,7 @@
                 }
                 const advGrid = make('div', 'lsh-advanced-grid');
                 if (cat.models.length) {
-                  const mField = make('div', 'lsh-field');
+                  const mField = make('label', 'lsh-field');
                   mField.append(make('span', 'lsh-field__label', '模型'));
                   const mSel = make('select', 'lsh-select');
                   mSel.dataset.role = 'target-model';
@@ -1298,6 +1342,7 @@
                     mSel.append(opt);
                   }
                   mSel.value = currentSpec.model || '';
+                  mSel.title = mSel.selectedOptions?.[0]?.textContent || '';
                   mSel.addEventListener('change', () => {
                     state.targetCreate = {
                       ...(state.targetCreate || {}),
@@ -1310,7 +1355,7 @@
                   advGrid.append(mField);
                 }
                 if (cat.modes.length) {
-                  const modeField = make('div', 'lsh-field');
+                  const modeField = make('label', 'lsh-field');
                   modeField.append(make('span', 'lsh-field__label', '模式'));
                   const modeSel = make('select', 'lsh-select');
                   modeSel.dataset.role = 'target-mode';
@@ -1324,7 +1369,9 @@
                     modeSel.append(opt);
                   }
                   modeSel.value = currentSpec.mode || '';
+                  modeSel.title = modeSel.selectedOptions?.[0]?.textContent || '';
                   modeSel.addEventListener('change', () => {
+                    modeSel.title = modeSel.selectedOptions?.[0]?.textContent || '';
                     state.targetCreate = {
                       ...(state.targetCreate || {}),
                       mode: modeSel.value,
@@ -1336,7 +1383,7 @@
                 const chosenModel = cat.models.find(m => m.id === currentSpec.model);
                 const effortChoices = chosenModel?.efforts?.length ? chosenModel.efforts : cat.efforts;
                 if (effortChoices && effortChoices.length) {
-                  const eField = make('div', 'lsh-field');
+                  const eField = make('label', 'lsh-field');
                   eField.append(make('span', 'lsh-field__label', '思考强度'));
                   const eSel = make('select', 'lsh-select');
                   eSel.dataset.role = 'target-effort';
@@ -1350,7 +1397,9 @@
                     eSel.append(opt);
                   }
                   eSel.value = currentSpec.effort || '';
+                  eSel.title = eSel.selectedOptions?.[0]?.textContent || '';
                   eSel.addEventListener('change', () => {
+                    eSel.title = eSel.selectedOptions?.[0]?.textContent || '';
                     state.targetCreate = {
                       ...(state.targetCreate || {}),
                       effort: eSel.value,

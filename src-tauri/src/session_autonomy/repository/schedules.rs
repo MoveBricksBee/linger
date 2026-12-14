@@ -98,8 +98,19 @@ impl Repository {
         if !(0..=MAX_SCHEDULE_TIME_MS).contains(&now){return Err("autonomy_invalid_schedule_clock".into());}
         self.transaction(|tx|{
             let mut started=vec![];
-            for mut schedule in all(tx)? {
-                if !schedule_due(&schedule, now) || schedule.owner() != owner {continue;}
+            let mut due = Vec::new();
+            for schedule in all(tx)? {
+                if !schedule_due(&schedule, now) || schedule.owner() != owner { continue; }
+                let last_started: Option<i64> = tx.query_row(
+                    "SELECT MAX(seq) FROM events WHERE goal=?1 AND kind='scheduled_start'",
+                    [schedule.last_goal_id.as_deref()], |row| row.get(0),
+                ).map_err(sql)?;
+                due.push((last_started, schedule));
+            }
+            // Never-run rules first, then the least recently started. This
+            // persists fairness when several rules share a single session.
+            due.sort_by(|(a, lhs), (b, rhs)| a.cmp(b).then_with(|| lhs.id.cmp(&rhs.id)));
+            for (_, mut schedule) in due {
                 if !binding_is_current(&schedule) { continue; }
                 match verify_session_owner(tx, &schedule.binding.session_id, owner) {
                     Ok(()) => {},

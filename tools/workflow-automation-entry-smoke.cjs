@@ -50,11 +50,12 @@ async function fixture(desktop, exercise) {
             return new Promise(resolve => { state.finishInitialRecord = () => resolve({goals:[]}); });
           }
           const record = { sessionId: 'original', goal: {
-            requirement: '完整的自动执行任务-' + 'LongRequirement'.repeat(25), phase: 'completed',
+            requirement: '完整的自动执行任务-' + 'LongRequirement'.repeat(25), phase: state.historyPhase || 'completed',
           }};
           return { goals: state.duplicateHistory ? [record, {...record, goal:{...record.goal, requirement:'同一会话的另一条记录'}}] : [record] };
         }
         if (cmd === 'session_link_states' || cmd === '/api/sessions/links') {
+          state.linkReads = (state.linkReads || 0) + 1;
           if (state.failLinkRead) throw Error('fixture link unavailable');
           const snapshot = { original: state.restored ? { status: 'active', id: 'restored' } : { status: 'trash', id: 'original' } };
           if (state.holdLinkRead) {
@@ -268,6 +269,12 @@ for (const desktop of [true, false]) {
       assert.equal(await page.$eval(button, n => n.getAttribute('aria-disabled')), 'true');
       assert.equal(await page.$eval(button, n => n === document.activeElement), true);
       assert.match(await page.$eval('.sl-record-status', n => n.textContent), /正在停用/);
+      const focus = await page.$eval(button, n => {
+        const style = getComputedStyle(n);
+        return { visible: n.matches(':focus-visible'), paintOutside: parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset) };
+      });
+      assert.equal(focus.visible, true, 'keyboard focus stays on the working control');
+      assert.ok(focus.paintOutside <= 0, 'the scroll container must not crop the focus ring');
       if (process.env.LINGER_ENTRY_SCREENSHOT_PREFIX) {
         await page.screenshot({ path: process.env.LINGER_ENTRY_SCREENSHOT_PREFIX + '-' + surface + '.png' });
       }
@@ -360,6 +367,23 @@ for (const desktop of [true, false]) {
       assert.equal(await page.evaluate(() => window.fixture.recordReads || 0), 0);
     });
   });
+  test(surface + ': history distinguishes checking, queued and unknown runs from an active run', async () => {
+    await fixture(desktop, async page => {
+      for (const [phase, label] of [
+        ['verifying', '检查结果中'], ['repair', '正在修复'], ['ready', '等待执行'],
+        ['running', '执行中'], ['future_phase', '状态未知'],
+      ]) {
+        await page.evaluate(async phase => {
+          window.fixture.historyPhase = phase;
+          await window.lingerSessionList.openAutomationRecords();
+        }, phase);
+        assert.equal(await page.$eval('.sl-record summary small', n => n.textContent), label);
+        assert.equal(await page.$eval('.sl-record summary', n => n.scrollWidth <= n.clientWidth + 1), true);
+        await page.click('.sl-record-dialog header button');
+        await page.waitForFunction(() => !document.querySelector('#sl-record-dialog'));
+      }
+    });
+  });
   test(surface + ': history expands long requirements and recovers a lost restore reply without losing focus', async () => {
     await fixture(desktop, async page => {
       await page.evaluate(() => window.lingerSessionList.openAutomationRecords({
@@ -392,6 +416,33 @@ for (const desktop of [true, false]) {
       assert.equal(await page.$eval(restore, n => n === document.activeElement), true);
       await page.keyboard.press('Enter');
       assert.equal(await page.evaluate(() => window.fixture.opened), 'restored');
+    });
+  });
+  test(surface + ': unchanged history polls leave the live region and focused link alone', async () => {
+    await fixture(desktop, async page => {
+      if (!desktop) await page.setViewport({width:320, height:410, isMobile:true, hasTouch:true});
+      await page.evaluate(() => {
+        const interval = window.setInterval.bind(window);
+        window.setInterval = (fn, delay, ...args) => interval(fn, delay === 2200 ? 100 : delay, ...args);
+        return window.lingerSessionList.openAutomationRecords();
+      });
+      await page.click('.sl-record summary');
+      const link = '.sl-link-control button';
+      await page.waitForSelector(link);
+      await page.focus(link);
+      await page.evaluate(() => {
+        window.fixture.readsAtObservation = window.fixture.linkReads;
+        window.fixture.linkChanges = 0;
+        new MutationObserver(entries => { window.fixture.linkChanges += entries.length; })
+          .observe(document.querySelector('.sl-link-control'), {childList:true, subtree:true, attributes:true});
+      });
+      await page.waitForFunction(() => window.fixture.linkReads >= window.fixture.readsAtObservation + 2);
+      assert.equal(await page.evaluate(() => window.fixture.linkChanges), 0,
+        'unchanged progress must not reannounce or replace the focused controls');
+      await page.evaluate(() => { window.fixture.restored = true; });
+      await page.waitForFunction(sel => document.querySelector(sel)?.textContent === '打开会话', {}, link);
+      assert.equal(await page.$eval(link, n => n === document.activeElement), true);
+      assert.ok(await page.evaluate(() => window.fixture.linkChanges > 0));
     });
   });
   test(surface + ': hung history restore becomes read-only across records for the same session', async () => {

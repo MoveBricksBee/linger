@@ -545,9 +545,15 @@ function lingerMobileAlertIds(turned, view, hidden) {
  * 前台提示音：0.28 秒的双音（A5 → D6）16 位单声道 WAV，运行时合成，不往仓库放二进制。
  * 用 <audio> 而不是 Web Audio：iOS 上 Web Audio 会被静音拨片静掉，媒体元素按媒体音量走。
  */
-function lingerMobileChimeWav() {
+const lingerMobileChimeOptions = {
+  default: ['默认双音', 0.28, null],
+  dew: ['清露', 0.36, [[0,1046.50,.060],[.09,1567.98,.075]]],
+  wood: ['木铃', 0.30, [[0,523.25,.045],[.10,659.25,.050]]],
+  breeze: ['微风', 0.45, [[0,783.99,.105],[.12,987.77,.110],[.23,1174.66,.090]]],
+};
+function lingerMobileChimeWav(id) {
   const rate = 22050;
-  const seconds = 0.28;
+  const [, seconds, notes] = Object.hasOwn(lingerMobileChimeOptions, id) ? lingerMobileChimeOptions[id] : lingerMobileChimeOptions.default;
   const n = Math.floor(rate * seconds);
   const buf = new ArrayBuffer(44 + n * 2);
   const v = new DataView(buf);
@@ -564,7 +570,16 @@ function lingerMobileChimeWav() {
     const local = second ? t - 0.12 : t;
     const freq = second ? 1174.66 : 880;
     const envelope = Math.min(1, local / 0.008) * Math.exp(-local * 11);
-    const sample = Math.sin(2 * Math.PI * freq * t) * envelope * 0.55;
+    let sample = Math.sin(2 * Math.PI * freq * t) * envelope * 0.55;
+    if (notes) {
+      sample = notes.reduce((sum, [start, hz, decay]) => {
+        const dt = t - start;
+        if (dt < 0) return sum;
+        const w = 2 * Math.PI * hz * dt;
+        return sum + Math.min(1, dt / .004) * Math.exp(-dt / decay) *
+          (Math.sin(w) + .30 * Math.sin(2*w) + .12 * Math.sin(3*w));
+      }, 0) * .19 * Math.min(1, (seconds - t) / .02);
+    }
     v.setInt16(44 + i * 2, Math.round(Math.max(-1, Math.min(1, sample)) * 32767), true);
   }
   return buf;
@@ -2131,9 +2146,9 @@ function lingerMobileLoadWorkflows() {
   if (lingerMobileWorkflowAssets) return lingerMobileWorkflowAssets;
   const style = document.createElement('link');
   style.rel = 'stylesheet';
-  style.href = '/workflows.css?v=ui-review-20261213';
+  style.href = '/workflows.css?v=select-ui-20261214';
   const script = window.lingerWorkflows ? null : document.createElement('script');
-  if (script) script.src = '/workflows.js?v=execution-ui-review-20261214-18';
+  if (script) script.src = '/workflows.js?v=select-ui-20261214';
   const assets = script ? [style, script] : [style];
   lingerMobileWorkflowAssets = Promise.all(assets.map(asset => new Promise((resolve, reject) => {
     asset.addEventListener('load', resolve, { once: true });
@@ -3690,12 +3705,22 @@ window.lingerStartMobile = async function (context) {
   // 每次上报订阅时随体带上（push.js 的 isMuted），所以桌面永远不会比手机「更静」。
   const LINGER_DND_STORAGE_KEY = 'linger.mobile.dnd.v1';
   let dndEnabled = localStorage.getItem(LINGER_DND_STORAGE_KEY) === '1';
-  let chime = null;
+  const CHIME_PROFILE_KEY = 'linger.mobile.sound.profile.v1';
+  let chimeProfile = localStorage.getItem(CHIME_PROFILE_KEY);
+  if (!Object.hasOwn(lingerMobileChimeOptions, chimeProfile)) chimeProfile = 'default';
+  let chime = null, chimeUrl = null, loadedProfile = null;
+  let cancelChimeUnlock = () => {};
 
   function ensureChime() {
     if (!chime) {
-      chime = new Audio(URL.createObjectURL(new Blob([lingerMobileChimeWav()], { type: 'audio/wav' })));
+      chime = new Audio();
       chime.preload = 'auto';
+    }
+    if (loadedProfile !== chimeProfile) {
+      if (chimeUrl) URL.revokeObjectURL(chimeUrl);
+      chimeUrl = URL.createObjectURL(new Blob([lingerMobileChimeWav(chimeProfile)], { type: 'audio/wav' }));
+      chime.src = chimeUrl;
+      loadedProfile = chimeProfile;
     }
     return chime;
   }
@@ -3714,15 +3739,22 @@ window.lingerStartMobile = async function (context) {
    */
   function unlockChimeOnFirstGesture() {
     if (!soundEnabled) return;
-    const unlock = () => {
+    const unlock = (event) => {
+      // The Preview click itself unlocks playback; do not mute that cue.
+      if (event.target?.closest?.('[data-reply-sound-preview]')) return;
+      cancelChimeUnlock();
       const audio = ensureChime();
       audio.muted = true;
       audio.play()
         .then(() => { audio.pause(); audio.currentTime = 0; audio.muted = false; })
         .catch(() => { audio.muted = false; });
     };
-    document.addEventListener('touchend', unlock, { once: true, passive: true });
-    document.addEventListener('click', unlock, { once: true });
+    document.addEventListener('touchend', unlock, { passive: true });
+    document.addEventListener('click', unlock);
+    cancelChimeUnlock = () => {
+      document.removeEventListener('touchend', unlock);
+      document.removeEventListener('click', unlock);
+    };
   }
 
   const ALERTS_STATUS_TEXT = {
@@ -9213,7 +9245,20 @@ window.lingerStartMobile = async function (context) {
     assertFixedReplySession(sessionId);
     const row=frame?.sessions?.find(s=>s.id===sessionId);
     if(!row?.sessionAutonomyManaged&&!row?.sessionAutonomyMode)return;
-    const request=body=>api('/api/session-autonomy',body);
+    const request=async body=>{
+      const controller=new AbortController();
+      const changing=body.action==='control';
+      let timer;
+      const deadline=new Promise((_,reject)=>{
+        timer=setTimeout(()=>{
+          reject(Error(changing?'切换结果尚未确认，请核对后重试。未启用自动回复，草稿已保留。'
+            :'读取会话状态超时，请稍后重试。草稿已保留。'));
+          controller.abort();
+        },changing?30000:10000);
+      });
+      try{return await Promise.race([api('/api/session-autonomy',body,{signal:controller.signal}),deadline]);}
+      finally{clearTimeout(timer);}
+    };
     let status=await request({action:'status',sessionId});
     let current=[...(status.goals||[])].reverse().find(v=>v.sessionId===sessionId);
     if(!current)throw Error('未能核对当前执行方式，请刷新后重试');
@@ -13485,7 +13530,9 @@ window.lingerStartMobile = async function (context) {
   }
 
   function backToList({ fromGesture = false } = {}) {
-    if (context.chatAutomation?.isOpen()) {
+    // Closing the dialog hides it immediately but its history entry remains
+    // until popstate. Do not consume the same entry a second time.
+    if (context.chatAutomation?.isOpen() || context.chatAutomation?.isClosing?.()) {
       context.chatAutomation.close({ afterClose: () => backToList({ fromGesture }) });
       return;
     }
@@ -16255,6 +16302,43 @@ window.lingerStartMobile = async function (context) {
   alertControl('alerts-disable').addEventListener('click', disableAlerts, alertEvents);
   alertControl('alerts-sound').addEventListener('change', toggleSound, alertEvents);
   alertControl('alerts-dnd').addEventListener('change', toggleDnd, alertEvents);
+  const profileLabel = document.createElement('label');
+  profileLabel.textContent = '前台提示音';
+  const profileSelect = document.createElement('select');
+  profileSelect.setAttribute('aria-label', '前台提示音音色');
+  for (const [id, [label]] of Object.entries(lingerMobileChimeOptions)) {
+    profileSelect.add(new Option(label, id, false, id === chimeProfile));
+  }
+  profileSelect.addEventListener('change', () => {
+    if (!alertsAreCurrent() || context.frozen || !Object.hasOwn(lingerMobileChimeOptions, profileSelect.value)) return;
+    chimeProfile = profileSelect.value;
+    localStorage.setItem(CHIME_PROFILE_KEY, chimeProfile);
+    // The choice is silent. Preview is the explicit playback gesture.
+  }, alertEvents);
+  profileLabel.append(profileSelect);
+  const previewTone = document.createElement('button');
+  previewTone.type = 'button';
+  previewTone.className = 'send-btn secondary';
+  previewTone.dataset.replySoundPreview = '';
+  previewTone.textContent = '试听';
+  previewTone.addEventListener('click', () => {
+    if (!alertsAreCurrent() || context.frozen) return;
+    cancelChimeUnlock();
+    const audio = ensureChime();
+    audio.muted = false;
+    try { audio.currentTime = 0; } catch {}
+    audio.play().catch(() => showToast('浏览器没放出声音，再点一次试试'));
+  }, alertEvents);
+  const profileRow = document.createElement('div');
+  profileRow.className = 'alerts-actions alerts-sound-profile';
+  profileRow.append(profileLabel, previewTone);
+  alertControl('alerts-sound').closest('label').after(profileRow);
+  context.life.signal.addEventListener('abort', () => {
+    profileRow.remove();
+    cancelChimeUnlock();
+    chime?.pause();
+    if (chimeUrl) URL.revokeObjectURL(chimeUrl);
+  }, { once: true });
   context.renderAlerts = renderAlerts;
   alertsView.querySelector('[data-alerts-unavailable]').hidden = true;
   alertsView.querySelector('.alerts-body').hidden = false;

@@ -143,3 +143,37 @@
 @media(max-width:760px){.dt-overlay[data-dt-client=desktop]{padding:8px}.dt-panel{height:100%;border-radius:14px}.dt-header{padding:14px 18px 8px}.dt-header-subtitle{display:none}.dt-body{padding:20px}.dt-columns{grid-template-columns:160px minmax(0,1fr)}.dt-overlay[data-dt-client=desktop] .dt-nav{padding:14px 8px;margin:6px 0 10px 10px}.dt-overview-bottom{grid-template-columns:1fr;gap:8px}.dt-steps{grid-template-columns:1fr}.dt-step:nth-child(odd),.dt-step:not(:last-child){border:0}.dt-step-state{display:block}.dt-overview-stats{grid-template-columns:1fr 1fr;gap:10px}.dt-stat:nth-child(2){border:0}.dt-stat:nth-child(3){padding-left:12px}.dt-footer{bottom:-20px}.dt-gate-description{font-size:10px}.dt-gate{padding:8px 18px;align-items:baseline}.dt-status-dot{align-self:center}}
 @media(max-width:540px){.dt-overlay[data-dt-client=desktop] .dt-nav{display:block;max-height:196px;padding:10px 14px}.dt-nav-heading,.dt-nav-foot{display:none}.dt-overlay[data-dt-client=desktop] .dt-tabs{grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:8px;gap:4px}.dt-overlay[data-dt-client=desktop] .dt-tabs .dt-button{justify-content:center;padding:7px 4px;font-size:11px;gap:5px;min-height:38px}.dt-overlay[data-dt-client=desktop] .dt-tabs .dt-button::after{display:none}.dt-tabs .dt-icon{width:14px;height:14px}.dt-nav-caption{padding:8px 0 4px}.dt-header-heading{gap:8px}.dt-header h1{font-size:16px}.dt-header .dt-button{padding:7px 10px}.dt-gate{flex-wrap:wrap;gap:4px 7px;padding:8px 16px}.dt-gate-description{flex-basis:100%;padding-left:13px}.dt-body{padding:20px 16px}.dt-hero h2{font-size:23px}.dt-hero .dt-actions{align-items:flex-start}.dt-hero .dt-actions>.dt-meta{flex-basis:100%}.dt-empty,.dt-welcome,.dt-recovery{padding:16px 0;margin:8px auto}.dt-welcome h2{font-size:24px}.dt-role-flow{gap:6px;font-size:10px}.dt-role-flow span+span::before{padding-right:6px}.dt-intro-steps{flex-direction:column;gap:12px}.dt-step-action{padding:16px 12px}.dt-step-state{display:none}.dt-field input,.dt-field textarea,.dt-field select{font-size:16px}.dt-footer{bottom:-20px;flex-wrap:wrap}.dt-footer .dt-meta{flex-basis:100%}.dt-member{padding:16px}.dt-footer .dt-button{margin-left:auto}.dt-loading{min-height:220px}}
 @media(prefers-reduced-motion:reduce){.dt-spinner{animation:none}.dt-button{transition:none}}
+
+/* Keep WebKit from imposing the system control's intrinsic height. */
+.dt-overlay :is(.dt-field select, .dt-actions > select) {
+  -webkit-appearance: none;
+  appearance: none;
+  box-sizing: border-box;
+  flex: none;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  block-size: 36px;
+  padding: 0 32px 0 12px;
+  text-overflow: ellipsis;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2712%27 height=%278%27 viewBox=%270 0 12 8%27%3E%3Cpath d=%27M1 1l5 5 5-5%27 fill=%27none%27 stroke=%27%23838da2%27 stroke-width=%271.6%27 stroke-linecap=%27round%27/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 11px center;
+}
+.dt-overlay .dt-actions > select { flex: 0 1 auto; }
+.dt-overlay :is(.dt-field select, .dt-actions > select):focus-visible {
+  outline: 2px solid var(--dt-accent);
+  outline-offset: 2px;
+}
+.dt-overlay[data-dt-client="phone"] :is(.dt-field select, .dt-actions > select) {
+  block-size: 44px;
+  font-size: 16px;
+}
+@media (forced-colors: active) {
+  .dt-overlay :is(.dt-field select, .dt-actions > select) {
+    -webkit-appearance: auto;
+    appearance: auto;
+    background-image: none;
+    border: 1px solid ButtonText;
+    padding-inline-end: 8px;
+  }
+}

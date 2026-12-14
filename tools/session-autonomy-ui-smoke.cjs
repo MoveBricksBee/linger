@@ -32,6 +32,7 @@ let account = 'browser-fixture';
 let holdNextStatus;
 let heldPreflight;
 let holdNextControl;
+let holdNextEnrollment;
 const requirementLimit = 20_000;
 const terminal = g => ['completed', 'cancelled'].includes(g.phase);
 const cursor = session => session?.startsWith('cursor-');
@@ -108,14 +109,18 @@ function mock(r) {
   }
   return { ...scoped(v.sessionId), schedules: [...scheduleRows.values()].flat().filter(row => row.enabled !== false) };
 }
+const decodeRequest = chunks => JSON.parse(Buffer.concat(chunks).toString('utf8'));
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   if (url.pathname === '/rpc') {
-    let bytes = '';
-    for await (const chunk of req) bytes += chunk;
-    const r = JSON.parse(bytes);
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const r = decodeRequest(chunks);
     requests.push(r);
     try {
+      if (r.action === 'enroll' && holdNextEnrollment) {
+        await new Promise(resolve => { const held = holdNextEnrollment; holdNextEnrollment = null; held(resolve); });
+      }
       if (r.action === 'enroll' && dropEnrollment) {
         dropEnrollment = false;
         res.writeHead(504);
@@ -260,6 +265,9 @@ async function contrast(page) {
 (async () => {
   let browser;
   try {
+    const multibyteBody = Buffer.from(JSON.stringify({ requirement: '目'.repeat(6666) + 'ab' }));
+    const split = multibyteBody.indexOf(Buffer.from('目')) + 1;
+    assert.equal(Buffer.byteLength(decodeRequest([multibyteBody.subarray(0, split), multibyteBody.subarray(split)]).requirement), requirementLimit);
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     browser = await puppeteer.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
       headless: true, args: ['--no-first-run', '--disable-gpu'] });
@@ -1011,6 +1019,40 @@ async function contrast(page) {
       account = originalScope;
     }
     await check(phone, '.lsa-state', '已停止');
+    for (const rejects of [false, true]) {
+      await phone.reload();
+      const session = 'intake-draft-race-' + rejects;
+      const before = '正在提交的旧目标';
+      const after = '另一窗口保存的新目标草稿';
+      const newerOperation = 'fixture-newer-' + session;
+      await phone.evaluate(id => selectSession(id), session);
+      await openForm(phone);
+      await setField(phone, '.lsa-form textarea', before);
+      if (rejects) rejectEnrollment = '旧目标登记被拒绝';
+      const holdEnrollment = new Promise(resolve => { holdNextEnrollment = resolve; });
+      await clickControl(phone, '.chat-automation-primary');
+      const releaseEnrollment = await holdEnrollment;
+      let keys;
+      try {
+        keys = await phone.evaluate(({ session, after, newerOperation }) => {
+          const record = Object.keys(localStorage).find(key => key.endsWith('.' + session + '.registration'));
+          const draft = Object.keys(localStorage).find(key => key.endsWith('.' + session + '.draft'));
+          const submitted = JSON.parse(localStorage.getItem(record));
+          localStorage.setItem(draft, JSON.stringify(after));
+          localStorage.setItem(record, JSON.stringify({ ...submitted, operationId:newerOperation, requirement:after }));
+          return { record, draft };
+        }, { session, after, newerOperation });
+        assert.ok(keys.record && keys.draft);
+      } finally { releaseEnrollment(); }
+      if (rejects) await check(phone, '.lsa-form .lsa-error', '旧目标登记被拒绝');
+      else await phone.waitForFunction(() => !document.querySelector('#chat-automation').open);
+      const saved = await phone.evaluate(({ record, draft }) => [
+        JSON.parse(localStorage.getItem(record))?.operationId, JSON.parse(localStorage.getItem(draft)),
+      ], keys);
+      assert.deepEqual(saved, [newerOperation, after],
+        'The old enrollment response must not remove or overwrite newer same-scope form state');
+      assert.deepEqual(requests.filter(r => r.action === 'enroll' && r.sessionId === session).map(r => r.requirement), [before]);
+    }
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({ ok: true, clients: 3, minWidth: 320, simulatedKeyboardHeight: 410,
       minContrast: Number(minContrast.toFixed(2)), modelCalls: 0, screenshots: output }));

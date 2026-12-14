@@ -22,11 +22,27 @@ async function pageFor(browser, desktop, size) {
     let exportDir = sample.exportDir;
     function request(req) {
       if (req.op === 'status') return { handoffs: [] };
+      if (req.op === 'compose_models') return {
+        models: [
+          { id:'long-model', displayName:'模型-'+'VeryLongOrCustomModelName'.repeat(7),
+            reasoningEfforts:[{effort:'high', label:'高 · '+ '适用于复杂任务'.repeat(17)}] },
+          { id:'short-model', displayName:'短模型', reasoningEfforts:[{effort:'low',label:'低'}] },
+        ],
+        modes: [{ id:'agent', name:'Agent' }],
+        efforts: [{ id:'medium', label:'中等' }],
+      };
+
       if (req.op === 'preview') {
         events.preview.push(req.sourceId);
         const available = sample.groups[0].sessions[0];
         const result = { ...sample, sourceId: req.sourceId, sourceTitle: 'fixture ' + req.sourceId,
           selectedTargetId: req.targetId || available.id, exportDir };
+        if (req.targetMode === 'create_new') Object.assign(result, {
+          targetMode:'create_new',
+          selectedCreateSpec:req.targetCreate || {engine:'chatgpt',workspace:'/proj/b'},
+          selectedCreateAvailable:true,
+        });
+
         if (holdPreview && req.sourceId === 'fixture-a') {
           holdPreview = false;
           return new Promise(resolve => { heldPreview = () => resolve(result); });
@@ -63,9 +79,60 @@ async function pageFor(browser, desktop, size) {
   return page;
 }
 
+async function checkAdvanced(browser, desktop, size) {
+  const page = await pageFor(browser, desktop, size);
+  try {
+    await page.click('#open-a');
+    await page.waitForSelector('[data-target-mode="create_new"]');
+    await page.click('[data-target-mode="create_new"]');
+    await page.waitForSelector('.lsh-advanced-toggle');
+    await page.click('.lsh-advanced-toggle');
+    const model = '[data-role="target-model"]', effort = '[data-role="target-effort"]';
+    await page.waitForSelector(model);
+    await page.focus(model);
+    await page.select(model, 'long-model');
+    await page.waitForSelector(effort + ' option[value="high"]');
+    assert.equal(await page.$eval(model, n=>n===document.activeElement), true, 'changing model preserves focus');
+    await page.select(effort, 'high');
+    const g = await page.evaluate(() => {
+      const body = document.querySelector('.lsh-body');
+      const rect = e => {const r=e.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};};
+      return {model:rect(document.querySelector('[data-role=target-model]')), effort:rect(document.querySelector('[data-role=target-effort]')),
+        footer:rect(document.querySelector('.lsh-footer')), overflow:body.scrollWidth-body.clientWidth,
+        fields:[...document.querySelectorAll('.lsh-advanced-grid select')].map(n=>({label:n.labels?.[0]?.querySelector('.lsh-field__label')?.textContent?.trim(),height:rect(n).height}))};
+    });
+    assert.ok(g.model.height <= 48 && g.effort.height <= 48, 'advanced selects must be compact: '+JSON.stringify(g));
+    assert.equal(g.model.height,g.effort.height);
+    assert.ok(g.model.right<=size.width && g.effort.right<=size.width && g.overflow<=1);
+    assert.ok(g.footer.bottom<=size.height+1);
+    if (!desktop) assert.ok(g.model.height>=44 && g.effort.height>=44);
+    if (size.width<=480) assert.ok(g.effort.top>=g.model.bottom && g.effort.width===g.model.width);
+    if (!desktop) {
+      await page.addStyleTag({content:':root {color-scheme:dark; --bg:#0b0f1a; --surface:#131a2b; --text:#e8ecf8; --control-border:#66718e}'});
+      const palette = await page.$eval(model, n => {
+        const s=getComputedStyle(n);return [s.color,s.backgroundColor];
+      });
+      assert.deepEqual(palette, ['rgb(232, 236, 248)', 'rgb(19, 26, 43)']);
+    }
+
+    assert.deepEqual(g.fields.map(f=>f.label),['模型','模式','思考强度']);
+    if (process.env.LINGER_SCREENSHOT_DIR) {
+      await page.evaluate(()=>document.querySelector('.lsh-advanced-grid').scrollIntoView({block:'center'}));
+      await page.screenshot({path:path.join(process.env.LINGER_SCREENSHOT_DIR,'model-effort-'+size.width+'x'+size.height+'.png')});
+    }
+    await page.evaluate(()=>document.querySelector('.lsh-footer .lsh-btn--primary').click());
+    const request = await page.evaluate(()=>window.fixture.events.start.at(-1));
+    assert.equal(request?.targetCreate?.model,'long-model');
+    assert.equal(request?.targetCreate?.effort,'high');
+  } finally { await page.close(); }
+}
+
 (async () => {
   const browser = await browserRuntime.puppeteer().launch({ executablePath: browserRuntime.browserPath(), headless: true });
   try {
+    for (const [desktop,size] of [[true,{width:1000,height:700}],[false,{width:320,height:568,isMobile:true,hasTouch:true}],[false,{width:390,height:844,isMobile:true,hasTouch:true}],[false,{width:568,height:320,isMobile:true,hasTouch:true}]]) {
+      await checkAdvanced(browser,desktop,size);
+    }
     const page = await pageFor(browser, true, { width: 1000, height: 700 });
     const overlay = '#linger-session-handoff-overlay:not([hidden])';
     await page.click('#open-a');
@@ -79,6 +146,11 @@ async function pageFor(browser, desktop, size) {
     assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), '关闭');
 
     const alternative = '[data-target-id="grok-1"]';
+    assert.equal(await page.$$eval('[role=radiogroup] [tabindex="0"]', nodes => nodes.length), 1);
+    await page.focus('[role=radiogroup] [tabindex="0"]');
+    await page.keyboard.press('ArrowRight');
+    await page.waitForFunction(sel => document.querySelector(sel)?.getAttribute('aria-checked') === 'true', {}, alternative);
+    assert.equal(await page.evaluate(() => document.activeElement.dataset.targetId), 'grok-1');
     await page.focus(alternative);
     await page.keyboard.press('Enter');
     await page.waitForFunction(sel => document.querySelector(sel)?.getAttribute('aria-checked') === 'true', {}, alternative);
@@ -115,7 +187,7 @@ async function pageFor(browser, desktop, size) {
     assert.match(await page.$eval('.lsh-header__sub', el => el.textContent), /fixture-b/);
     await page.close();
 
-    for (const size of [{ width: 320, height: 568 }, { width: 390, height: 844 }]) {
+    for (const size of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 568, height: 320 }]) {
       const phone = await pageFor(browser, false, { ...size, isMobile: true, hasTouch: true });
       await phone.click('#open-a');
       await phone.waitForSelector('.lsh-footer .lsh-btn--primary:not([disabled])');
@@ -131,9 +203,13 @@ async function pageFor(browser, desktop, size) {
       assert.ok(layout.scrollWidth <= layout.contentWidth + 1, JSON.stringify(layout));
       if (size.width === 320) assert.ok(layout.scrollHeight > layout.contentHeight, JSON.stringify(layout));
       assert.ok(layout.actionBottom <= size.height + 1, JSON.stringify(layout));
+      assert.ok(layout.contentHeight >= 100, JSON.stringify(layout));
+      if (process.env.LINGER_SCREENSHOT_DIR) await phone.screenshot({
+        path: path.join(process.env.LINGER_SCREENSHOT_DIR, `handoff-${size.width}x${size.height}.png`)
+      });
       await phone.close();
     }
-    console.log('Handoff modal: keyboard selection/focus, stale preview, one folder picker, and mobile layouts at 320×568 / 390×844 passed.');
+    console.log('Handoff modal: keyboard selection/focus, stale preview, one folder picker, and mobile layouts at 320×568 / 390×844 / 568×320 passed.');
   } finally {
     await browser.close();
   }

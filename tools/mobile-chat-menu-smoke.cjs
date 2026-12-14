@@ -9,16 +9,18 @@ require('node:module').syncBuiltinESMExports();
 const puppeteer = require(process.env.LINGER_PUPPETEER_MODULE || path.join(process.env.TEMP || os.tmpdir(), 'linger-mobile-probe/node_modules/puppeteer-core'));
 const sid = 'chatgpt-menu-fixture', streams = new Set(), errors = [];
 const out = process.env.LINGER_CHAT_MENU_SCREENSHOTS || path.resolve(__dirname, '../output/chat-menu-unified');
-const replyVersionFence = process.argv.includes('--reply-version-fence');
+const replySwitchDeadline = process.argv.includes('--reply-switch-deadline');
+const replyVersionFence = process.argv.includes('--reply-version-fence') || replySwitchDeadline;
 const stopUnconfirmed = process.argv.includes('--reply-stop-unconfirmed');
 const replyStopRepeat = process.argv.includes('--reply-stop-repeat') || stopUnconfirmed;
 const longStopError = process.argv.includes('--reply-long-error');
 const replyStopError = process.argv.includes('--reply-stop-error-visible') || longStopError;
 const replyPeerDraft = process.argv.includes('--reply-peer-draft');
 const replyStaleSubmit = process.argv.includes('--reply-stale-submit');
-let files, browser, automationMode = replyVersionFence || replyStopRepeat || replyStopError || replyPeerDraft || replyStaleSubmit ? 'reply' : 'off';
+const closeBackRace = process.argv.includes('--close-back-race');
+let files, browser, automationMode = replyVersionFence || replyStopRepeat || replyStopError || replyPeerDraft || replyStaleSubmit || closeBackRace ? 'reply' : 'off';
 let finishStop, stopRequests=0, finishReply, replyWrites=0, replyNote='fixture';
-let replyControl = 0, managedReplyWrites = 0, releaseReplyPreflight;
+let replyControl = 0, managedReplyWrites = 0, releaseReplyPreflight, releasePhoneSwitch;
 const managedGoal = { sessionId:sid, goal:{id:'original-goal',mode:'unattended',phase:'running',control_revision:1}, legacyAutoReplyReady:false };
 function frame(view = null) {
   const session = {id:sid, platform:'chatgpt', title:'会话操作菜单', messages:[], lastTs:1,
@@ -44,6 +46,7 @@ const server = http.createServer(async (req, res) => {
     if (replyVersionFence && body.action==='control' && body.control?.action==='set_mode') {
       replyControl++;
       Object.assign(managedGoal.goal,{mode:'auto_reply',phase:'quiescing',control_revision:2});
+      if(replySwitchDeadline)await new Promise(resolve=>{releasePhoneSwitch=resolve;});
     }
     if(replyStaleSubmit&&body.sessionId===sid&&body.action==='status'){
       await new Promise(resolve=>{releaseReplyPreflight ||= resolve;});
@@ -104,6 +107,34 @@ const server = http.createServer(async (req, res) => {
   await page.setViewport({width:390,height:844,isMobile:true,hasTouch:true});
   await page.evaluateOnNewDocument(()=>localStorage.setItem('linger.partition.'+JSON.stringify([location.origin,null,'menu-fixture'])+'.linger.mobile.clientEngine.v1','chatgpt'));
   await page.goto(publicOrigin?publicOrigin+'/phone/#k=fixture':'http://127.0.0.1:'+server.address().port+'/#k=fixture',{waitUntil:'networkidle2'});
+  if(closeBackRace){
+    await page.setViewport({width:320,height:410,isMobile:true,hasTouch:true});
+    await page.emulateMediaFeatures([{name:'prefers-reduced-motion',value:'reduce'}]);
+    await page.click('.session-item[data-session-id="'+sid+'"]');
+    await page.click('.chat-more-entry');
+    await page.click('.chat-auto-entry');
+    await page.waitForSelector('#chat-automation:modal');
+    await page.evaluate(()=>{
+      const back=window.history.back.bind(window.history);
+      window.__backCalls=0;
+      window.history.back=()=>{
+        if(++window.__backCalls===1){window.__releaseFirstBack=back;return;}
+        return back();
+      };
+    });
+    await page.click('.chat-auto-close');
+    await page.waitForFunction(()=>typeof window.__releaseFirstBack==='function');
+    await page.click('#back-btn');
+    assert.equal(await page.evaluate(()=>window.__backCalls),1,
+      'the second navigation must wait for the modal history transition');
+    await page.evaluate(()=>window.__releaseFirstBack());
+    await page.waitForSelector('#chat-screen',{hidden:true});
+    await page.waitForFunction(()=>!history.state?.automation&&!history.state?.view);
+    assert.equal(await page.evaluate(()=>window.__backCalls),2);
+    assert.deepEqual(errors,[]);
+    console.log('PASS: closing auto execution and immediately going back lands on the phone conversation list.');
+    return;
+  }
   if(replyStaleSubmit){
     await page.setViewport({width:320,height:410,isMobile:true,hasTouch:true});
     await page.emulateMediaFeatures([{name:'prefers-reduced-motion',value:'reduce'}]);
@@ -256,9 +287,33 @@ const server = http.createServer(async (req, res) => {
       n.value='测试自动回复草稿';
       n.dispatchEvent(new Event('input',{bubbles:true}));
     });
+    if(replySwitchDeadline)await page.evaluate(()=>{
+      const timer=window.setTimeout;
+      window.setTimeout=(fn,ms,...args)=>timer(fn,ms===30000?100:ms,...args);
+    });
     await page.click('.chat-automation-primary');
     for(let i=0;i<40&&!replyControl;i++)await new Promise(resolve=>setTimeout(resolve,25));
     assert.equal(replyControl,1);
+    if(replySwitchDeadline){
+      const limited=await page.waitForFunction(()=>document.querySelector('#busy-mode-error').textContent.includes('切换结果尚未确认'),
+        {timeout:2500}).then(()=>true,()=>false);
+      assert.equal(limited,true,'phone must exit an indefinite mode-switch wait');
+      assert.equal(managedReplyWrites,0);
+      assert.equal(await page.$eval('#busy-note',el=>el.value),'测试自动回复草稿');
+      managedGoal.legacyAutoReplyReady=true;
+      releasePhoneSwitch();
+      await new Promise(resolve=>setTimeout(resolve,180));
+      assert.equal(managedReplyWrites,0);
+      await page.waitForFunction(()=>!document.querySelector('.chat-automation-primary').disabled);
+      await page.focus('.chat-automation-primary');
+      await page.keyboard.press('Enter');
+      for(let i=0;i<60&&!managedReplyWrites;i++)await new Promise(resolve=>setTimeout(resolve,25));
+      assert.equal(managedReplyWrites,1);
+      assert.equal(replyControl,1);
+      assert.deepEqual(errors,[]);
+      console.log('PASS: 320px phone reconciles a missing switch receipt without duplicate or unintended writes.');
+      return;
+    }
     managedGoal.goal.id='newer-goal';
     managedGoal.legacyAutoReplyReady=true;
     for (let n=0;n<50&&!managedReplyWrites;n++) {

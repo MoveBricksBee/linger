@@ -829,13 +829,21 @@
         accountScope: account, requirement: text, previousGoalId: current?.goal.id || null };
       if (!remember(record, payload)) { setText(formError, '当前浏览器无法保存登记草稿。'); return; }
     } else { pendingCheck = true; }
+    const submittedDraft = read(draft);
+    const ownsRecord = () => read(record)?.operationId === payload.operationId;
+    const forgetRecord = () => ownsRecord() && remember(record, null);
     busy = true; setText(formError, ''); paintForm();
     const finish = data => {
       if (!alive()) return;
       readTicket++; inFlight = null;
       project(data);
       if (!alive()) { paint(); return; }
-      remember(record, null); remember(draft, null);
+      // An earlier receipt cannot clear a newer registration or goal
+      // draft written by another view while the request was in flight.
+      if (forgetRecord() && typeof submittedDraft === 'string' &&
+          submittedDraft.trim() === text && read(draft) === submittedDraft) {
+        remember(draft, null);
+      }
       restoreDraft(); paint();
       if (opened) onRegistered?.();
     };
@@ -847,6 +855,7 @@
         project(checked);
         if (!alive()) { paint(); return; }
         if (checked.registrationGoalId) { finish(checked); return; }
+        if (!ownsRecord()) { restoreDraft(); paintForm(); return; }
         if (payload.accountScope !== account || payload.sessionId !== ctx.sessionId) throw Error('autonomy_registration_scope_changed');
       }
       const result = await timedRequest(payload);
@@ -855,7 +864,9 @@
     } catch (error) {
       if (!alive()) return;
       if (error?.code === 'autonomy_registration_rejected') {
-        remember(draft, text); remember(record, null); intakeError = true;
+        if (forgetRecord() && read(draft) == null) remember(draft, text);
+        intakeError = true;
+        restoreDraft();
         setText(formError, message(error) === 'autonomy_goal_account_changed' ? '此会话的执行账号与当前账号不同，草稿已保留。' : errorText(error));
       }
       else if (message(error) === 'autonomy_registration_scope_changed') setText(formError, errorText(error));
