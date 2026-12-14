@@ -14,6 +14,7 @@ async function pageFor(browser, desktop, size) {
   await page.setViewport(size);
   await page.setContent('<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><button id="open-a">转移 A</button><button id="open-b">转移 B</button><main class="linger-ui-main__body"></main>');
   await page.addStyleTag({ path: path.join(assets, 'linger-session-handoff.css') });
+  await page.addStyleTag({content:':root { --bg:#edf4f0; --surface:#e5eee8; --text:#213a33; --muted:#455f56; --accent:#205c4f; --accent-ink:#205c4f; font-family:system-ui,sans-serif; }'});
   await page.evaluate(({ desktop, sample }) => {
     const events = { preview: [], folder: [], start: [] };
     let heldPreview = null;
@@ -36,7 +37,10 @@ async function pageFor(browser, desktop, size) {
         events.preview.push(req.sourceId);
         const available = sample.groups[0].sessions[0];
         const result = { ...sample, sourceId: req.sourceId, sourceTitle: 'fixture ' + req.sourceId,
-          selectedTargetId: req.targetId || available.id, exportDir };
+          selectedTargetId: req.targetId || available.id, exportDir,
+          workspaceChoices:[...sample.workspaceChoices,
+            ...Array.from({length:8},(_,i)=>({path:'/fixture/active/team/repository-'+i,name:'项目 '+i})),
+          ] };
         if (req.targetMode === 'create_new') Object.assign(result, {
           targetMode:'create_new',
           selectedCreateSpec:req.targetCreate || {engine:'chatgpt',workspace:'/proj/b'},
@@ -86,44 +90,93 @@ async function checkAdvanced(browser, desktop, size) {
     await page.waitForSelector('[data-target-mode="create_new"]');
     await page.click('[data-target-mode="create_new"]');
     await page.waitForSelector('.lsh-advanced-toggle');
-    await page.click('.lsh-advanced-toggle');
+    const workspace = '[data-role="target-workspace"]';
     const model = '[data-role="target-model"]', effort = '[data-role="target-effort"]';
+    const tray = '.lsh-picker-tray', list = '.lsh-picker-list';
+    const option = value => list+' [data-option-value="'+value+'"]';
+    await page.click(workspace);
+    await page.waitForSelector(tray);
+    assert.equal(await page.$eval('.lsh-body', n=>n.inert), true, 'the underlying dialog cannot receive clicks or focus');
+    assert.equal(await page.$eval(workspace,n=>n.getAttribute('aria-expanded')), 'true');
+    assert.equal(await page.$eval(workspace,n=>document.getElementById(n.getAttribute('aria-controls'))?.getAttribute('role')), 'dialog');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector(tray,{hidden:true});
+    assert.equal(await page.$eval(workspace,n=>n===document.activeElement), true, 'Escape returns to the directory button without closing transfer');
+    await page.keyboard.press('ArrowDown');
+    const filter = '.lsh-picker-search';
+    await page.waitForSelector(filter);
+    await page.focus(filter);
+    await page.type(filter,'repository-6');
+    await page.waitForSelector(option('/fixture/active/team/repository-6'));
+    assert.equal(await page.$$eval(list+' [role=option]',n=>n.length),1,'search matches the path as well as the project name');
+    assert.match(await page.$eval(list,n=>n.textContent),/项目 6.*fixture/);
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(()=>document.querySelector('[data-role=target-workspace] .lsh-picker-value')?.textContent==='项目 6');
+    assert.equal(await page.$eval(workspace,n=>n===document.activeElement),true,'workspace preview keeps focus on its current button');
+    await page.click('[data-variant-id="silent"]');
+    await page.waitForFunction(()=>document.querySelector('[data-variant-id=silent]')?.getAttribute('aria-pressed')==='true');
+    await page.click('.lsh-advanced-toggle');
     await page.waitForSelector(model);
+    assert.equal(await page.$$eval('.lsh-create-card select',nodes=>nodes.length),0,'never opens a system select');
     await page.focus(model);
-    await page.select(model, 'long-model');
-    await page.waitForSelector(effort + ' option[value="high"]');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector(option('long-model'));
+    assert.equal(await page.$eval(list,n=>n.getAttribute('role')),'listbox');
+    const bounds = await page.$eval('.lsh-picker-panel',n=>({
+      panel:n.getBoundingClientRect().toJSON(), dialog:n.closest('.lsh-dialog').getBoundingClientRect().toJSON()
+    }));
+    assert.ok(bounds.panel.left>=bounds.dialog.left && bounds.panel.right<=bounds.dialog.right+1);
+    assert.ok(bounds.panel.top>=bounds.dialog.top && bounds.panel.bottom<=bounds.dialog.bottom+1);
+    await page.keyboard.down('Shift'); await page.keyboard.press('Tab'); await page.keyboard.up('Shift');
+    assert.equal(await page.$eval('.lsh-picker-close',n=>n===document.activeElement),true,'Tab stays inside the chooser');
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector(tray,{hidden:true});
     assert.equal(await page.$eval(model, n=>n===document.activeElement), true, 'changing model preserves focus');
-    await page.select(effort, 'high');
+    assert.match(await page.$eval(model+' .lsh-picker-value',n=>n.textContent),/VeryLongOrCustom/);
+    await page.click('[data-role="target-mode"]');
+    await page.click(option('agent'));
+    await page.click(effort);
+    await page.click(option('high'));
     const g = await page.evaluate(() => {
       const body = document.querySelector('.lsh-body');
       const rect = e => {const r=e.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};};
       return {model:rect(document.querySelector('[data-role=target-model]')), effort:rect(document.querySelector('[data-role=target-effort]')),
         footer:rect(document.querySelector('.lsh-footer')), overflow:body.scrollWidth-body.clientWidth,
-        fields:[...document.querySelectorAll('.lsh-advanced-grid select')].map(n=>({label:n.labels?.[0]?.querySelector('.lsh-field__label')?.textContent?.trim(),height:rect(n).height}))};
+        fields:[...document.querySelectorAll('.lsh-advanced-grid .lsh-picker-caption')].map(n=>n.textContent)};
     });
-    assert.ok(g.model.height <= 48 && g.effort.height <= 48, 'advanced selects must be compact: '+JSON.stringify(g));
+    assert.ok(g.model.height <= 61 && g.effort.height <= 61, 'advanced choices remain compact: '+JSON.stringify(g));
     assert.equal(g.model.height,g.effort.height);
     assert.ok(g.model.right<=size.width && g.effort.right<=size.width && g.overflow<=1);
     assert.ok(g.footer.bottom<=size.height+1);
     if (!desktop) assert.ok(g.model.height>=44 && g.effort.height>=44);
     if (size.width<=480) assert.ok(g.effort.top>=g.model.bottom && g.effort.width===g.model.width);
-    if (!desktop) {
-      await page.addStyleTag({content:':root {color-scheme:dark; --bg:#0b0f1a; --surface:#131a2b; --text:#e8ecf8; --control-border:#66718e}'});
-      const palette = await page.$eval(model, n => {
-        const s=getComputedStyle(n);return [s.color,s.backgroundColor];
-      });
-      assert.deepEqual(palette, ['rgb(232, 236, 248)', 'rgb(19, 26, 43)']);
-    }
-
-    assert.deepEqual(g.fields.map(f=>f.label),['模型','模式','思考强度']);
+    assert.deepEqual(g.fields,['模型','模式','思考强度']);
     if (process.env.LINGER_SCREENSHOT_DIR) {
-      await page.evaluate(()=>document.querySelector('.lsh-advanced-grid').scrollIntoView({block:'center'}));
-      await page.screenshot({path:path.join(process.env.LINGER_SCREENSHOT_DIR,'model-effort-'+size.width+'x'+size.height+'.png')});
+      await page.evaluate(()=>document.querySelector('.lsh-create-card').scrollIntoView({block:'center'}));
+      await page.screenshot({path:path.join(process.env.LINGER_SCREENSHOT_DIR,'配置-'+size.width+'x'+size.height+'.png')});
+    }
+    if (!desktop) {
+      await page.addStyleTag({content:':root {color-scheme:dark; --bg:#0b1614; --surface:#142321; --text:#e8f3ee; --muted:#a7bdb4; --accent:#75c1ad; --accent-ink:#a1dfcc}'});
+      await page.click(model);
+      const palette = await page.$eval('.lsh-picker-panel', n => {
+        const s=getComputedStyle(n); return [s.color,s.backgroundColor];
+      });
+      assert.deepEqual(palette, ['rgb(232, 243, 238)', 'rgb(11, 22, 20)']);
+      if (process.env.LINGER_SCREENSHOT_DIR) {
+        await page.screenshot({path:path.join(process.env.LINGER_SCREENSHOT_DIR,'选择-'+size.width+'x'+size.height+'.png')});
+      }
+      await page.keyboard.press('Escape');
     }
     await page.evaluate(()=>document.querySelector('.lsh-footer .lsh-btn--primary').click());
     const request = await page.evaluate(()=>window.fixture.events.start.at(-1));
     assert.equal(request?.targetCreate?.model,'long-model');
     assert.equal(request?.targetCreate?.effort,'high');
+    assert.equal(request?.targetCreate?.mode,'agent');
+    assert.equal(request?.targetCreate?.transport,'silent');
+    assert.equal(request?.targetCreate?.workspace,'/fixture/active/team/repository-6');
   } finally { await page.close(); }
 }
 
@@ -209,7 +262,7 @@ async function checkAdvanced(browser, desktop, size) {
       });
       await phone.close();
     }
-    console.log('Handoff modal: keyboard selection/focus, stale preview, one folder picker, and mobile layouts at 320×568 / 390×844 / 568×320 passed.');
+    console.log('Handoff modal: non-native directory and model pickers, filtering, keyboard/focus, exact transfer settings, stale preview, and responsive layouts passed.');
   } finally {
     await browser.close();
   }
