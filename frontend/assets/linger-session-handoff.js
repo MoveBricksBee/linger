@@ -37,6 +37,7 @@
   let phoneHooks = null;
   let overlay = null;
   let dialog = null;
+  let activePicker = null;
   let banner = null;
   let openState = null;
   let activeHandoffs = [];
@@ -444,7 +445,9 @@
     overlay.id = 'linger-session-handoff-overlay';
     overlay.hidden = true;
     overlay.addEventListener('click', e => {
-      if (e.target === overlay) closeModal();
+      if (e.target !== overlay) return;
+      if (activePicker) closePicker();
+      else closeModal();
     });
     dialog = make('div', 'lsh-dialog' + (isDesktop() ? '' : ' lsh-dialog--mobile'));
     dialog.tabIndex = -1;
@@ -454,7 +457,7 @@
     overlay.append(dialog);
     document.body.append(overlay);
     document.addEventListener('keydown', e => {
-      if (!openState || e.defaultPrevented) return;
+      if (!openState || e.defaultPrevented || e.isComposing || activePicker) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -474,6 +477,7 @@
   }
 
   function closeModal() {
+    closePicker(false);
     openState = null;
     if (overlay) overlay.hidden = true;
     const opener = modalOpener;
@@ -762,10 +766,204 @@
     }
   }
 
+
+  const pickerIcons = {
+    folder: 'M3 6h6l2 2h10v11H3z',
+    model: 'M12 2l1.6 6.4L20 10l-6.4 1.6L12 18l-1.6-6.4L4 10l6.4-1.6L12 2zM19 15v5m-2.5-2.5h5',
+    mode: 'M4 7h16M4 17h16M8 4v6m8 4v6',
+    effort: 'M13 2 5 13h7l-1 9 8-11h-7z',
+    agent: 'M4 5h16v12h-4l-4 3-4-3H4zM9 10h.01m6 0h.01',
+    desktop: 'M3 4h18v12H3zM8 21h8m-4-5v5',
+    silent: 'M4 4h16v16H4zM8 9l3 3-3 3m5 0h3',
+    chevron: 'm6 9 6 6 6-6',
+    check: 'm5 12 4 4L19 6',
+  };
+
+  function pickerIcon(name, cls = 'lsh-picker-icon') {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('class', cls);
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', pickerIcons[name]);
+    svg.append(path);
+    return svg;
+  }
+
+  function closePicker(restore = true) {
+    if (!activePicker) return;
+    const { tray, trigger, siblings } = activePicker;
+    activePicker = null;
+    tray.remove();
+    for (const [node, wasInert] of siblings) node.inert = wasInert;
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.removeAttribute?.('aria-controls');
+    if (restore) trigger.focus?.({ preventScroll: true });
+  }
+
+  function openPicker(trigger, field, snapshot = {}) {
+    if (!openState || trigger.disabled || !trigger.isConnected) return;
+    closePicker(false);
+    const { label, items, value, icon, onPick, searchable } = field;
+    const tray = make('div', 'lsh-picker-tray');
+    const panel = make('div', 'lsh-picker-panel');
+    panel.id = 'lsh-picker-panel';
+    panel.tabIndex = -1;
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-modal', 'true');
+    panel.setAttribute('aria-label', '选择' + label);
+    const heading = make('div', 'lsh-picker-header');
+    const titles = make('div');
+    titles.append(make('div', 'lsh-picker-kicker', '转移设置'), make('h4', 'lsh-picker-title', '选择' + label));
+    const exit = make('button', 'lsh-close lsh-picker-close', '×');
+    exit.type = 'button';
+    exit.setAttribute('aria-label', '关闭选择面板');
+    exit.addEventListener('click', () => closePicker());
+    heading.append(titles, exit);
+    panel.append(heading);
+    let search = null;
+    if (searchable) {
+      search = make('input', 'lsh-picker-search');
+      search.type = 'search';
+      search.placeholder = icon === 'folder' ? '按项目名或路径筛选' : '筛选选项';
+      search.setAttribute('aria-label', search.placeholder);
+      search.value = snapshot.query || '';
+      panel.append(search);
+    }
+    const list = make('div', 'lsh-picker-list');
+    list.setAttribute('role', 'listbox');
+    list.setAttribute('aria-label', label);
+    const empty = make('p', 'lsh-picker-empty', '没有匹配的选项');
+    empty.setAttribute('role', 'status');
+    panel.append(list, empty);
+    tray.append(panel);
+    const siblings = [...dialog.children].map(node => [node, Boolean(node.inert)]);
+    for (const [node] of siblings) node.inert = true;
+    dialog.append(tray);
+    activePicker = { trigger, tray, siblings, state: openState, search };
+    trigger.setAttribute('aria-expanded', 'true');
+    trigger.setAttribute('aria-controls', panel.id);
+    tray.addEventListener('click', e => { if (e.target === tray) closePicker(); });
+
+    let options = [], cursor = 0;
+    const setCursor = (index, focus = false) => {
+      if (!options.length) return;
+      cursor = Math.max(0, Math.min(index, options.length - 1));
+      options.forEach((option, i) => { option.tabIndex = i === cursor ? 0 : -1; });
+      if (focus) {
+        const option = options[cursor];
+        option.focus?.({ preventScroll: true });
+        const box = list.getBoundingClientRect?.(), row = option.getBoundingClientRect?.();
+        if (box && row) {
+          if (row.top < box.top) list.scrollTop -= box.top - row.top;
+          else if (row.bottom > box.bottom) list.scrollTop += row.bottom - box.bottom;
+        }
+      }
+    };
+    const draw = () => {
+      const q = (search?.value || '').trim().toLocaleLowerCase();
+      options = [];
+      list.replaceChildren();
+      for (const item of items) {
+        if (q && ![item.label, item.detail, item.value].some(text => String(text || '').toLocaleLowerCase().includes(q))) continue;
+        const row = make('button', 'lsh-picker-option');
+        row.type = 'button';
+        row.dataset.optionValue = item.value;
+        row.setAttribute('role', 'option');
+        row.setAttribute('aria-selected', String(item.value === value));
+        const copy = make('span', 'lsh-picker-option-copy');
+        copy.append(make('span', 'lsh-picker-option-name', item.label));
+        if (item.detail) copy.append(make('span', 'lsh-picker-option-detail', item.detail));
+        row.append(copy, pickerIcon('check', 'lsh-picker-check'));
+        row.addEventListener('click', () => {
+          closePicker();
+          if (item.value !== value) onPick(item.value);
+        });
+        list.append(row);
+        options.push(row);
+      }
+      list.hidden = !options.length;
+      empty.hidden = !!options.length;
+      const preferred = options.findIndex(row => row.dataset.optionValue === (snapshot.option ?? value));
+      setCursor(preferred < 0 ? 0 : preferred);
+    };
+    search?.addEventListener('input', draw);
+    panel.addEventListener('keydown', e => {
+      if (e.isComposing) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closePicker();
+      } else if (e.key === 'Tab') {
+        const order = [exit, search, options[cursor]].filter(Boolean);
+        const index = order.indexOf(document.activeElement);
+        e.preventDefault();
+        order[(index < 0 ? (e.shiftKey ? order.length - 1 : 0) : (index + (e.shiftKey ? -1 : 1) + order.length) % order.length)].focus();
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp' ||
+          (e.target !== search && (e.key === 'Home' || e.key === 'End'))) {
+        if (!options.length) return;
+        e.preventDefault();
+        setCursor(e.key === 'Home' ? 0 : e.key === 'End' ? options.length - 1
+          : options.includes(e.target) ? cursor + (e.key === 'ArrowDown' ? 1 : -1) : cursor, true);
+      }
+    });
+    draw();
+    if (snapshot.focus === 'search' && search) search.focus?.({ preventScroll: true });
+    else if (snapshot.focus === 'close') exit.focus?.({ preventScroll: true });
+    else if (options.length) setCursor(cursor, true);
+    else exit.focus?.({ preventScroll: true });
+  }
+
+  function renderPicker({ role, label, icon, items, value, empty, searchable, onPick }) {
+    const el = make('button', 'lsh-picker-trigger');
+    el.type = 'button';
+    el.dataset.role = role;
+    el.setAttribute('aria-haspopup', 'dialog');
+    el.setAttribute('aria-expanded', 'false');
+    const current = items.find(item => item.value === value);
+    const shown = current || items[0];
+    el.disabled = !items.length;
+    const badge = make('span', 'lsh-picker-badge');
+    badge.append(pickerIcon(icon));
+    const copy = make('span', 'lsh-picker-copy');
+    const caption = make('span', 'lsh-picker-caption', label);
+    caption.id = 'lsh-picker-label-' + role;
+    const title = make('span', 'lsh-picker-value', shown?.label || empty || '暂无选项');
+    title.id = 'lsh-picker-value-' + role;
+    copy.append(caption, title);
+    if (shown?.detail) {
+      const detail = make('span', 'lsh-picker-detail', shown.detail);
+      detail.id = 'lsh-picker-detail-' + role;
+      copy.append(detail);
+      el.setAttribute('aria-describedby', detail.id);
+    }
+    el.setAttribute('aria-labelledby', caption.id + ' ' + title.id);
+    el.title = [shown?.label, shown?.detail].filter(Boolean).join(' · ');
+    el.append(badge, copy, pickerIcon('chevron', 'lsh-picker-chevron'));
+    el.lshOpenPicker = snapshot => openPicker(el, { label, icon, items, value: shown?.value, onPick, searchable }, snapshot);
+    el.addEventListener('click', () => el.lshOpenPicker());
+    el.addEventListener('keydown', e => {
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      e.preventDefault();
+      el.lshOpenPicker();
+    });
+    return el;
+  }
+
   function renderModal() {
     if (!overlay || !dialog || !openState) return;
     overlay.hidden = false;
-    const focused = document.activeElement;
+    const oldPicker = activePicker;
+    const active = document.activeElement;
+    const pickerSnapshot = oldPicker?.state === openState ? {
+      query: oldPicker.search?.value,
+      option: active?.dataset?.optionValue,
+      focus: active === oldPicker.search ? 'search'
+        : active?.classList?.contains('lsh-picker-close') ? 'close' : 'option',
+    } : null;
+    closePicker(false);
+    const focused = oldPicker?.trigger || active;
     const keepFocus = dialog.contains?.(focused);
     const targetFocus = focused?.dataset?.targetId;
     const bodyScroll = dialog.querySelector?.('.lsh-body')?.scrollTop || 0;
@@ -1176,32 +1374,34 @@
             cfg.append(make('div', 'lsh-alert', preview.selectedCreateReason));
           }
 
-          // 客户端形态 / 通道切换（ChatGPT 桌面/静默、Kiro CLI/IDE）
+          const configHeader = make('div', 'lsh-config-header');
+          configHeader.append(make('span','lsh-config-kicker','新建目标'),
+            make('h4','lsh-config-title','目标会话设置'));
+          cfg.prepend(configHeader);
+
           if (Array.isArray(selectedClient.variants) && selectedClient.variants.length > 1) {
             const vField = make('div', 'lsh-field');
-            vField.append(make('span', 'lsh-field__label', selectedClient.id === 'chatgpt' ? 'ChatGPT 通道' : '客户端形态'));
+            const label = selectedClient.id === 'chatgpt' ? 'ChatGPT 通道' : '客户端形态';
+            vField.append(make('span', 'lsh-field__label', label));
             const pills = make('div', 'lsh-variant-pills');
+            pills.setAttribute('role', 'group');
+            pills.setAttribute('aria-label', label);
             for (const v of selectedClient.variants) {
-              const active =
-                currentSpec.engine === v.engine &&
+              const active = currentSpec.engine === v.engine &&
                 (!v.transport || (currentSpec.transport || 'desktop') === v.transport);
-              const pill = make(
-                'button',
-                'lsh-variant-pill' + (active ? ' is-active' : '') + (v.available ? '' : ' is-disabled'),
-                v.label
-              );
+              const pill = make('button', 'lsh-variant-pill' + (active ? ' is-active' : '') + (v.available ? '' : ' is-disabled'));
               pill.type = 'button';
               pill.dataset.variantId = v.id;
+              pill.setAttribute('aria-pressed', String(active));
               if (v.unavailableReason) pill.title = v.unavailableReason;
+              const name = v.label.replace(/^ChatGPT\s+/, '');
+              const icon = v.transport === 'silent' || v.engine === 'kiro' ? 'silent' : 'desktop';
+              pill.append(pickerIcon(icon), make('span','lsh-variant-name',name),
+                pickerIcon('check','lsh-picker-check'));
               pill.addEventListener('click', () => {
-                state.targetCreate = {
-                  ...(state.targetCreate || {}),
-                  engine: v.engine,
-                  transport: v.transport || '',
-                  mode: '',
-                  model: '',
-                  effort: '',
-                };
+                if (active) return;
+                state.targetCreate = { ...(state.targetCreate || {}), engine: v.engine,
+                  transport: v.transport || '', mode: '', model: '', effort: '' };
                 state.modelCatalogKey = '';
                 state.modelCatalog = null;
                 loadPreview();
@@ -1212,81 +1412,50 @@
             cfg.append(vField);
           }
 
-          // 目标项目目录（cwd）
           if (selectedClient.requiresWorkspace) {
-            const wsField = make('div', 'lsh-field');
-            wsField.append(make('span', 'lsh-field__label', '目标项目目录'));
             const wsRow = make('div', 'lsh-field__row');
-            const select = make('select', 'lsh-select');
-            select.dataset.role = 'target-workspace';
             const choices = preview.workspaceChoices || [];
             const currentWs = currentSpec.workspace || preview.defaultWorkspace || '';
-            const hasCurrentInChoices = choices.some(c => c.path === currentWs);
-            if (!choices.length && !currentWs) {
-              const emptyOpt = make('option', '', '暂无已知项目目录');
-              emptyOpt.value = '';
-              select.append(emptyOpt);
+            const items = choices.map(ch => ({
+              value: ch.path,
+              label: ch.name || ch.path.split(/[\\/]/).filter(Boolean).at(-1) || ch.path,
+              detail: ch.path + (currentSpec.engine === 'cursor' && ch.hasCursorWindow ? ' · Cursor 在线' : ''),
+            }));
+            if (currentWs && !items.some(item => item.value === currentWs)) {
+              items.unshift({ value: currentWs, label: currentWs.split(/[\\/]/).filter(Boolean).at(-1) || currentWs, detail: currentWs });
             }
-            if (currentWs && !hasCurrentInChoices) {
-              const customOpt = make('option', '', currentWs);
-              customOpt.value = currentWs;
-              customOpt.selected = true;
-              select.append(customOpt);
-            }
-            for (const ch of choices) {
-              const suffix = currentSpec.engine === 'cursor' && ch.hasCursorWindow ? ' [Cursor 在线]' : '';
-              const opt = make('option', '', ch.name + ' — ' + ch.path + suffix);
-              opt.value = ch.path;
-              if (ch.path === currentWs) opt.selected = true;
-              select.append(opt);
-            }
-            select.value = currentWs;
-            select.addEventListener('change', () => {
-              state.targetCreate = {
-                ...(state.targetCreate || {}),
-                workspace: select.value,
-              };
-              state.modelCatalogKey = '';
-              state.modelCatalog = null;
-              loadPreview();
-            });
-            wsRow.append(select);
+            wsRow.append(renderPicker({
+              role: 'target-workspace', label: '目标项目目录', icon: 'folder', items, value: currentWs,
+              empty: '暂无已知项目目录', searchable: items.length > 4,
+              onPick: workspace => {
+                state.targetCreate = { ...(state.targetCreate || {}), workspace };
+                state.modelCatalogKey = '';
+                state.modelCatalog = null;
+                loadPreview();
+              },
+            }));
             if (isDesktop()) {
-              const pickWsBtn = make('button', 'lsh-btn lsh-btn--sm', '选择目录');
+              const pickWsBtn = make('button', 'lsh-btn lsh-btn--sm lsh-folder-button', '浏览目录');
               pickWsBtn.type = 'button';
               pickWsBtn.addEventListener('click', pickTargetWorkspaceDir);
               wsRow.append(pickWsBtn);
             }
-            wsField.append(wsRow);
-            cfg.append(wsField);
+            cfg.append(wsRow);
           }
 
-          // Grok Bot Agent 选择（仅未绑定会话的 Agent 可新建）
           if (selectedClient.id === 'grok-bot') {
             const unbound = (selectedClient.agents || []).filter(a => !a.hasExistingSession);
             if (unbound.length) {
-              const aField = make('div', 'lsh-field');
-              aField.append(make('span', 'lsh-field__label', '选择要创建会话的 Bot Agent'));
-              const sel = make('select', 'lsh-select');
-              sel.dataset.role = 'target-agent';
-              for (const a of unbound) {
-                const opt = make('option', '', a.name + ' (' + a.agentId + ')');
-                opt.value = a.agentId;
-                if (a.agentId === currentSpec.agentId) opt.selected = true;
-                sel.append(opt);
-              }
-              sel.value = currentSpec.agentId || unbound[0].agentId;
-              sel.addEventListener('change', () => {
-                const hit = unbound.find(a => a.agentId === sel.value);
-                state.targetCreate = {
-                  ...(state.targetCreate || {}),
-                  agentId: sel.value,
-                  agentName: hit?.name || '',
-                };
-                loadPreview();
-              });
-              aField.append(sel);
-              cfg.append(aField);
+              cfg.append(renderPicker({
+                role: 'target-agent', label: 'Bot Agent', icon: 'agent',
+                items: unbound.map(a => ({ value: a.agentId, label: a.name || a.agentId, detail: a.agentId })),
+                value: currentSpec.agentId || unbound[0].agentId, searchable: unbound.length > 7,
+                onPick: agentId => {
+                  const hit = unbound.find(a => a.agentId === agentId);
+                  state.targetCreate = { ...(state.targetCreate || {}), agentId, agentName: hit?.name || '' };
+                  loadPreview();
+                },
+              }));
             } else {
               const backBtn = make('button', 'lsh-btn lsh-btn--sm', '切回「选择已有会话」');
               backBtn.type = 'button';
@@ -1304,13 +1473,14 @@
 
           // 折叠高级选项：模型 / 模式 / 思考强度
           if (selectedClient.supportsModelOptions) {
-            const advBtn = make(
-              'button',
-              'lsh-advanced-toggle',
-              (state.advancedOpen ? '▾ 收起高级选项' : '▸ 高级创建选项（模型 / 模式，可选，默认沿用客户端配置）')
-            );
+            const advBtn = make('button', 'lsh-advanced-toggle');
             advBtn.type = 'button';
-            advBtn.setAttribute('aria-expanded', state.advancedOpen ? 'true' : 'false');
+            advBtn.dataset.role = 'advanced-toggle';
+            advBtn.setAttribute('aria-expanded', String(state.advancedOpen));
+            const advCopy = make('span', 'lsh-advanced-copy');
+            advCopy.append(make('span', 'lsh-advanced-title', '高级选项'),
+              make('span', 'lsh-advanced-caption', '模型、模式与思考强度'));
+            advBtn.append(pickerIcon('mode'), advCopy, pickerIcon('chevron','lsh-picker-chevron'));
             advBtn.addEventListener('click', () => {
               state.advancedOpen = !state.advancedOpen;
               renderModal();
@@ -1327,87 +1497,34 @@
                   cfg.append(make('div', 'lsh-create-hint', '未读到可选模型（将沿用客户端默认）：' + cat.error));
                 }
                 const advGrid = make('div', 'lsh-advanced-grid');
-                if (cat.models.length) {
-                  const mField = make('label', 'lsh-field');
-                  mField.append(make('span', 'lsh-field__label', '模型'));
-                  const mSel = make('select', 'lsh-select');
-                  mSel.dataset.role = 'target-model';
-                  const defOpt = make('option', '', '沿用客户端默认');
-                  defOpt.value = '';
-                  mSel.append(defOpt);
-                  for (const m of cat.models) {
-                    const opt = make('option', '', m.label);
-                    opt.value = m.id;
-                    if (m.id === currentSpec.model) opt.selected = true;
-                    mSel.append(opt);
-                  }
-                  mSel.value = currentSpec.model || '';
-                  mSel.title = mSel.selectedOptions?.[0]?.textContent || '';
-                  mSel.addEventListener('change', () => {
-                    state.targetCreate = {
-                      ...(state.targetCreate || {}),
-                      model: mSel.value,
-                      effort: '',
-                    };
+                const optionItems = (rows, label) => [{value:'', label},
+                  ...rows.map(row => ({value:row.id, label:row.label}))];
+                if (cat.models.length) advGrid.append(renderPicker({
+                  role:'target-model', label:'模型', icon:'model', value:currentSpec.model || '',
+                  items:optionItems(cat.models,'沿用客户端默认'), searchable:cat.models.length > 7,
+                  onPick:model => {
+                    state.targetCreate = { ...(state.targetCreate || {}), model, effort:'' };
                     renderModal();
-                  });
-                  mField.append(mSel);
-                  advGrid.append(mField);
-                }
-                if (cat.modes.length) {
-                  const modeField = make('label', 'lsh-field');
-                  modeField.append(make('span', 'lsh-field__label', '模式'));
-                  const modeSel = make('select', 'lsh-select');
-                  modeSel.dataset.role = 'target-mode';
-                  const defOpt = make('option', '', '沿用客户端默认');
-                  defOpt.value = '';
-                  modeSel.append(defOpt);
-                  for (const md of cat.modes) {
-                    const opt = make('option', '', md.label);
-                    opt.value = md.id;
-                    if (md.id === currentSpec.mode) opt.selected = true;
-                    modeSel.append(opt);
-                  }
-                  modeSel.value = currentSpec.mode || '';
-                  modeSel.title = modeSel.selectedOptions?.[0]?.textContent || '';
-                  modeSel.addEventListener('change', () => {
-                    modeSel.title = modeSel.selectedOptions?.[0]?.textContent || '';
-                    state.targetCreate = {
-                      ...(state.targetCreate || {}),
-                      mode: modeSel.value,
-                    };
-                  });
-                  modeField.append(modeSel);
-                  advGrid.append(modeField);
-                }
+                  },
+                }));
+                if (cat.modes.length) advGrid.append(renderPicker({
+                  role:'target-mode', label:'模式', icon:'mode', value:currentSpec.mode || '',
+                  items:optionItems(cat.modes,'沿用客户端默认'),
+                  onPick:mode => {
+                    state.targetCreate = { ...(state.targetCreate || {}), mode };
+                    renderModal();
+                  },
+                }));
                 const chosenModel = cat.models.find(m => m.id === currentSpec.model);
                 const effortChoices = chosenModel?.efforts?.length ? chosenModel.efforts : cat.efforts;
-                if (effortChoices && effortChoices.length) {
-                  const eField = make('label', 'lsh-field');
-                  eField.append(make('span', 'lsh-field__label', '思考强度'));
-                  const eSel = make('select', 'lsh-select');
-                  eSel.dataset.role = 'target-effort';
-                  const defOpt = make('option', '', '沿用默认');
-                  defOpt.value = '';
-                  eSel.append(defOpt);
-                  for (const ef of effortChoices) {
-                    const opt = make('option', '', ef.label);
-                    opt.value = ef.id;
-                    if (ef.id === currentSpec.effort) opt.selected = true;
-                    eSel.append(opt);
-                  }
-                  eSel.value = currentSpec.effort || '';
-                  eSel.title = eSel.selectedOptions?.[0]?.textContent || '';
-                  eSel.addEventListener('change', () => {
-                    eSel.title = eSel.selectedOptions?.[0]?.textContent || '';
-                    state.targetCreate = {
-                      ...(state.targetCreate || {}),
-                      effort: eSel.value,
-                    };
-                  });
-                  eField.append(eSel);
-                  advGrid.append(eField);
-                }
+                if (effortChoices?.length) advGrid.append(renderPicker({
+                  role:'target-effort', label:'思考强度', icon:'effort', value:currentSpec.effort || '',
+                  items:optionItems(effortChoices,'沿用默认'),
+                  onPick:effort => {
+                    state.targetCreate = { ...(state.targetCreate || {}), effort };
+                    renderModal();
+                  },
+                }));
                 if (advGrid.childNodes.length) {
                   cfg.append(advGrid);
                 }
@@ -1497,9 +1614,14 @@
       const candidates = [...(dialog.querySelectorAll?.(focusableControls) || [])].filter(el => el.tabIndex >= 0);
       const replacement = targetFocus
         ? candidates.find(el => el.dataset.targetId === targetFocus)
-        : candidates.find(el => el.tagName === focused.tagName && el.className === focused.className &&
-            el.dataset.role === focused.dataset.role && el.textContent === focused.textContent);
-      (focused === dialog ? dialog : replacement || closeBtn).focus?.({ preventScroll: true });
+        : focused?.dataset?.role
+          ? candidates.find(el => el.dataset.role === focused.dataset.role)
+          : focused?.dataset?.variantId
+            ? candidates.find(el => el.dataset.variantId === focused.dataset.variantId)
+            : candidates.find(el => el.tagName === focused.tagName && el.className === focused.className &&
+                el.textContent === focused.textContent);
+      if (pickerSnapshot && replacement?.lshOpenPicker) replacement.lshOpenPicker(pickerSnapshot);
+      else (focused === dialog ? dialog : replacement || closeBtn).focus?.({ preventScroll: true });
     }
   }
 

@@ -35,6 +35,13 @@ class FakeElement {
     this.innerHTML = '';
   }
   get isConnected() { return true; }
+  remove() {
+    if (this.parentElement) {
+      const parent = this.parentElement;
+      parent.children = parent.children.filter(child => child !== this);
+      this.parentElement = null;
+    }
+  }
   get childNodes() { return this.children; }
   get textContent() {
     if (this.children.length === 0) return this._text;
@@ -407,7 +414,8 @@ function samplePreview(overrides = {}) {
   await new Promise(r => setTimeout(r, 15));
   const wsSel = desktopEnv.body.queryAll(n => n.dataset?.role === 'target-workspace')[0];
   assert.ok(wsSel, 'workspace selector must render');
-  await wsSel.change('/proj/b');
+  await wsSel.click();
+  await desktopEnv.body.queryAll(n => n.dataset?.optionValue === '/proj/b')[0].click();
   await new Promise(r => setTimeout(r, 15));
   const advToggle = desktopEnv.body.queryAll(n => n.className === 'lsh-advanced-toggle')[0];
   assert.ok(advToggle, 'advanced model options toggle must render');
@@ -415,7 +423,8 @@ function samplePreview(overrides = {}) {
   await new Promise(r => setTimeout(r, 15));
   const modelSel = desktopEnv.body.queryAll(n => n.dataset?.role === 'target-model')[0];
   assert.ok(modelSel, 'compose_models should populate model select');
-  await modelSel.change('gpt-5.4');
+  await modelSel.click();
+  await desktopEnv.body.queryAll(n => n.dataset?.optionValue === 'gpt-5.4')[0].click();
 
   const createStartBtn = desktopEnv.body.queryAll(n => n.tagName === 'BUTTON' && n.textContent === '新建会话并转移')[0];
   assert.ok(createStartBtn && !createStartBtn.disabled, '新建会话并转移 button must be enabled');
