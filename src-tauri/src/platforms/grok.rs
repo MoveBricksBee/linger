@@ -303,6 +303,35 @@ pub(crate) fn generating_ids() -> Vec<String> {
     initialized_runtimes().iter().flat_map(|runtime| runtime.generating_ids()).collect()
 }
 
+// Handoff probes use an isolated process and never run a prompt or open a login.
+pub(crate) fn probe_handoff_account(store: &Store, fresh: bool) -> Result<(), String> {
+    type Key = (PathBuf, Option<(String, PathBuf)>);
+    type Entry = (Key, std::time::Instant, Result<(), String>);
+    static LAST: OnceLock<Mutex<Option<Entry>>> = OnceLock::new();
+    let profile = managed::active_profile(store, Client::Grok)?;
+    let home = profile.as_ref().map(accounts::directory).transpose()?.map(Path::to_path_buf);
+    let key = (
+        store.dir().to_path_buf(),
+        profile.as_ref().zip(home.as_ref()).map(|(p, dir)| (p.id.clone(), dir.clone())),
+    );
+    let mut last = LAST.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
+    if !fresh {
+        if let Some((previous, checked, result)) = last.as_ref() {
+            if previous == &key && checked.elapsed() < Duration::from_secs(8) {
+                return result.clone();
+            }
+        }
+    }
+    let runtime = Arc::new(match home {
+        Some(dir) => GrokRuntime::with_home(dir, profile),
+        None => GrokRuntime::new(),
+    });
+    let result = runtime.verify_handoff_account();
+    runtime.on_agent_exit();
+    *last = Some((key, std::time::Instant::now(), result.clone()));
+    result
+}
+
 pub(crate) fn probe_account(directory: &Path) -> Result<managed::Identity, String> {
     let runtime = Arc::new(GrokRuntime::with_home(directory.to_owned(), None));
     let identity = runtime.read_identity();
@@ -556,6 +585,19 @@ impl GrokRuntime {
 
     fn session_cwd(&self, id: &str) -> Option<String> {
         grok_file::session_cwd_in(&self.sessions_root()?, id)
+    }
+
+    pub(crate) fn verify_handoff_account(self: &Arc<Self>) -> Result<(), String> {
+        self.ensure_initialized_for(Duration::from_secs(7))
+            .map_err(|_| "无法确认 Grok CLI 登录状态，请检查安装或登录后重试")?;
+        let value = self.rpc_wait("_x.ai/auth/info", json!({}), Some(Duration::from_secs(4)), None, None)
+            .map_err(|_| "无法确认 Grok CLI 登录状态，请升级或登录后重试")?;
+        let identity = accounts::identity(&value)
+            .map_err(|_| "Grok CLI 未确认浏览器账号登录，请先在电脑上登录")?;
+        if let Some(profile) = &self.account {
+            managed::verify_identity(Client::Grok, profile, identity)?;
+        }
+        Ok(())
     }
 
     fn read_identity(self: &Arc<Self>) -> Result<managed::Identity, String> {
@@ -3016,6 +3058,26 @@ mod tests {
         fn verify_binding(&self, session: &str, account: usize) {
             assert_eq!(managed::session_profile(&self.store, Client::Grok, session).unwrap().unwrap().id, self.ids[account]);
         }
+    }
+
+    #[test]
+    fn grok_handoff_checks_actual_identity_again_before_creating_session() {
+        let fixture = QuotaFixture::new(&["a"]);
+        assert!(probe_handoff_account(&fixture.store, false).is_ok());
+        fixture.set_usage("a", json!({"signedOut": true}));
+        assert!(probe_handoff_account(&fixture.store, true).unwrap_err().contains("登录"));
+        let workspace = fixture.fixture.0.join("project");
+        let error = crate::commands::open_grok_cli_handoff_session(
+            &fixture.store, &fixture.wait, workspace.to_str().unwrap(), "",
+        ).unwrap_err();
+        assert!(error.contains("登录"), "{error}");
+        assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 0);
+        assert!(fixture.store.read(|data| data.sessions.sessions.is_empty()));
+        fixture.set_usage("a", json!({}));
+        assert!(probe_handoff_account(&fixture.store, true).is_ok());
+        assert!(crate::commands::open_grok_cli_handoff_session(
+            &fixture.store, &fixture.wait, workspace.to_str().unwrap(), "",
+        ).is_ok());
     }
 
     #[test]

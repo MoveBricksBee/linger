@@ -578,3 +578,38 @@ for (const desktop of [true, false]) {
     });
   });
 }
+
+test('phone: automation transition status stays on one full line at 320px and 390px', async () => {
+  const page = await browser.newPage();
+  try {
+    for (const width of [320, 390]) {
+      await page.setViewport({ width, height: 568, isMobile: true, hasTouch: true });
+      await page.setContent(`<meta name="viewport" content="width=device-width,initial-scale=1">
+        <dialog class="chat-automation" open><header class="chat-automation-heading">
+          <div class="chat-automation-heading-text"><h2>自动执行</h2><div class="chat-automation-context">
+            <p class="chat-automation-conversation">需要截断显示的很长很长的会话名称</p>
+            <p class="chat-automation-state" role="status">正在切换：等待原执行停止</p>
+          </div></div><button class="chat-auto-close">×</button>
+        </header></dialog>`);
+      await page.addStyleTag({ path: path.join(__dirname, '../frontend/assets/linger-automation.css') });
+      const layout = await page.$eval('.chat-automation-state', badge => {
+        const range = document.createRange();
+        range.selectNodeContents(badge);
+        const lines = range.getClientRects();
+        const row = badge.parentElement;
+        const bounds = row.getBoundingClientRect();
+        return {
+          text: range.toString(),
+          lines: lines.length,
+          fits: [...lines].every(rect => rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1),
+          rowOverflow: row.scrollWidth > row.clientWidth,
+        };
+      });
+      assert.deepEqual(layout, {
+        text: '正在切换：等待原执行停止', lines: 1, fits: true, rowOverflow: false,
+      }, `status layout at ${width}px`);
+    }
+  } finally {
+    await page.close();
+  }
+});

@@ -849,6 +849,7 @@ pub struct CreateEnvironment {
     pub cursor_online_workspaces: Vec<String>,
     pub default_engines: BTreeMap<String, String>,
     pub grok_bot_agents: Vec<(String, String)>,
+    pub grok_login_blocker: Option<String>,
     pub default_chatgpt_transport: String,
     pub enforce_workspace_dir_exists: bool,
 }
@@ -860,6 +861,7 @@ impl Default for CreateEnvironment {
             cursor_online_workspaces: Vec::new(),
             default_engines: BTreeMap::new(),
             grok_bot_agents: Vec::new(),
+            grok_login_blocker: Some("未确认 Grok CLI 登录，请先在电脑上登录".into()),
             default_chatgpt_transport: "desktop".into(),
             enforce_workspace_dir_exists: true,
         }
@@ -944,6 +946,12 @@ impl CreateEnvironment {
             .collect();
 
         env
+    }
+
+    pub fn probe_grok_login(&mut self, store: &crate::store::Store, fresh: bool) {
+        if self.installations.get("grok").is_some_and(|status| status.installed) {
+            self.grok_login_blocker = crate::platforms::grok::probe_handoff_account(store, fresh).err();
+        }
     }
 
     pub fn install_blocker(&self, engine: &str, label: &str) -> Option<String> {
@@ -1168,6 +1176,10 @@ pub fn validate_create_spec(
         unavailable_reason = env.install_blocker(&spec.engine, &caps.label);
     }
 
+    if unavailable_reason.is_none() && spec.engine == "grok" {
+        unavailable_reason = env.grok_login_blocker.clone();
+    }
+
     if unavailable_reason.is_none() && spec.engine == "chatgpt" && ctx.chatgpt_signed_out {
         unavailable_reason = Some("ChatGPT 账号未登录".into());
     }
@@ -1356,6 +1368,9 @@ pub fn evaluate_new_clients(
             default_engine,
             default_transport,
             available: validated.available,
+            account_blocked: group_id == "grok"
+                && env.install_blocker("grok", "Grok CLI").is_none()
+                && env.grok_login_blocker.is_some(),
             unavailable_reason: validated.unavailable_reason,
             requires_workspace,
             auto_writes_rules,

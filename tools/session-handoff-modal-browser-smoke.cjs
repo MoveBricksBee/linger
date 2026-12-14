@@ -21,6 +21,7 @@ async function pageFor(browser, desktop, size) {
     let holdPreview = false;
     let resolveFolder = null;
     let exportDir = sample.exportDir;
+    let signedOutGrok = false;
     function request(req) {
       if (req.op === 'status') return { handoffs: [] };
       if (req.op === 'compose_models') return {
@@ -41,10 +42,13 @@ async function pageFor(browser, desktop, size) {
           workspaceChoices:[...sample.workspaceChoices,
             ...Array.from({length:8},(_,i)=>({path:'/fixture/active/team/repository-'+i,name:'项目 '+i})),
           ] };
+        if (signedOutGrok) result.newClients = sample.newClients.map(c => c.id === 'grok'
+          ? {...c, available:false, accountBlocked:true, unavailableReason:'请先在电脑上登录 Grok CLI'}
+          : c);
         if (req.targetMode === 'create_new') Object.assign(result, {
           targetMode:'create_new',
           selectedCreateSpec:req.targetCreate || {engine:'chatgpt',workspace:'/proj/b'},
-          selectedCreateAvailable:true,
+          selectedCreateAvailable:!(signedOutGrok && req.targetCreate?.engine === 'grok'),
         });
 
         if (holdPreview && req.sourceId === 'fixture-a') {
@@ -55,6 +59,7 @@ async function pageFor(browser, desktop, size) {
       }
       if (req.op === 'start') {
         events.start.push(req);
+        if (signedOutGrok && req.targetCreate?.engine === 'grok') throw new Error('Grok CLI 未登录');
         return { handoff: { id: 'fixture-handoff', sourceId: req.sourceId, targetId: req.targetId,
           targetTitle: 'target', targetEngine: 'chatgpt', phase: 'completed', sourceClosed: true } };
       }
@@ -71,7 +76,7 @@ async function pageFor(browser, desktop, size) {
       holdPreview: () => { holdPreview = true; },
       resolvePreview: () => heldPreview?.(),
       resolveFolder: () => resolveFolder?.('/fixture/archive'),
-      withoutDir: () => { exportDir = ''; } };
+      withoutDir: () => { exportDir = ''; }, signedOutGrok: () => { signedOutGrok = true; } };
   }, { desktop, sample: samplePreview() });
   await page.addScriptTag({ path: path.join(assets, 'linger-session-handoff.js') });
   await page.evaluate(desktop => {
@@ -300,6 +305,44 @@ async function checkAdvanced(browser, desktop, size) {
       await steady.keyboard.press('Escape');
       assert.equal(await steady.$eval('#open-a', n=>n === document.activeElement),true,'rapid reopen and Escape restore the opener');
     } finally { await steady.close(); }
+    for (const desktop of [true,false]) {
+      const page = await pageFor(browser, desktop, desktop
+        ? {width: 1000, height: 700} : {width: 390, height: 844, isMobile:true, hasTouch:true});
+      try {
+        await page.evaluate(() => window.fixture.signedOutGrok());
+        await page.click('#open-a');
+        await page.waitForSelector('[data-target-mode=create_new]');
+        await page.click('[data-target-mode=create_new]');
+        const grok = '[data-new-client=grok]';
+        await page.waitForSelector(grok + '[aria-disabled=true]');
+        assert.match(await page.$eval(grok, el => el.textContent),/请先在电脑上登录 Grok CLI/);
+        assert.doesNotMatch(await page.$eval(grok, el => el.textContent),/可新建/);
+        assert.equal(await page.$eval(grok, el => el.getAttribute('aria-pressed')),'false');
+        await page.click(grok);
+        await page.keyboard.press('Enter');
+        assert.equal(await page.$eval(grok, el => el.getAttribute('aria-pressed')),'false');
+        assert.equal(await page.$eval('[data-new-client=chatgpt]', el => el.getAttribute('aria-pressed')),'true');
+        assert.equal(await page.evaluate(() => window.fixture.events.start.length),0);
+      } finally { await page.close(); }
+      const stale = await pageFor(browser, desktop, desktop
+        ? {width:1000,height:700} : {width:390,height:844,isMobile:true,hasTouch:true});
+      try {
+        await stale.click('#open-a');
+        await stale.waitForSelector('[data-target-mode=create_new]');
+        await stale.click('[data-target-mode=create_new]');
+        const grok = '[data-new-client=grok]';
+        await stale.waitForSelector(grok);
+        await stale.click(grok);
+        await stale.waitForSelector(grok + '[aria-pressed=true]');
+        const ready = '.lsh-footer .lsh-btn--primary:not([disabled])';
+        await stale.waitForSelector(ready);
+        await stale.evaluate(() => window.fixture.signedOutGrok());
+        await stale.click(ready);
+        await stale.waitForSelector(grok + '[aria-disabled=true][aria-pressed=false]');
+        assert.equal(await stale.$('.lsh-footer .lsh-btn--primary:disabled') !== null,true);
+        assert.equal(await stale.evaluate(() => window.fixture.events.start.length),1);
+      } finally { await stale.close(); }
+    }
     console.log('Handoff modal: non-native directory and model pickers, filtering, keyboard/focus, exact transfer settings, stale preview, and responsive layouts passed.');
   } finally {
     await browser.close();
