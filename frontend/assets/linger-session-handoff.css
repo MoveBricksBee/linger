@@ -177,6 +177,7 @@
 }
 
 .lsh-section-title {
+  flex-wrap: wrap;
   margin: 6px 0 0;
   font-size: 13px;
   font-weight: 650;
@@ -353,9 +354,12 @@
   word-break: break-word;
 }
 .lsh-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+  display: inline-block;
+  flex: none;
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 1px 7px;
   border-radius: 999px;
   font-size: 11px;
@@ -437,11 +441,22 @@
 }
 .lsh-history-card__top {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px 8px;
+}
+.lsh-history-card__badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  max-inline-size: 100%;
+  margin-inline-start: auto;
 }
 .lsh-history-card__route {
+  flex: 1 1 13rem;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
   font-size: 13px;
   font-weight: 600;
 }
@@ -509,6 +524,8 @@
 /* Segmented switch & auto-create target client UI */
 .lsh-seg {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-inline-size: 100%;
   align-items: center;
   gap: 2px;
   padding: 2px;
@@ -525,6 +542,9 @@
   font-size: 11.8px;
   font-weight: 500;
   cursor: pointer;
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .lsh-seg__btn.is-active {
@@ -560,6 +580,13 @@
 }
 .lsh-client-card.is-unavailable {
   opacity: 0.72;
+}
+.lsh-client-card[aria-disabled="true"] { cursor: not-allowed; }
+.lsh-client-card__reason {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--linger-ui-text-secondary, var(--muted, #475569));
+  overflow-wrap: anywhere;
 }
 .lsh-client-card__head {
   display: flex;
@@ -891,7 +918,7 @@
   .lsh-tab:not(.is-active):hover,
   .lsh-mode:not(.is-active):not(:disabled):hover,
   .lsh-target:not(.is-active):not(.is-disabled):hover,
-  .lsh-client-card:not(.is-active):hover,
+  .lsh-client-card:not(.is-active):not([aria-disabled="true"]):hover,
   .lsh-btn:not(.lsh-btn--primary):not(.lsh-btn--danger):not(:disabled):hover { background: var(--lsh-hover); }
   .lsh-picker-trigger:not(:disabled):hover { background: var(--lsh-selected); }
 }

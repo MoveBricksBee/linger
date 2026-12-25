@@ -441,7 +441,7 @@ impl DeliveryBackend for LiveDeliveryBackend {
                     .workspace
                     .as_deref()
                     .ok_or_else(|| "创建 Grok CLI 新会话缺少项目目录".to_string())?;
-                let mut created = crate::commands::open_grok_cli_session(store, wait, cwd, model)?;
+                let mut created = crate::commands::open_grok_cli_handoff_session(store, wait, cwd, model)?;
                 crate::commands::apply_grok_create_prefs(
                     store,
                     &mut created,
@@ -888,8 +888,7 @@ impl Runtime {
                 let picked = new_clients
                     .iter()
                     .find(|c| c.available && c.id != source_caps.group_id)
-                    .or_else(|| new_clients.iter().find(|c| c.available))
-                    .or_else(|| new_clients.first());
+                    .or_else(|| new_clients.iter().find(|c| c.available));
                 picked.map(|c| TargetCreateSpec {
                     engine: c.default_engine.clone(),
                     workspace: default_workspace.clone(),
@@ -2652,7 +2651,8 @@ pub fn handle_request(app: &AppHandle, body: Value, from_mobile: bool) -> Result
                 .map(HandoffMode::parse)
                 .transpose()?;
             let export_dir = body.get("exportDir").and_then(Value::as_str);
-            let create_env = CreateEnvironment::from_live(&store, &bridge);
+            let mut create_env = CreateEnvironment::from_live(&store, &bridge);
+            create_env.probe_grok_login(&store, false);
             let preview = runtime.preview_with_env(
                 &store,
                 &wait,
@@ -2710,7 +2710,12 @@ pub fn handle_request(app: &AppHandle, body: Value, from_mobile: bool) -> Result
                 .unwrap_or("native_archive");
             let mode = HandoffMode::parse(mode_raw)?;
             let export_dir = body.get("exportDir").and_then(Value::as_str);
-            let create_env = CreateEnvironment::from_live(&store, &bridge);
+            let mut create_env = CreateEnvironment::from_live(&store, &bridge);
+            if target_mode == HandoffTargetMode::CreateNew && target_create.as_ref()
+                .is_some_and(|spec| spec.engine.trim().eq_ignore_ascii_case("grok"))
+            {
+                create_env.probe_grok_login(&store, true);
+            }
             let (handoff, created) = runtime.start_with_create(
                 &store,
                 &wait,
