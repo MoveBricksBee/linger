@@ -1,13 +1,14 @@
 //! Account metadata and compare-and-swap writes shared by the native clients.
 use super::{
-    current,
-    has_bound_session, read_registry, reorder_backups, repository_lock, write_registry, Client,
-    INVALID_ORDER, MAX_ACCOUNTS, STALE,
+    append_unbind_note, attach_bound_counts, current, read_registry,
+    registry_save_error_after_unbind, reorder_backups, repository_lock,
+    unbind_bound_sessions_for_remove, write_registry, BoundCounts, Client, INVALID_ORDER,
+    MAX_ACCOUNTS, STALE,
 };
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub(crate) const SESSION_ACCOUNT: &str = "managedClientAccountId";
@@ -65,6 +66,71 @@ fn quota_probe(client: Client) -> Option<QuotaProbe> {
     }
 }
 
+type DisplayQuotaKey = (PathBuf, &'static str, String, String, Option<PathBuf>);
+
+fn display_quota_key(root: &Path, client: Client, profile: &Profile) -> DisplayQuotaKey {
+    (root.to_owned(), client.id(), profile.id.clone(), profile.identity.key.clone(), profile.directory.clone())
+}
+
+fn display_quota_cache() -> &'static std::sync::Mutex<std::collections::HashMap<DisplayQuotaKey, Value>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<DisplayQuotaKey, Value>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn display_quota_supported(client: Client) -> bool {
+    matches!(client, Client::Antigravity | Client::Grok | Client::Cursor)
+}
+
+fn display_quota(root: &Path, client: Client, state: &Registry, view: &mut Value) {
+    if !display_quota_supported(client) { return; }
+    view["accountQuotaSupported"] = json!(true);
+    let cache = display_quota_cache().lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(rows) = view["accounts"].as_array_mut() {
+        for row in rows {
+            if let Some(profile) = state.accounts.iter().find(|profile| row["id"] == profile.id) {
+                row["quota"] = cache.get(&display_quota_key(root, client, profile)).cloned()
+                    .unwrap_or_else(|| json!({"status":"unknown"}));
+            }
+        }
+    }
+}
+
+fn refresh_display_quota<G>(root: &Path, client: Client, state: &Registry, id: &str,
+    check: &impl Fn() -> Result<G, String>) -> Result<(), String> {
+    static PROBE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _probe = PROBE.try_lock().map_err(|_| "已有账号额度查询正在进行，请稍后再试")?;
+    let profile = state.profile(id)?;
+    let key = display_quota_key(root, client, profile);
+    check()?;
+    let quota = match client {
+        Client::Grok => super::grok::display_quota(profile),
+        Client::Antigravity => super::antigravity::display_quota(profile),
+        Client::Cursor => super::cursor::display_quota(profile),
+        _ => return Err("当前客户端未接入逐账号额度查询".into()),
+    };
+    let result = quota.unwrap_or_else(|reason| json!({"checkedAt":crate::store::now_ms(),"status":"unavailable","reason":reason}));
+    let _authorization = check()?;
+    let latest: Registry = read_registry(root, client)?;
+    if latest.revision != state.revision || !latest.accounts.iter().any(|profile| display_quota_key(root, client, profile) == key) {
+        return Err(STALE.into());
+    }
+    let mut cache = display_quota_cache().lock().unwrap_or_else(|error| error.into_inner());
+    cache.retain(|entry, _| entry.0 != root || entry.1 != client.id() || latest.accounts.iter().any(|profile| display_quota_key(root, client, profile) == *entry));
+    cache.insert(key, result);
+    Ok(())
+}
+
+pub(crate) fn observed_quota(windows: Vec<Value>) -> Result<Value, String> {
+    if windows.is_empty() { return Err("客户端未返回可核验的额度余量，请在官方 Usage 页面查看".into()); }
+    Ok(json!({"status":"observed","checkedAt":crate::store::now_ms(),"windows":windows}))
+}
+
+pub(crate) fn quota_window(label: &str, used: &Value, reset: Option<i64>, duration: Option<i64>) -> Option<Value> {
+    let percent = used.as_f64().filter(|value| value.is_finite() && (0.0..=100.0).contains(value))?;
+    Some(json!({"label":label,"remainingPercent":100.0-percent,
+        "resetsAt":reset.filter(|value| *value > 0),"durationSeconds":duration.filter(|value| *value > 0)}))
+}
+
 fn adapter(client: Client) -> Option<&'static Adapter> {
     match client {
         Client::Grok => Some(&super::grok::ADAPTER),
@@ -118,8 +184,9 @@ fn new_profile(directory: Option<PathBuf>, identity: Identity) -> Result<Profile
 fn observe_current(state: &Registry, client: Client) -> Result<current::Observed<Profile>, String> {
     let (directory, identity, source) = match client {
         Client::Cursor => {
-            let identity = super::cursor::current_identity()?;
-            (None, identity, Value::Null)
+            // Grok Build TUI is the native Grok CLI in unified installations.
+            // Its status is not an old Cursor bridge account or a saved route.
+            return grok_visible_current(true, super::grok::current_login_observation);
         }
         Client::Antigravity => {
             let (port, identity) = super::antigravity::current_identity()?;
@@ -131,7 +198,13 @@ fn observe_current(state: &Registry, client: Client) -> Result<current::Observed
         }
         Client::Grok | Client::Kiro => {
             let (directory, identity) = if client == Client::Grok {
-                super::grok::current_identity()?
+                if super::grok::prefer_native_observation() {
+                    return grok_visible_current(false, super::grok::current_login_observation);
+                }
+                match super::grok::current_identity() {
+                    Ok(identity) => identity,
+                    Err(_) => return grok_visible_current(false, super::grok::current_login_observation),
+                }
             } else {
                 super::kiro::current_identity()?
             };
@@ -140,14 +213,63 @@ fn observe_current(state: &Registry, client: Client) -> Result<current::Observed
         }
         _ => return Err("此客户端暂不支持账号检测".into()),
     };
+    observed_profile(state, client, directory, identity, source)
+}
+
+// Read-only native current-login usage, distinct from desktop discovery and
+// registration. The caller cannot choose a profile, account, or configuration.
+// The paired authorization must be valid both before and after the slow probe.
+fn read_current_grok_quota<G>(
+    root: &Path,
+    client: Client,
+    request: &Value,
+    check: &impl Fn() -> Result<G, String>,
+    observe: impl FnOnce(bool) -> Result<crate::platforms::grok::NativeLoginObservation, String>,
+) -> Result<Value, String> {
+    if !matches!(client, Client::Grok | Client::Cursor) || request["action"] != "readCurrentQuota"
+        || request["clientId"] != client.id() || request.as_object().is_none_or(|fields|
+        fields.keys().any(|key| !matches!(key.as_str(), "action" | "clientId" | "revision"))) {
+        return Err("无效的当前登录额度请求".into());
+    }
+    check()?;
+    let state: Registry = read_registry(root, client)?;
+    let revision = state.revision;
+    if request["revision"].as_u64() != Some(revision) { return Err(STALE.into()); }
+    let result = observe(client == Client::Cursor);
+    let _authorization = check()?;
+    if read_registry::<Registry>(root, client)?.revision != revision { return Err(STALE.into()); }
+    match result {
+        Ok(observation) => Ok(json!({"clientId":client.id(),"status":"observedOnly","label":observation.label,
+            "message":"已核验电脑原生登录；Grok CLI 与 Grok Build 共享周额度，只读展示",
+            "currentQuota":observation.quota,"revision":revision})),
+        Err(message) => Ok(json!({"clientId":client.id(),"status":"unavailable","message":message,"revision":revision})),
+    }
+}
+
+fn grok_visible_current(build: bool, observe: impl FnOnce(bool) -> Result<crate::platforms::grok::NativeLoginObservation, String>) -> Result<current::Observed<Profile>, String> {
+    let observation = observe(build)?;
+    let message = if build {
+        "已核验本机 Grok Build TUI 登录，与 Grok CLI 共用原生登录；当前额度仅展示，不是独立 Build 额度"
+    } else {
+        "已核验 Grok CLI 原生登录；ACP 未返回完整账号身份，当前额度仅展示，不登记为可切换账号"
+    };
+    Ok(current::Observed::VisibleQuota { label: observation.label, message: message.into(), quota: observation.quota })
+}
+
+fn observed_profile(state: &Registry, client: Client, directory: Option<PathBuf>, identity: Identity, source: Value) -> Result<current::Observed<Profile>, String> {
     let profile = new_profile(directory, identity)?;
     if let Some(existing) = state.accounts.iter().find(|p| p.identity.key == profile.identity.key) {
         return Ok(current::Observed::Registered {
-            id: existing.id.clone(), label: existing.identity.label.clone(),
+            id: existing.id.clone(), label: profile.identity.label.clone(),
         });
     }
-    if profile.directory.is_some() && state.accounts.iter().any(|p| p.directory == profile.directory) {
-        return Err(current::DIRECTORY_CHANGED.into());
+    // Antigravity without an explicit directory refers to the same default
+    // instance; switching its login must not silently repurpose a saved route.
+    let same_location = profile.directory.is_some() || client == Client::Antigravity;
+    if same_location && state.accounts.iter().any(|p| p.directory == profile.directory) {
+        return Ok(current::Observed::Visible {
+            label: profile.identity.label, message: current::DIRECTORY_CHANGED.into(),
+        });
     }
     Ok(current::Observed::Candidate {
         digest: current::identity_digest(client, &profile.identity.key),
@@ -162,7 +284,12 @@ impl Registry {
         let accounts = self
             .accounts
             .iter()
-            .map(|profile| json!({"id":profile.id,"label":profile.identity.label}))
+            .map(|profile| {
+                let label = if client == Client::Cursor {
+                    format!("{} · 旧 Cursor", profile.identity.label)
+                } else { profile.identity.label.clone() };
+                json!({"id":profile.id,"label":label})
+            })
             .collect::<Vec<_>>();
         let supports_quota = quota_probe(client).is_some();
         let retry_at = self
@@ -175,12 +302,13 @@ impl Registry {
             "automatic": supports_quota && self.automatic, "retryAt":retry_at,"exhausted":exhausted,
             "registrationLabel":adapter.map(|adapter| adapter.registration_label),
             "registrationAction":match client {
-                Client::Cursor => Some("登记已登录的 Cursor 窗口"),
+                Client::Cursor => Some("登记已登录的旧 Cursor 兼容窗口（不代表 Grok Build 登录）"),
                 Client::Antigravity => Some("登记已登录的 Antigravity 实例"),
                 Client::GrokBot => Some("登记 Grok Bot 当前登录账号"),
                 _ => None,
             },
             "registrationInput":client != Client::GrokBot,
+            "currentQuotaSupported": matches!(client, Client::Grok | Client::Cursor),
             "capabilities":{
                 "manual":adapter.is_some(),"register":adapter.is_some(),
                 "login":adapter.is_some_and(|adapter| adapter.login),"remove":adapter.is_some(),
@@ -263,6 +391,11 @@ pub(crate) fn profile_for_creation(
     workspace: &str,
     model: &str,
 ) -> Result<Option<Profile>, String> {
+    // A workflow reserves all steps before creating the run. Do not probe
+    // or change the global route for a future step during that reservation.
+    if crate::workflows::runtime::creating_step_session() {
+        return active_profile(store, client);
+    }
     route_quota(store, client, workspace, model, None)
 }
 
@@ -353,6 +486,104 @@ fn route_quota(
         state.save(root, client)?;
     }
     Err(state.display_note(state.retry_at))
+}
+
+pub(crate) enum WorkflowQuotaCheck {
+    Recovered,
+    SwitchTo {
+        profile: Profile,
+        exhausted_id: String,
+    },
+    AllExhausted {
+        reset_at_ms: Option<i64>,
+        exhausted_id: Option<String>,
+    },
+    Unavailable {
+        reason: String,
+    },
+    NoManagedAccounts,
+    AccountMissing,
+}
+
+pub(crate) fn probe_workflow_quota(
+    store: &Store,
+    client: Client,
+    current_profile_id: Option<&str>,
+    workspace: &str,
+    model: &str,
+    candidates: &mut crate::workflows::types::QuotaCandidates,
+    deadline: Instant,
+) -> WorkflowQuotaCheck {
+    let state: Registry = match read_registry(store.dir(), client) {
+        Ok(state) => state,
+        Err(reason) => return WorkflowQuotaCheck::Unavailable { reason },
+    };
+    let active = match current_profile_id {
+        Some(id) => match state.accounts.iter().find(|p| p.id == id) {
+            Some(profile) => profile,
+            None => return WorkflowQuotaCheck::AccountMissing,
+        },
+        None => return WorkflowQuotaCheck::NoManagedAccounts,
+    };
+    let Some(probe) = quota_probe(client) else {
+        return WorkflowQuotaCheck::Unavailable {
+            reason: "quota_probe_unsupported".into(),
+        };
+    };
+    let query = QuotaQuery {
+        workspace,
+        model,
+        deadline: deadline.min(Instant::now() + Duration::from_secs(12)),
+        rejected: true,
+    };
+    let active_reading = probe(active, query).filter(|window| window.is_current());
+    if let Some(window) = &active_reading {
+        if window.available {
+            return WorkflowQuotaCheck::Recovered;
+        }
+    }
+    candidates.source_reset_ms = active_reading
+        .as_ref()
+        .filter(|w| !w.available)
+        .map(|w| w.resets_at.saturating_mul(1000));
+    let mut earliest_reset = candidates.source_reset_ms;
+    for candidate in &state.accounts {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if candidate.id == active.id {
+            continue;
+        }
+        let cand_query = QuotaQuery {
+            workspace,
+            model,
+            deadline: deadline.min(Instant::now() + Duration::from_secs(12)),
+            rejected: false,
+        };
+        let Some(window) = probe(candidate, cand_query).filter(|window| window.is_current()) else {
+            continue;
+        };
+        if window.available && !candidates.excluded.iter().any(|id| id == &candidate.id) {
+            return WorkflowQuotaCheck::SwitchTo {
+                profile: candidate.clone(),
+                exhausted_id: active.id.clone(),
+            };
+        }
+        if !window.available {
+            let ms = window.resets_at.saturating_mul(1000);
+            earliest_reset = Some(earliest_reset.map_or(ms, |old| old.min(ms)));
+        }
+    }
+    if active_reading.is_some() || earliest_reset.is_some() {
+        WorkflowQuotaCheck::AllExhausted {
+            reset_at_ms: earliest_reset,
+            exhausted_id: Some(active.id.clone()),
+        }
+    } else {
+        WorkflowQuotaCheck::Unavailable {
+            reason: "quota_probe_unavailable".into(),
+        }
+    }
 }
 
 pub(crate) fn session_profile(
@@ -459,14 +690,56 @@ pub(crate) fn bind_session<T>(
     })
 }
 
+fn session_client_hint(session: &crate::store::Session) -> Option<Client> {
+    if crate::platforms::is_grok_bot_id(&session.id) {
+        return Some(Client::GrokBot);
+    }
+    if crate::platforms::is_grok_id(&session.id) {
+        return Some(Client::Grok);
+    }
+    if crate::platforms::is_kiro_id(&session.id) {
+        return Some(Client::Kiro);
+    }
+    if crate::platforms::is_antigravity_id(&session.id) {
+        return Some(Client::Antigravity);
+    }
+    if crate::platforms::is_chatgpt_id(&session.id) {
+        return Some(Client::Codex);
+    }
+    if crate::platforms::is_claude_id(&session.id) {
+        return Some(Client::Claude);
+    }
+    if crate::cursor_identity::looks_like_composer_id(&session.id) {
+        return Some(Client::Cursor);
+    }
+    match session.extra.get("platform").and_then(Value::as_str) {
+        Some("grok-bot") => Some(Client::GrokBot),
+        Some("grok") => Some(Client::Grok),
+        Some("kiro") => Some(Client::Kiro),
+        Some("antigravity") => Some(Client::Antigravity),
+        Some("cursor") => Some(Client::Cursor),
+        Some("chatgpt") => Some(Client::Codex),
+        Some("claude") => Some(Client::Claude),
+        _ => None,
+    }
+}
+
+fn managed_bound_id(session: &crate::store::Session, client: Client) -> Option<&str> {
+    let id = session.extra.get(SESSION_ACCOUNT).and_then(Value::as_str)?;
+    session_client_hint(session)
+        .is_none_or(|hint| hint == client)
+        .then_some(id)
+}
+
 pub(super) fn handle<G>(
     store: &Store,
     client: Client,
     request: &Value,
     desktop: bool,
     check: &impl Fn() -> Result<G, String>,
+    is_running: &impl Fn(&str) -> bool,
 ) -> Result<Value, String> {
-    handle_with(store, client, request, desktop, check, adapter(client))
+    handle_with(store, client, request, desktop, check, is_running, adapter(client))
 }
 
 // A verified native switch and a durable registry write are separate effects.
@@ -501,9 +774,13 @@ fn handle_with<G>(
     request: &Value,
     desktop: bool,
     check: &impl Fn() -> Result<G, String>,
+    is_running: &impl Fn(&str) -> bool,
     adapter: Option<&Adapter>,
 ) -> Result<Value, String> {
     let root = store.dir();
+    if request["action"] == "readCurrentQuota" {
+        return read_current_grok_quota(root, client, request, check, super::grok::current_quota_observation);
+    }
     if current::is_action(request) {
         return current::handle(root, client, request, desktop, check, || read_registry(root, client), |state| {
             observe_current(state, client)
@@ -516,13 +793,26 @@ fn handle_with<G>(
     let mut state: Registry = read_registry(root, client)?;
     let action = request["action"].as_str().ok_or("缺少账号操作")?;
     if action == "list" {
+        let mut view = state.view(client, adapter);
+        display_quota(root, client, &state, &mut view);
+        attach_bound_counts(&mut view, store, |session| managed_bound_id(session, client));
         let _authorization = check()?;
-        return Ok(state.view(client, adapter));
+        return Ok(view);
     }
     if request["revision"].as_u64() != Some(state.revision) {
         return Err(STALE.into());
     }
     let id = request["id"].as_str().unwrap_or_default();
+    if action == "refreshQuota" && display_quota_supported(client) {
+        refresh_display_quota(root, client, &state, id, check)?;
+        let latest: Registry = read_registry(root, client)?;
+        if latest.revision != state.revision { return Err(STALE.into()); }
+        let mut view = latest.view(client, adapter);
+        display_quota(root, client, &latest, &mut view);
+        attach_bound_counts(&mut view, store, |session| managed_bound_id(session, client));
+        let _authorization = check()?;
+        return Ok(view);
+    }
     let unavailable = || format!("{} 尚无可核验的账号操作", client.label());
     if client == Client::GrokBot && action == "select" {
         let adapter = adapter.ok_or_else(unavailable)?;
@@ -542,7 +832,9 @@ fn handle_with<G>(
                 |state| state.save(root, client),
                 || read_registry(root, client),
             )?;
-            Ok(current.view(client, Some(adapter)))
+            let mut view = current.view(client, Some(adapter));
+            attach_bound_counts(&mut view, store, |session| managed_bound_id(session, client));
+            Ok(view)
         });
     }
     let changed = match action {
@@ -586,19 +878,29 @@ fn handle_with<G>(
             }
             true
         }
-        "remove" if desktop => {
+        "remove" => {
             let digest = current::identity_digest(client, &state.profile(id)?.identity.key);
-            if state.active_id.as_deref() == Some(id) {
-                return Err("请先选用其他默认账号".into());
+            let was_active = state.active_id.as_deref() == Some(id);
+            if was_active {
+                state.active_id = None;
+                state.retry_at = None;
             }
             state.accounts.retain(|profile| profile.id != id);
             state.ignored_current.insert(digest);
-            state.note = "已移除客户端账号登记".into();
-            if state.automatic && state.accounts.len() < 2 {
+            state.note = if state.automatic && state.accounts.len() < 2 {
                 state.automatic = false;
                 state.retry_at = None;
-                state.note = "已移除账号，仅剩一个客户端账号，自动切换已关闭".into();
+                if state.accounts.is_empty() {
+                    "已移除账号，自动切换已关闭"
+                } else {
+                    "已移除账号，仅剩一个客户端账号，自动切换已关闭"
+                }
+            } else if was_active {
+                "已移除默认账号登记，请按需重新选择"
+            } else {
+                "已移除客户端账号登记"
             }
+            .into();
             true
         }
         _ => return Err("此设备或客户端不支持该账号操作".into()),
@@ -608,17 +910,31 @@ fn handle_with<G>(
     if read_registry::<Registry>(root, client)?.revision != state.revision {
         return Err(STALE.into());
     }
-    if action == "remove"
-        && has_bound_session(store, |session| {
-            session.extra.get(SESSION_ACCOUNT).and_then(Value::as_str) == Some(id)
-        })
-    {
-        return Err("已有会话绑定此账号，无法移除".into());
-    }
+    let unbound = if action == "remove" {
+        let counts = unbind_bound_sessions_for_remove(
+            store,
+            request,
+            "会话",
+            is_running,
+            |session| managed_bound_id(session, client) == Some(id),
+            |session| {
+                session.extra.remove(SESSION_ACCOUNT);
+            },
+        )?;
+        append_unbind_note(&mut state.note, counts);
+        counts
+    } else {
+        BoundCounts::default()
+    };
     if changed {
-        state.save(root, client)?;
+        state
+            .save(root, client)
+            .map_err(|error| registry_save_error_after_unbind(unbound, error))?;
     }
-    Ok(state.view(client, adapter))
+    let mut view = state.view(client, adapter);
+    display_quota(root, client, &state, &mut view);
+    attach_bound_counts(&mut view, store, |session| managed_bound_id(session, client));
+    Ok(view)
 }
 
 #[cfg(test)]
@@ -662,6 +978,136 @@ mod tests {
             |_| panic!("invalid revision must not change the native account"),
             |_| unreachable!(), || unreachable!(),
         ).is_err());
+    }
+
+    #[test]
+    fn client_account_current_identity_conflict_remains_visible_without_route_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path().into());
+        let client = Client::Grok;
+        let location = dir.path().join("shared");
+        let identity = |name: &str| Identity { key: name.into(), label: format!("{name}@example.invalid") };
+        let original = new_profile(Some(location.clone()), identity("original")).unwrap();
+        let mut state = Registry::default();
+        state.active_id = Some(original.id.clone());
+        state.accounts.push(original.clone());
+        state.automatic = true;
+        state.save(store.dir(), client).unwrap();
+        let call = |client, name: &str| current::handle(
+            store.dir(), client, &json!({"action":"detectCurrent","revision":if client == Client::Grok {1} else {0}}),
+            true, &|| Ok(()), || read_registry::<Registry>(store.dir(), client),
+            |state| observed_profile(state, client, Some(location.clone()), identity(name), json!("fixture")),
+        ).unwrap();
+        let current = call(Client::Grok, "new");
+        assert_eq!(current["status"], "observedOnly");
+        assert_eq!(current["label"], "new@example.invalid");
+        assert!(!current.get("candidateId").is_some());
+        let saved: Registry = read_registry(store.dir(), client).unwrap();
+        assert_eq!(saved.revision, 1);
+        assert_eq!(saved.active_id.as_deref(), Some(original.id.as_str()));
+        assert_eq!(saved.accounts.len(), 1);
+        assert_eq!(saved.accounts[0].identity.key, "original");
+        assert_eq!(call(Client::Grok, "original")["currentId"], original.id);
+        assert_eq!(call(Client::Kiro, "new")["status"], "available", "independent provider");
+
+        let mut state = Registry::default();
+        state.accounts.push(new_profile(None, identity("original")).unwrap());
+        assert!(matches!(observed_profile(&state, Client::Antigravity, None, identity("new"), json!(1234)),
+            Ok(current::Observed::Visible { label, .. }) if label == "new@example.invalid"));
+        assert!(matches!(observed_profile(&state, Client::GrokBot, None, identity("new"), Value::Null),
+            Ok(current::Observed::Candidate { .. })), "native saved accounts are distinct for Grok Bot");
+        assert!(grok_visible_current(true, |_| Err("未安装 Grok Build".into())).is_err(), "legacy Cursor is not a Grok Build account observation");
+        for build in [true, false] {
+            assert!(matches!(grok_visible_current(build, |requested| {
+                assert_eq!(requested, build);
+                Ok(crate::platforms::grok::NativeLoginObservation {
+                    label: "native@example.invalid".into(), quota: json!({"status":"unavailable"})
+                })
+            }), Ok(current::Observed::VisibleQuota { label, quota, .. }) if label == "native@example.invalid" && quota["status"] == "unavailable"));
+        }
+    }
+
+    #[test]
+    fn client_account_phone_native_quota_rechecks_pairing_revision_and_never_registers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path().into());
+        let calls = std::cell::Cell::new(0);
+        let observation = |_build: bool| {
+            calls.set(calls.get() + 1);
+            Ok(crate::platforms::grok::NativeLoginObservation {
+                label: "native@example.invalid".into(),
+                quota: json!({"status":"observed","windows":[{"label":"共享周额度","remainingPercent":42.0}]}),
+            })
+        };
+        for client in [Client::Grok, Client::Cursor] {
+            let request = json!({"action":"readCurrentQuota","clientId":client.id(),"revision":0});
+            let result = read_current_grok_quota(store.dir(), client, &request, &|| Ok(()), observation).unwrap();
+            assert_eq!(result["clientId"], client.id());
+            assert_eq!(result["status"], "observedOnly");
+            assert_eq!(result["currentQuota"]["windows"][0]["remainingPercent"], 42.0);
+            assert!(result.get("candidateId").is_none());
+            let state: Registry = read_registry(store.dir(), client).unwrap();
+            assert!(state.accounts.is_empty());
+            assert!(state.active_id.is_none());
+            assert_eq!(state.revision, 0);
+            // Revocation before probe must not invoke it; revocation after
+            // it must never return the account label or quota to old pairing.
+            let before_calls = calls.get();
+            assert!(read_current_grok_quota(store.dir(), client, &request, &|| Err::<(), _>("revoked".into()), observation).is_err());
+            assert_eq!(calls.get(), before_calls);
+            let auth = std::cell::Cell::new(true);
+            assert!(read_current_grok_quota(store.dir(), client, &request,
+                &|| if auth.get() { Ok(()) } else { Err("revoked".into()) }, |build| {auth.set(false);observation(build)}).is_err());
+            assert_eq!(calls.get(), before_calls + 1);
+            let stale = json!({"action":"readCurrentQuota","clientId":client.id(),"revision":1});
+            assert!(read_current_grok_quota(store.dir(), client, &stale, &|| Ok(()), |_| panic!("stale request cannot probe")).is_err());
+            let malicious = json!({"action":"readCurrentQuota","clientId":client.id(),"revision":0,"path":"/fixture"});
+            assert!(read_current_grok_quota(store.dir(), client, &malicious, &|| Ok(()), |_| panic!("invalid request cannot probe")).is_err());
+            let unavailable = read_current_grok_quota(store.dir(), client, &request, &|| Ok(()),
+                |_| Err("logged out".into())).unwrap();
+            assert_eq!(unavailable["status"], "unavailable");
+            assert!(unavailable.get("currentQuota").is_none());
+            assert!(unavailable.get("label").is_none());
+            let wrong_client = json!({"action":"readCurrentQuota","clientId":"claude","revision":0});
+            assert!(read_current_grok_quota(store.dir(), client, &wrong_client, &|| Ok(()),
+                |_| panic!("mismatched provider cannot probe")).is_err());
+            // A concurrent registry write invalidates the in-flight display.
+            assert!(read_current_grok_quota(store.dir(), client, &request, &|| Ok(()), |build| {
+                let mut state: Registry = read_registry(store.dir(), client)?;
+                state.revision = 1;
+                write_registry(store.dir(), client, &state)?;
+                observation(build)
+            }).is_err());
+        }
+        assert!(read_current_grok_quota(store.dir(), Client::Kiro, &json!({"action":"readCurrentQuota","clientId":"kiro","revision":0}),
+            &|| Ok(()), |_| panic!("unsupported client cannot probe")).is_err());
+    }
+
+    #[test]
+    fn client_account_native_grok_quota_is_visible_without_registration_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path().into());
+        for client in [Client::Grok, Client::Cursor] {
+            let build = client == Client::Cursor;
+            let call = |action: &str| current::handle(
+                store.dir(), client, &json!({"action":action,"revision":0,"candidateId":"invented"}),
+                true, &|| Ok(()), || read_registry::<Registry>(store.dir(), client),
+                |_| grok_visible_current(build, |_| Ok(crate::platforms::grok::NativeLoginObservation {
+                    label: "native@example.invalid".into(),
+                    quota: json!({"status":"observed","windows":[{"label":"共享周额度","remainingPercent":42.0}]}),
+                })),
+            );
+            let result = call("detectCurrent").unwrap();
+            assert_eq!(result["status"], "observedOnly");
+            assert_eq!(result["label"], "native@example.invalid");
+            assert_eq!(result["currentQuota"]["windows"][0]["remainingPercent"], 42.0);
+            assert!(result.get("candidateId").is_none());
+            assert!(call("registerCurrent").is_err());
+            let state: Registry = read_registry(store.dir(), client).unwrap();
+            assert!(state.accounts.is_empty());
+            assert!(state.active_id.is_none());
+            assert_eq!(state.revision, 0);
+        }
     }
 
     #[test]
@@ -713,7 +1159,7 @@ mod tests {
         assert_eq!(list().accounts.len(), 1);
 
         let removed = json!({"action":"remove","id":added["currentId"],"revision":1});
-        handle(&store, client, &removed, true, &|| Ok(())).unwrap();
+        handle(&store, client, &removed, true, &|| Ok(()), &|_| false).unwrap();
         let ticket = call(detect(), true).unwrap();
         assert_eq!(ticket["status"], "ignored");
         assert!(call(add(&ticket, false), true).is_err());
@@ -737,6 +1183,23 @@ mod tests {
         assert_eq!(saved.retry_at, Some(i64::MAX));
         assert_eq!(saved.note, NO_BACKUP);
         assert_eq!(saved.accounts[1].identity.key, "C");
+
+        // Removing the active account from a paired phone clears the default,
+        // disables automatic switching when fewer than two accounts remain,
+        // and clears the stale exhaustion retry timer.
+        let cleared = handle(
+            &store,
+            client,
+            &json!({"action":"remove","id":active.unwrap(),"revision":saved.revision}),
+            false,
+            &|| Ok(()),
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(cleared["activeId"], Value::Null);
+        assert_eq!(cleared["automatic"], false);
+        assert_eq!(cleared["retryAt"], Value::Null);
+        assert_eq!(cleared["accounts"].as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -778,6 +1241,7 @@ mod tests {
                 &request,
                 desktop,
                 &|| Ok(()),
+                &|_| false,
                 Some(&test_adapter),
             )
         };
@@ -788,7 +1252,7 @@ mod tests {
         let view = handle(Client::Grok, register("A", 0), true).unwrap();
         let chosen = view["accounts"][0]["id"].clone();
         assert_eq!(view["activeId"], Value::Null);
-        assert_eq!(view["accounts"][0], json!({"id":chosen,"label":"A"}));
+        assert_eq!(view["accounts"][0], json!({"id":chosen,"label":"A","boundSessions":{"live":0,"deleted":0}}));
         let view = handle(Client::Grok, register("wrong", 1), true).unwrap();
         let select = |id: &Value, revision| json!({"action":"select","id":id,"revision":revision});
         assert!(handle(Client::Grok, select(&view["accounts"][1]["id"], 2), false).is_err());
@@ -815,5 +1279,90 @@ mod tests {
         );
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn managed_remove_unbinds_only_matching_client_sessions_and_blocks_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path().into());
+        let shared_id = "shared-profile-id";
+        for client in [Client::Antigravity, Client::Grok] {
+            let mut state = Registry {
+                revision: 1,
+                active_id: Some(shared_id.into()),
+                accounts: vec![Profile {
+                    id: shared_id.into(),
+                    directory: None,
+                    identity: Identity {
+                        key: format!("{}-key", client.id()),
+                        label: client.label().into(),
+                    },
+                }],
+                ..Registry::default()
+            };
+            state.save(store.dir(), client).unwrap();
+        }
+        store
+            .op_seed_empty_session("antigravity-live", |row| {
+                row.extra.insert(SESSION_ACCOUNT.into(), json!(shared_id));
+                row.extra.insert(SESSION_CWD.into(), json!("/tmp/ag"));
+            })
+            .unwrap();
+        store
+            .op_seed_empty_session("antigravity-trash", |row| {
+                row.extra.insert(SESSION_ACCOUNT.into(), json!(shared_id));
+            })
+            .unwrap();
+        assert!(store.op_delete_session("antigravity-trash").unwrap());
+        store
+            .op_seed_empty_session("grok-other-client", |row| {
+                row.extra.insert(SESSION_ACCOUNT.into(), json!(shared_id));
+            })
+            .unwrap();
+
+        let ag_list = handle(&store, Client::Antigravity, &json!({"action":"list"}), true, &|| Ok(()), &|_| false).unwrap();
+        assert_eq!(ag_list["accounts"][0]["boundSessions"], json!({"live":1,"deleted":1}));
+        let rev = ag_list["revision"].as_u64().unwrap();
+
+        let unconfirmed = handle(
+            &store,
+            Client::Antigravity,
+            &json!({"action":"remove","id":shared_id,"revision":rev}),
+            true,
+            &|| Ok(()),
+            &|_| false,
+        );
+        assert!(unconfirmed.unwrap_err().contains("绑定"));
+
+        let running = handle(
+            &store,
+            Client::Antigravity,
+            &json!({"action":"remove","id":shared_id,"revision":rev,"confirmUnbind":true,"expectedLive":1,"expectedDeleted":1}),
+            true,
+            &|| Ok(()),
+            &|id| id == "antigravity-live",
+        );
+        assert!(running.unwrap_err().contains("正在执行"));
+
+        let removed = handle(
+            &store,
+            Client::Antigravity,
+            &json!({"action":"remove","id":shared_id,"revision":rev,"confirmUnbind":true,"expectedLive":1,"expectedDeleted":1}),
+            true,
+            &|| Ok(()),
+            &|_| false,
+        )
+        .unwrap();
+        assert!(removed["accounts"].as_array().unwrap().is_empty());
+        assert_eq!(removed["activeId"], Value::Null);
+        store.read(|data| {
+            let ag = data.sessions.sessions.iter().find(|r| r.id == "antigravity-live").unwrap();
+            assert!(!ag.extra.contains_key(SESSION_ACCOUNT));
+            assert_eq!(ag.extra.get(SESSION_CWD), Some(&json!("/tmp/ag")));
+            let trashed = data.sessions.deleted_sessions.iter().find(|r| r.session.id == "antigravity-trash").unwrap();
+            assert!(!trashed.session.extra.contains_key(SESSION_ACCOUNT));
+            let grok = data.sessions.sessions.iter().find(|r| r.id == "grok-other-client").unwrap();
+            assert_eq!(grok.extra.get(SESSION_ACCOUNT), Some(&json!(shared_id)));
+        });
     }
 }

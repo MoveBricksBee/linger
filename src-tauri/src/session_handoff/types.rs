@@ -420,12 +420,21 @@ pub struct HandoffRecord {
     pub phase: HandoffPhase,
     pub delivery_format: DeliveryFormat,
     pub delivery_id: String,
+    /// Only an explicit retry after checking the destination may replace a
+    /// receipt with an uncertain outcome. Busy retries keep the same ID.
+    #[serde(default)]
+    pub chunk_retry: u32,
+    /// First revision of this uninterrupted wait, reset on actual progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_since_revision: Option<u64>,
     pub summary_delivery_id: Option<String>,
     pub export_dir: Option<String>,
     pub archive_path: Option<String>,
     pub archive_sha256: Option<String>,
     pub summary_path: Option<String>,
     pub summary_placeholder_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_summary: Option<String>,
     pub summary_via_file: bool,
     pub transcript_source: Option<String>,
     pub transcript_segment_count: usize,
@@ -433,6 +442,8 @@ pub struct HandoffRecord {
     pub chunks: Vec<String>,
     pub chunk_index: usize,
     pub source_baseline_messages: usize,
+    #[serde(default)]
+    pub summary_min_signal: u64,
     pub summary_requested_at: Option<i64>,
     pub source_closed: bool,
     pub error: Option<String>,
@@ -444,11 +455,30 @@ pub struct HandoffRecord {
 
 impl HandoffRecord {
     pub fn current_delivery_id(&self) -> String {
-        if self.chunks.len() <= 1 || self.chunk_index == 0 {
+        let id = if self.chunks.len() <= 1 || self.chunk_index == 0 {
             self.delivery_id.clone()
         } else {
             format!("{}:part:{}", self.delivery_id, self.chunk_index + 1)
+        };
+        if self.chunk_retry > 0 {
+            format!("{id}:retry:{}", self.chunk_retry)
+        } else {
+            id
         }
+    }
+
+    pub fn advance_chunk(&mut self) {
+        self.chunk_index += 1;
+        self.chunk_retry = 0;
+        self.waiting_since_revision = None;
+        self.phase = HandoffPhase::WaitingTarget;
+        self.error = None;
+    }
+
+    pub fn is_queued(&self) -> bool {
+        self.phase == HandoffPhase::WaitingTarget
+            || (self.phase == HandoffPhase::SummaryRequested
+                && self.error.as_deref().is_some_and(|e| e.starts_with("pending_summary_send:")))
     }
 
     pub fn current_chunk(&self) -> Option<&str> {

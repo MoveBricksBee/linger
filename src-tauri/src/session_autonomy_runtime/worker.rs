@@ -110,8 +110,10 @@ pub fn schedule(app: &AppHandle) {
                                 .remove(&id);
                             return;
                         }
-                        let retry =
-                            native::delivery_unknown(&error) || retryable_host_error(&error);
+                        let has_unsettled = has_unsettled_intents(&state, &id).unwrap_or(true);
+                        let retry = waiting_quota_retryable(&g, has_unsettled, &error)
+                            || native::delivery_unknown(&error)
+                            || retryable_host_error(&error);
                         if !retry {
                             let _ = state.with_repo(|r| {
                                 r.require_attention(&id, g.generation, &format!("需核对：{error}"))
@@ -138,7 +140,10 @@ pub fn schedule(app: &AppHandle) {
                                         )
                                     })
                                 });
-                        s.message = if waiting_for_owner {
+                        let keep_waiting_quota = g.phase == Phase::WaitingQuota && !has_unsettled;
+                        s.message = if keep_waiting_quota {
+                            format!("等待额度刷新，暂无法核实或连接后台，将自动重试：{error}")
+                        } else if waiting_for_owner {
                             "原会话后台暂不可用，将自动重连。本次未发送。".into()
                         } else {
                             format!("连接或投递暂不可确认，保留原意图自动核对：{error}")
@@ -149,11 +154,7 @@ pub fn schedule(app: &AppHandle) {
                             let _ = phase(
                                 &state,
                                 &g,
-                                if waiting_for_owner {
-                                    Phase::Attaching
-                                } else {
-                                    Phase::Reconciling
-                                },
+                                next_phase_after_retry(g.phase, has_unsettled, waiting_for_owner),
                             );
                         }
                         crate::bridge::request_state_push();
@@ -396,16 +397,40 @@ fn tick(app: &AppHandle, id: &str, generation: u64) -> Result<()> {
     }
     if s.wait_for_manual_turn && (wait.is_replying(&b.session_id) || wait.has_pending_for_session(&b.session_id) ||
         native::is_generating(&b.session_id)) {
+        s.queue_ticket = 0;
         return note(&state,&g,&mut s,"正在等待人工回合结束",None);
     }
     verify_artifacts(&state.directory, &b.artifacts)?;
-    if (g.phase == Phase::WaitingQuota || (g.phase == Phase::Attaching && s.last_dispatch_at_ms==0)
-        || !visible_account(&g, chatgpt_owner(&crate::quota::chatgpt_cached())))
-        && !s.native_active && s.owner_token.is_empty() {
+    let goal_image_refs: Vec<ArtifactRef> = state
+        .with_repo(|r| r.goal_images(id))?
+        .into_iter()
+        .map(|img| img.to_artifact_ref())
+        .collect();
+    if !goal_image_refs.is_empty() {
+        verify_artifacts(&state.directory, &goal_image_refs)?;
+    }
+    let waiting_quota_idle = g.phase == Phase::WaitingQuota
+        && !s.native_active
+        && !has_unsettled_intents(&state, id)?;
+    if waiting_quota_idle {
+        clear_stale_owner_token(&state, &g, &mut s)?;
+    }
+    if waiting_quota_idle
+        || ((g.phase == Phase::Attaching && s.last_dispatch_at_ms == 0)
+            || !visible_account(&g, chatgpt_owner(&crate::quota::chatgpt_cached())))
+            && !s.native_active
+            && s.owner_token.is_empty()
+    {
         if !quota(&state, &g, &mut s)? {
+            if !s.owner_token.is_empty() {
+                release_idle_quota(app, &g, &b, &mut s)?;
+            }
             return Ok(());
         }
-        if g.phase==Phase::WaitingQuota {g = phase(&state, &g, Phase::Attaching)?;}
+        if g.phase == Phase::WaitingQuota {
+            save(&state, &g, &s)?;
+            g = phase(&state, &g, Phase::Attaching)?;
+        }
     }
     if !cursor_bound(&b) && g.awaits_native_thread(&b.session_id) {
         if wait.is_replying(&b.session_id) || wait.has_pending_for_session(&b.session_id) || native::is_generating(&b.session_id) {
@@ -460,7 +485,7 @@ fn tick(app: &AppHandle, id: &str, generation: u64) -> Result<()> {
             state.with_repo(|r| r.bind(id, g.generation, &b))?;
         } else {
         // Inspect before changing transport, resume options or original owner settings.
-        let read = native::inspect_session_permissions(&store, &wait, &b.session_id)?;
+        let read = native::inspect_session_permissions(&store, &b.session_id, Some(g.owner()))?;
         if read["threadId"] != g.thread_id {
             return Err("原线程只读身份核对失败".into());
         }
@@ -495,7 +520,6 @@ fn tick(app: &AppHandle, id: &str, generation: u64) -> Result<()> {
         s.manual_preparation="在原会话确认当前项目可读、目标允许的修改可执行，并记录你会如何核对最终交付。".into();
         return note(&state,&g,&mut s,"当前会话需要人工核对执行条件",Some(Phase::NeedsInput));
     }
-    let _ = crate::workflows::runtime::restore_writer_admission(app);
     let _ = crate::dev_teams::window_lease::reconcile_common(
         crate::platforms::chatgpt_desktop::cdp_port(),
     );
@@ -519,7 +543,8 @@ fn tick(app: &AppHandle, id: &str, generation: u64) -> Result<()> {
         Err(error) if error == "autonomy_stale_owner" => return Ok(()),
         Err(error) if error == "autonomy_resource_busy" => {
             let next = (g.phase != Phase::Verifying).then_some(Phase::WaitingResource);
-            return note(&state, &g, &mut s, "等待项目或团队/工作流释放共同资源", next);
+            let message = resource_wait_message(app, &state, id, &base, &b.workspace);
+            return note(&state, &g, &mut s, &message, next);
         }
         result => result?,
     };
@@ -599,6 +624,7 @@ fn tick(app: &AppHandle, id: &str, generation: u64) -> Result<()> {
     s.native_active = proof["active"] == true;
     if s.wait_for_manual_turn {
         if s.native_active || !proof["decision"].is_null() {
+            s.queue_ticket = 0;
             return note(&state,&g,&mut s,"正在等待人工回合结束",None);
         }
         s.wait_for_manual_turn=false;
@@ -712,6 +738,7 @@ fn tick(app: &AppHandle, id: &str, generation: u64) -> Result<()> {
     }
     if proof["active"] == true {
         if !s.bootstrap_sent && wait.pending_request_ids(&b.session_id).is_empty() {
+            s.queue_ticket = 0;
             return note(&state,&g,&mut s,"正在等待原会话的人工回合结束",None);
         }
         if s.finalize_sent {
@@ -1020,12 +1047,13 @@ fn tick(app: &AppHandle, id: &str, generation: u64) -> Result<()> {
             // is recovery, never a replay of an unknown delivery or a no-report prompt.
             s.recovered_failure_turn = s.last_turn_id.clone();
             s.bootstrap_sent = false;
+            s.quota_status = "exhausted".into();
             s.message = "原生回合遇到额度或可恢复服务错误，保留原需求等待真实额度后续跑".into();
             let delay = retry_delay_ms(s.quota_attempt, None, now() as u64);
             s.quota_attempt = s.quota_attempt.saturating_add(1);
             s.next_wake_at_ms = now() + delay as i64;
             save(&state, &g, &s)?;
-            phase(&state, &g, Phase::WaitingQuota)?;
+            g = phase(&state, &g, Phase::WaitingQuota)?;
             {
                 let mut gate = state.recovery.lock().map_err(|_| "autonomy_gate_lock")?;
                 if gate.goal_id == g.id && gate.generation == g.generation {
@@ -1272,6 +1300,7 @@ fn deliver_native(
     wait: &WaitState,
     b: &Binding,
     text: String,
+    images: Vec<Value>,
     delivery: &str,
 ) -> Result<Value> {
     let _internal = InternalGuard::enter();
@@ -1285,10 +1314,10 @@ fn deliver_native(
             &bridge,
             &b.session_id,
             text,
-            vec![],
+            images,
         );
     }
-    native::submit_with_delivery(store, wait, &b.session_id, text, vec![], Some(delivery))
+    native::submit_with_delivery(store, wait, &b.session_id, text, images, Some(delivery))
 }
 fn quota(state: &Runtime, g: &Goal, s: &mut ExecutionState) -> Result<bool> {
     if cursor_quota_allows(&g.account_id) {
@@ -1332,7 +1361,7 @@ fn quota(state: &Runtime, g: &Goal, s: &mut ExecutionState) -> Result<bool> {
             state
                 .with_repo(|r| r.set_global("recovery", &serde_json::to_value(&*gate).unwrap()))?;
             if !s.owner_token.is_empty() {
-                state.with_repo(|r| r.release_model_slots(&g.id, &s.owner_token))?;
+                release_model_slots_if_claimed(&state, g, s)?;
             }
             Ok(false)
         }
@@ -1368,7 +1397,8 @@ fn recovery_available(state: &Runtime, gate: &mut RecoveryGate, g: &Goal) -> Res
             || v.mode != Mode::Unattended
             || matches!(
                 v.phase,
-                Phase::NeedsInput
+                Phase::WaitingQuota
+                    | Phase::NeedsInput
                     | Phase::AwaitingAcceptance
                     | Phase::BudgetExhausted
                     | Phase::Completed
@@ -1381,6 +1411,63 @@ fn recovery_available(state: &Runtime, gate: &mut RecoveryGate, g: &Goal) -> Res
     }
     Ok(false)
 }
+fn has_unsettled_intents(state: &Runtime, id: &str) -> Result<bool> {
+    Ok(state
+        .with_repo(|r| r.intents_for(id))?
+        .iter()
+        .any(|i| {
+            matches!(
+                i.state,
+                DeliveryState::Sending | DeliveryState::Unknown | DeliveryState::Accepted
+            )
+        }))
+}
+fn waiting_quota_retryable(goal: &Goal, has_unsettled: bool, error: &str) -> bool {
+    goal.phase == Phase::WaitingQuota
+        && !has_unsettled
+        && matches!(
+            error,
+            "额度缓存不可用" | "autonomy_gate_lock" | "原生所有者锁不可用"
+        )
+}
+fn next_phase_after_retry(current: Phase, has_unsettled: bool, waiting_for_owner: bool) -> Phase {
+    if current == Phase::WaitingQuota && !has_unsettled {
+        Phase::WaitingQuota
+    } else if waiting_for_owner {
+        Phase::Attaching
+    } else {
+        Phase::Reconciling
+    }
+}
+fn clear_stale_owner_token(state: &Runtime, g: &Goal, s: &mut ExecutionState) -> Result<bool> {
+    if s.owner_token.is_empty() {
+        return Ok(false);
+    }
+    let claim = state.with_repo(|r| r.claim_token(&g.id))?;
+    if claim.is_none() {
+        s.owner_token.clear();
+        save(state, g, s)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+fn release_model_slots_if_claimed(state: &Runtime, g: &Goal, s: &mut ExecutionState) -> Result<bool> {
+    if s.owner_token.is_empty() {
+        return Ok(false);
+    }
+    match state.with_repo(|r| r.claim_token(&g.id))? {
+        Some((token, generation)) if token == s.owner_token && generation == g.generation => {
+            state.with_repo(|r| r.release_model_slots(&g.id, &s.owner_token))?;
+            Ok(true)
+        }
+        None => {
+            s.owner_token.clear();
+            save(state, g, s)?;
+            Ok(false)
+        }
+        Some(_) => Ok(false),
+    }
+}
 fn release_idle_quota(
     app: &AppHandle,
     g: &Goal,
@@ -1388,10 +1475,9 @@ fn release_idle_quota(
     s: &mut ExecutionState,
 ) -> Result<()> {
     let state = runtime(app);
-    if s.owner_token.is_empty() {
+    if !release_model_slots_if_claimed(&state, g, s)? {
         return Ok(());
     }
-    state.with_repo(|r| r.release_model_slots(&g.id, &s.owner_token))?;
     if !s.native_active
         && !state.with_repo(|r| r.intents_for(&g.id))?.iter().any(|i| {
             matches!(
@@ -1403,15 +1489,22 @@ fn release_idle_quota(
             )
         })
     {
-        let proof = quiesce_bound(
+        match quiesce_bound(
             &app.state::<Store>(),
             &app.state::<WaitState>(),
             b,
-        )?;
-        if proof["writersSettled"] == true {
-            state.with_repo(|r| r.release_current(&g.id, &s.owner_token, g.generation, true))?;
-            s.owner_token.clear();
-            save(&state, g, s)?;
+        ) {
+            Ok(proof) if proof["writersSettled"] == true => {
+                state.with_repo(|r| r.release_current(&g.id, &s.owner_token, g.generation, true))?;
+                s.owner_token.clear();
+                save(&state, g, s)?;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                // Keep WaitingQuota and the unproven claim intact; the next
+                // wake tick will re-check quota and retry writer settlement.
+                eprintln!("[autonomy] release_idle_quota deferred goal={}: {error}", g.id);
+            }
         }
     }
     Ok(())
@@ -1473,18 +1566,41 @@ fn dispatch(
     }
     let mut gate = state.recovery.lock().map_err(|_| "autonomy_gate_lock")?;
     if !recovery_available(&state, &mut gate, g)? {
+        s.queue_ticket = 0;
         return note(&state, g, s, "等待首个恢复任务出现新的真实模型活动", None);
+    }
+    if state.with_repo(|r| r.has_git_operation_on(Path::new(&b.workspace)))? {
+        s.queue_ticket = 0;
+        return note(&state, g, s, "等待当前项目的 Git 操作完成", Some(Phase::WaitingResource));
     }
     if !admit_model_slot(&state, g, b, s, "按FIFO等待模型并发槽位")? {
         return Ok(());
     }
     let retry_missing_report = s.bootstrap_sent && request.is_none();
+    let goal_images = if report.is_none() && !retry_missing_report {
+        state.with_repo(|r| r.goal_images(&g.id))?
+    } else {
+        Vec::new()
+    };
     let staged = if report.is_none() && !retry_missing_report {stage_artifacts(
         Path::new(&b.workspace),
         &g.id,
         &state.directory,
         &b.artifacts,
     )?}else{Vec::new()};
+    let staged_images = if !goal_images.is_empty() {
+        let refs: Vec<ArtifactRef> = goal_images.iter().map(GoalImage::to_artifact_ref).collect();
+        stage_artifacts(Path::new(&b.workspace), &g.id, &state.directory, &refs)?
+    } else {
+        Vec::new()
+    };
+    let selected_images = select_dispatch_images(&goal_images);
+    let selected_image_ids: Vec<String> = selected_images.iter().map(|img| img.id.clone()).collect();
+    let dispatch_images = if !selected_images.is_empty() {
+        load_goal_image_payloads(&state.directory, &selected_images)?
+    } else {
+        Vec::new()
+    };
     let preparing = state.with_repo(|r| r.needs_acceptance_plan(&g.id))?;
     let mut control_text = if let Some(report) = &report {
         format!("继续步骤 {}。剩余 {} 轮。", report.step_id, g.max_rounds.saturating_sub(g.rounds_used))
@@ -1494,6 +1610,14 @@ fn dispatch(
         let mut prompt = format!("[Linger 主机托管初始化 protocol v1]\n需求：{}\n逻辑goalId={}，requirementRevision={}，generation={}。沿用本会话、项目、权限、模型和付费档位。每步调用 linger.wait_for_user_input(sessionId={})，按工具 schema 提交 executionReport：常规报告用 v1，reportId 唯一、stepId 稳定，附实际进展和证据。续等复用原报告，按 controller 指令继续，finalize 时结束回合。", g.requirement, g.id, g.requirement_revision, g.generation, b.session_id);
         if !staged.is_empty() {
             prompt.push_str(&format!("\n本地输入（不提交或上传 .linger-inputs）：{}", serde_json::to_string(&staged).map_err(|e| e.to_string())?));
+        }
+        if !staged_images.is_empty() {
+            prompt.push_str(&format!(
+                "\n目标图片（共 {} 张，已随当前消息附带 {} 张；本地 .linger-inputs 文件路径，不提交或上传）：{}",
+                goal_images.len(),
+                selected_images.len(),
+                serde_json::to_string(&staged_images).map_err(|e| e.to_string())?
+            ));
         }
         if !b.checks.is_empty() && !preparing {
             let commands: Vec<_> = b.checks.iter().map(|c| (&c.name, &c.argv)).collect();
@@ -1539,7 +1663,10 @@ fn dispatch(
     } else {
         "native"
     };
-    let payload = json!({"kind":kind,"text":control_text,"request":request,"reportId":report.as_ref().map(|r|&r.report_id),"missingReportPrompt":retry_missing_report});
+    let mut payload = json!({"kind":kind,"text":control_text,"request":request,"reportId":report.as_ref().map(|r|&r.report_id),"missingReportPrompt":retry_missing_report});
+    if !selected_image_ids.is_empty() {
+        payload["imageIds"] = json!(selected_image_ids);
+    }
     let delivery = format!("autonomy:{}", crate::store::gen_id("step"));
     let intent = state.with_repo(|r| {
         r.prepare(
@@ -1579,7 +1706,7 @@ fn dispatch(
         })()
     } else {
         let _internal = InternalGuard::enter();
-        deliver_native(app, &store, &wait, b, control_text, &delivery)
+        deliver_native(app, &store, &wait, b, control_text, dispatch_images, &delivery)
     };
     match result {
         Ok(v) if v == true => {
@@ -1691,6 +1818,35 @@ fn prepare_node_guard(state:&Runtime,draft:&AcceptanceCheck,executable:&Path)->R
     if file_hash(&runner)?!=hash || !runner.canonicalize().map_err(|e|e.to_string())?.starts_with(directory.canonicalize().map_err(|e|e.to_string())?){return Err("autonomy_host_verifier_changed".into());}
     Ok(NodeTestGuard{runner_path:runner.to_string_lossy().into_owned(),runner_sha256:hash,test_file:test_file.clone()})
 }
+fn start_verification(
+    state: &Runtime,
+    g: &Goal,
+    workspace: &Path,
+    s: &mut ExecutionState,
+    preparing: bool,
+) -> Result<Option<PathBuf>> {
+    // Git claims cover the project. A pending log path is neither the project
+    // nor evidence that a verifier has started.
+    if state.with_repo(|r| r.has_git_operation_on(workspace))? {
+        return Ok(None);
+    }
+    let parent = state.directory.join("session-autonomy-checks").join(&g.id);
+    std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+    let dir = parent.join(crate::store::gen_id("check"));
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    s.verification_directory = dir.to_string_lossy().into_owned();
+    s.message = if preparing {
+        "验收准备：原回合及写入已收束，正在验证检查器基线"
+    } else {
+        "原回合及写入已收束，执行固定的主机验收"
+    }.into();
+    s.last_accounted_at_ms = now();
+    save(state, g, s)?;
+    state.active_clocks.lock().map_err(|_| "autonomy_clock_lock")?
+        .insert(g.id.clone(), Instant::now());
+    Ok(Some(dir))
+}
+
 fn verify(app: &AppHandle, g: &Goal, b: &Binding, s: &mut ExecutionState) -> Result<()> {
     let state = runtime(app);
     // A crashed verifier must be proven stopped before preparing another plan.
@@ -1721,18 +1877,14 @@ fn verify(app: &AppHandle, g: &Goal, b: &Binding, s: &mut ExecutionState) -> Res
             Err(error)=>return repair_preparation(&state,g,s,&error),
         }
     }
-    let dir = state
-        .directory
-        .join("session-autonomy-checks")
-        .join(&g.id)
-        .join(crate::store::gen_id("check"));
-    s.verification_directory = dir.to_string_lossy().into_owned();
-    s.message = if preparing{"验收准备：原回合及写入已收束，正在验证检查器基线"}else{"原回合及写入已收束，执行固定的主机验收"}.into();
-    save(&state, g, s)?;
     let remaining = g.max_active_ms.saturating_sub(g.active_ms);
     if remaining == 0 {
         return budget_stop(app, g, s, b);
     }
+    let Some(dir) = start_verification(&state, g, Path::new(&b.workspace), s, preparing)? else {
+        s.last_accounted_at_ms = 0;
+        return note(&state, g, s, "等待当前项目的 Git 操作完成后继续验收", None);
+    };
     let mut bounded = prepared.clone();
     // Baseline checks run against source before implementation; declared final
     // outputs may not exist yet. The activated binding retains those outputs.
@@ -1745,13 +1897,6 @@ fn verify(app: &AppHandle, g: &Goal, b: &Binding, s: &mut ExecutionState) -> Res
     let goal_id = g.id.clone();
     let resource_token = s.owner_token.clone();
     let mut live_goal = g.clone();
-    state
-        .active_clocks
-        .lock()
-        .map_err(|_| "autonomy_clock_lock")?
-        .insert(goal_id.clone(), Instant::now());
-    s.last_accounted_at_ms = now();
-    save(&state, g, s)?;
     let mut last_observation = Instant::now();
     let result = verify_checks_with_hooks(
         &bounded,
@@ -1975,8 +2120,13 @@ fn replay_prepared(
     };
     let g = &current;
     if i.work_round {
+        if state.with_repo(|r| r.has_git_operation_on(Path::new(&b.workspace)))? {
+            s.queue_ticket = 0;
+            return note(&state, g, s, "等待当前项目的 Git 操作完成", Some(Phase::WaitingResource));
+        }
         let mut gate = state.recovery.lock().map_err(|_| "autonomy_gate_lock")?;
         if !recovery_available(&state, &mut gate, g)? {
+            s.queue_ticket = 0;
             return note(&state, g, s, "等待恢复试运行的真实模型进展", None);
         }
         if gate.goal_id.is_empty() {
@@ -1993,6 +2143,8 @@ fn replay_prepared(
                 .with_repo(|r| r.set_global("recovery", &serde_json::to_value(&*gate).unwrap()))?;
         }
         drop(gate);
+        // Clear any pre-crash slot before re-admitting (supports nonzero slots and lowered concurrency).
+        let _ = state.with_repo(|r| r.release_model_slots(&g.id, &s.owner_token));
         if !admit_model_slot(&state, g, b, s, "按FIFO等待可恢复意图的模型槽位")? {
             return Ok(());
         }
@@ -2003,6 +2155,30 @@ fn replay_prepared(
         &state.directory,
         &b.artifacts,
     )?;
+    let goal_images = state.with_repo(|r| r.goal_images(&g.id))?;
+    if !goal_images.is_empty() {
+        let refs: Vec<ArtifactRef> = goal_images.iter().map(GoalImage::to_artifact_ref).collect();
+        stage_artifacts(Path::new(&b.workspace), &g.id, &state.directory, &refs)?;
+    }
+    let replay_images = if kind == "native" {
+        if let Some(ids) = payload["imageIds"].as_array().filter(|arr| !arr.is_empty()) {
+            let mut chosen = Vec::with_capacity(ids.len());
+            for id_value in ids {
+                let target_id = id_value.as_str().ok_or("autonomy_payload_invalid")?;
+                let found = goal_images
+                    .iter()
+                    .find(|img| img.id == target_id)
+                    .cloned()
+                    .ok_or("autonomy_image_not_found")?;
+                chosen.push(found);
+            }
+            load_goal_image_payloads(&state.directory, &chosen)?
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     if kind == "finalize" {
         s.finalize_delivery_id = i.delivery_id.clone();
     }
@@ -2023,6 +2199,7 @@ fn replay_prepared(
                 .as_str()
                 .ok_or("autonomy_payload_invalid")?
                 .into(),
+            replay_images,
             &i.delivery_id,
         )
     } else {
@@ -2110,15 +2287,72 @@ fn replay_prepared(
     Ok(())
 }
 
+fn resource_wait_message(
+    _app: &AppHandle,
+    state: &Runtime,
+    goal_id: &str,
+    base: &[Resource],
+    _workspace: &str,
+) -> String {
+    let Ok(blockers) = state.with_repo(|r| r.blocking_owners(goal_id, base)) else {
+        return "等待项目资源释放".into();
+    };
+    let Some(owner) = blockers.first() else {
+        return "等待项目资源释放".into();
+    };
+    let suffix = if blockers.len() > 1 {
+        format!("（另有 {} 项资源占用）", blockers.len() - 1)
+    } else {
+        String::new()
+    };
+    let primary = if owner.starts_with("git:") {
+        "等待当前项目的 Git 操作完成".into()
+    } else if let Ok((other_goal, other_binding)) =
+        state.with_repo(|r| Ok((r.get(owner)?, r.binding(owner)?)))
+    {
+        let label = other_binding
+            .as_ref()
+            .and_then(|binding| {
+                _app.state::<Store>().read(|d| {
+                    d.sessions
+                        .sessions
+                        .iter()
+                        .find(|row| row.id == binding.session_id)
+                        .and_then(|row| {
+                            let t = row.title.trim();
+                            (!t.is_empty()).then(|| t.to_string())
+                        })
+                })
+            })
+            .unwrap_or_else(|| {
+                let mut chars = other_goal.requirement.trim().chars();
+                let preview: String = chars.by_ref().take(24).collect();
+                if chars.next().is_some() {
+                    format!("{preview}…")
+                } else {
+                    preview
+                }
+            });
+        let phase = match other_goal.phase {
+            Phase::Running => "执行中",
+            Phase::Quiescing => "收尾中",
+            Phase::Verifying => "验收中",
+            Phase::Repair => "修复中",
+            Phase::NeedsInput => "需要处理",
+            Phase::WaitingQuota => "等待额度",
+            Phase::WaitingResource => "等待资源",
+            Phase::Paused => "已暂停",
+            _ => "未释放",
+        };
+        format!("等待另一个自动执行任务释放共同资源（「{label}」· {phase}）")
+    } else {
+        format!("等待项目资源释放（占用方：{owner}）")
+    };
+    format!("{primary}{suffix}")
+}
+
 fn resources(g: &Goal, b: &Binding) -> Result<Vec<Resource>> {
-    let mut all = vec![
-        Resource::directory(Path::new(&b.workspace))?,
-        Resource::Fence {
-            domain: "workspace-writers".into(),
-            shared: true,
-        },
-        Resource::named(&format!("thread:{}:{}", g.account_id, g.thread_id))?,
-    ];
+    let mut all = vec![Resource::named(&format!("thread:{}:{}", g.account_id, g.thread_id))?];
     for key in &b.shared_resources {
         all.push(Resource::named(&format!("project-shared:{key}"))?);
     }
@@ -2208,6 +2442,52 @@ mod verification_result_tests {
     use super::*;
 
     #[test]
+    fn git_wait_precedes_log_creation_and_verification_clock() -> Result<()> {
+        let profile = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let state = Runtime::open(profile.path());
+        let goal = Goal::new("verify", "account", "thread", "test")?;
+        let mut run = ExecutionState::default();
+        state.with_repo(|r| {
+            r.create("create", &goal)?;
+            r.acquire("git:pending", "token", 1, &[Resource::directory(project.path())?])
+        })?;
+        assert!(start_verification(&state, &goal, project.path(), &mut run, true)?.is_none());
+        assert!(!profile.path().join("session-autonomy-checks").exists());
+        assert!(run.verification_directory.is_empty());
+        assert_eq!(run.last_accounted_at_ms, 0);
+        assert!(state.active_clocks.lock().unwrap().is_empty());
+
+        state.with_repo(|r| r.release("git:pending", "token", true))?;
+        let dir = start_verification(&state, &goal, project.path(), &mut run, true)?.unwrap();
+        assert!(dir.is_dir());
+        let saved = state.with_repo(|r| r.runtime(&goal.id))?;
+        assert_eq!(Path::new(&saved.verification_directory), dir);
+        assert!(saved.last_accounted_at_ms > 0);
+        assert!(state.active_clocks.lock().unwrap().contains_key(&goal.id));
+        verification_drained(&saved)?;
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(verification_drained(&saved).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_verification_setup_never_publishes_a_missing_directory() -> Result<()> {
+        let profile = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let state = Runtime::open(profile.path());
+        let goal = Goal::new("verify", "account", "thread", "test")?;
+        state.with_repo(|r| r.create("create", &goal))?;
+        let mut run = ExecutionState::default();
+        std::fs::write(profile.path().join("session-autonomy-checks"), b"blocked").unwrap();
+        assert!(start_verification(&state, &goal, project.path(), &mut run, false).is_err());
+        assert!(run.verification_directory.is_empty());
+        assert!(state.with_repo(|r| r.runtime(&goal.id))?.verification_directory.is_empty());
+        assert!(state.active_clocks.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn blocked_verifier_does_not_publish_outputs_or_mask_its_reason() {
         let mut state = ExecutionState::default();
         for reason in ["check_writers_unsettled", "verifier_changed"] {
@@ -2235,5 +2515,160 @@ mod verification_result_tests {
             assert_eq!(state.result_paths, vec!["result.txt"]);
             assert_eq!(state.result_links, vec!["artifact-link"]);
         }
+    }
+}
+
+#[cfg(test)]
+mod waiting_quota_restart_tests {
+    use super::*;
+
+    #[test]
+    fn waiting_quota_survives_restart_clears_stale_token_and_preserves_phase_on_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let wake_at = now() + 45_000;
+        let goal_id = "wait-quota-restart";
+        {
+            let state = Runtime::open(directory.path());
+            state.with_repo(|repo| {
+                let goal = Goal::new(goal_id, "acct-1", "thread-1", "等到额度刷新自动执行")?;
+                repo.create("create-wq", &goal)?;
+                let goal = repo.set_mode(goal_id, goal.control_revision, Mode::Unattended)?;
+                let goal = repo.transition(goal_id, goal.generation, Phase::WaitingQuota)?;
+                let runtime = ExecutionState {
+                    quota_status: "exhausted".into(),
+                    quota_attempt: 2,
+                    next_wake_at_ms: wake_at,
+                    owner_token: "stale-claim-after-crash".into(),
+                    message: "目标已保存，等待额度".into(),
+                    ..Default::default()
+                };
+                repo.save_runtime(goal_id, goal.generation, &runtime)?;
+                let mut gate = RecoveryGate::default();
+                gate.begin(goal_id, goal.generation, "");
+                repo.set_global("recovery", &serde_json::to_value(gate).unwrap())?;
+                Ok(())
+            }).unwrap();
+        }
+
+        // Simulate full Linger client restart by reopening the DB cleanly.
+        let reopened = Runtime::open(directory.path());
+        let (goal, mut run) = reopened.with_repo(|repo| {
+            Ok((repo.get(goal_id)?, repo.runtime(goal_id)?))
+        }).unwrap();
+        assert_eq!(goal.phase, Phase::WaitingQuota);
+        assert_eq!(goal.mode, Mode::Unattended);
+        assert_eq!(run.quota_status, "exhausted");
+        assert_eq!(run.next_wake_at_ms, wake_at);
+        assert_eq!(has_unsettled_intents(&reopened, goal_id).unwrap(), false);
+
+        // A stale owner_token with no backing claim must clear instead of
+        // crashing release_model_slots and pushing WaitingQuota into NeedsInput.
+        assert!(!release_model_slots_if_claimed(&reopened, &goal, &mut run).unwrap());
+        assert!(run.owner_token.is_empty());
+        assert!(reopened.with_repo(|repo| repo.runtime(goal_id)).unwrap().owner_token.is_empty());
+
+        // Transient retry errors while idle in WaitingQuota keep WaitingQuota.
+        assert!(waiting_quota_retryable(&goal, false, "额度缓存不可用"));
+        assert!(!waiting_quota_retryable(&goal, true, "额度缓存不可用"));
+        assert_eq!(next_phase_after_retry(Phase::WaitingQuota, false, false), Phase::WaitingQuota);
+        assert_eq!(next_phase_after_retry(Phase::WaitingQuota, false, true), Phase::WaitingQuota);
+        assert_eq!(next_phase_after_retry(Phase::WaitingQuota, true, false), Phase::Reconciling);
+
+        // Recovery gate pointing at a WaitingQuota goal must not block other goals.
+        let mut gate: RecoveryGate = reopened.with_repo(|repo| {
+            Ok(repo.global("recovery")?.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
+        }).unwrap();
+        let other = Goal::new("other-goal", "acct-1", "thread-2", "another").unwrap();
+        assert!(recovery_available(&reopened, &mut gate, &other).unwrap());
+        assert!(gate.goal_id.is_empty());
+    }
+
+    #[test]
+    fn autonomy_and_legacy_writers_do_not_block_each_other_or_same_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Runtime::open(directory.path());
+        assert_eq!(state.concurrency.load(Ordering::Acquire), 4);
+        state.with_repo(|repo| repo.set_global("concurrency", &json!(8))).unwrap();
+        assert_eq!(Runtime::open(directory.path()).concurrency.load(Ordering::Acquire), 8);
+        state.with_repo(|repo| repo.set_global("concurrency", &json!(9))).unwrap();
+        assert_eq!(Runtime::open(directory.path()).concurrency.load(Ordering::Acquire), 4);
+
+        let workspace = directory.path().to_string_lossy().into_owned();
+        let make_binding = |session: &str, shared_resources: Vec<String>| Binding {
+            session_id: session.into(),
+            workspace: workspace.clone(),
+            permissions: Value::Null,
+            model_options: Value::Null,
+            original_transport: "silent".into(),
+            shared_resources,
+            outputs: vec![],
+            checks: vec![],
+            artifacts: vec![],
+        };
+
+        let first = Goal::new("g1", "acct", "thread-1", "task 1").unwrap();
+        let second = Goal::new("g2", "acct", "thread-2", "task 2").unwrap();
+        let dup_thread = Goal::new("g3", "acct", "thread-1", "dup thread").unwrap();
+        let first_shared = Goal::new("g4", "acct", "thread-4", "shared a").unwrap();
+        let second_shared = Goal::new("g5", "acct", "thread-5", "shared b").unwrap();
+        state.with_repo(|repo| {
+            let wf_fence = Resource::Fence { domain: "workspace-writers".into(), shared: false };
+            repo.acquire("legacy-workflows", "legacy-workflows", 0, &[wf_fence])?;
+            for goal in [&first, &second, &first_shared, &second_shared] {
+                repo.create(&format!("create-{}", goal.id), goal)?;
+            }
+            assert!(repo.create("create-g3", &dup_thread).unwrap_err().contains("UNIQUE constraint failed"));
+            let r1 = resources(&first, &make_binding("s1", vec![]))?;
+            let r2 = resources(&second, &make_binding("s2", vec![]))?;
+            repo.acquire(&first.id, "lease-1", first.generation, &r1)?;
+            repo.acquire(&second.id, "lease-2", second.generation, &r2)?;
+
+            let r_dup = resources(&dup_thread, &make_binding("s3", vec![]))?;
+            assert_eq!(
+                repo.acquire(&dup_thread.id, "lease-3", dup_thread.generation, &r_dup).unwrap_err(),
+                "autonomy_resource_busy"
+            );
+
+            let r4 = resources(&first_shared, &make_binding("s4", vec!["db".into()]))?;
+            let r5 = resources(&second_shared, &make_binding("s5", vec!["db".into()]))?;
+            repo.acquire(&first_shared.id, "lease-4", first_shared.generation, &r4)?;
+            assert_eq!(
+                repo.acquire(&second_shared.id, "lease-5", second_shared.generation, &r5).unwrap_err(),
+                "autonomy_resource_busy"
+            );
+
+            // H2: releasing a nonzero autonomy-slot allows re-admitting slot 0 without autonomy_owner_already_claimed.
+            let mut slot3 = r1.clone();
+            slot3.push(Resource::named("autonomy-slot:3")?);
+            repo.acquire(&first.id, "lease-1", first.generation, &slot3)?;
+            repo.release_model_slots(&first.id, "lease-1")?;
+            let mut slot0 = r1.clone();
+            slot0.push(Resource::named("autonomy-slot:0")?);
+            repo.acquire(&first.id, "lease-1", first.generation, &slot0)?;
+
+            // H3: active git_delivery directory lock is detected.
+            assert!(!repo.has_git_operation_on(Path::new(&workspace))?);
+            repo.acquire("git:op-1", "git-tok", 1, &[Resource::directory(Path::new(&workspace))?])?;
+            assert!(repo.has_git_operation_on(Path::new(&workspace))?);
+            repo.release("git:op-1", "git-tok", true)?;
+            assert!(!repo.has_git_operation_on(Path::new(&workspace))?);
+
+            // M1: model_queue_head skips a goal waiting for a manual turn.
+            let g1 = repo.set_mode(&first.id, first.control_revision, Mode::Unattended)?;
+            let g1 = repo.transition(&g1.id, g1.generation, Phase::Ready)?;
+            let g2 = repo.set_mode(&second.id, second.control_revision, Mode::Unattended)?;
+            let g2 = repo.transition(&g2.id, g2.generation, Phase::Ready)?;
+            repo.release(&first.id, "lease-1", true)?;
+            repo.release(&second.id, "lease-2", true)?;
+            repo.acquire(&g1.id, "q-1", g1.generation, &r1)?;
+            repo.acquire(&g2.id, "q-2", g2.generation, &r2)?;
+            let mut s1 = ExecutionState { wait_for_manual_turn: true, ..Default::default() };
+            let mut s2 = ExecutionState::default();
+            s1 = repo.queue_model_work(&g1.id, g1.generation, &s1)?;
+            s2 = repo.queue_model_work(&g2.id, g2.generation, &s2)?;
+            assert!(s1.queue_ticket < s2.queue_ticket);
+            assert_eq!(repo.model_queue_head()?.as_deref(), Some(g2.id.as_str()));
+            Ok(())
+        }).unwrap();
     }
 }

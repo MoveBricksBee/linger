@@ -220,6 +220,7 @@ struct Inner {
     process: HashMap<String, SessionProcess>,
     process_saved_at: HashMap<String, i64>,
     text_buf: HashMap<String, String>,
+    claude_rate_limits: HashMap<String, (String, Option<i64>)>,
     binds: HashMap<String, String>,
     ide_accounts: HashMap<String, String>,
     catalogs: HashMap<String, ClaudeCatalog>,
@@ -292,6 +293,7 @@ impl AcpCli {
                 process: HashMap::new(),
                 process_saved_at: HashMap::new(),
                 text_buf: HashMap::new(),
+                claude_rate_limits: HashMap::new(),
                 binds: HashMap::new(),
                 ide_accounts: HashMap::new(),
                 catalogs: HashMap::new(),
@@ -769,6 +771,16 @@ impl AcpCli {
                 .cloned()
                 .unwrap_or_else(|| format!("{}{acp}", self.spec.prefix))
         };
+        if self.spec.engine == CLAUDE_PLATFORM {
+            if let Some(signal) = claude::rate_limit_from_update(params) {
+                let mut inner = self.inner.lock().expect("claude lock");
+                if inner.generating.contains(&linger_id) {
+                    inner.claude_rate_limits.entry(linger_id.clone())
+                        .and_modify(|prior| prior.1 = prior.1.max(signal.1))
+                        .or_insert(signal);
+                }
+            }
+        }
         let mapped = grok_map::map_update(params);
         self.decisions.observe_resolution(&linger_id,params);
         let output = grok_map::output_links(params);
@@ -902,6 +914,7 @@ impl AcpCli {
                 .wrapping_add(1);
             inner.turns.insert(session_id.to_string(), turn);
             inner.generating.insert(session_id.to_string());
+            inner.claude_rate_limits.remove(session_id);
             (turn, inner.wait.clone())
         };
         if let Some(wait) = wait {
@@ -1498,7 +1511,17 @@ fn claude_runtime(profile: claude::Profile) -> Result<Arc<AcpCli>, String> {
     Ok(runtimes().lock().expect("acp runtimes lock").claude_accounts.entry(id).or_insert(runtime).clone())
 }
 
-fn kiro_runtime(profile: managed::Profile) -> Result<Arc<AcpCli>, String> {
+pub(crate) fn kiro_review_runtime(profile: Option<managed::Profile>) -> Result<Arc<AcpCli>, String> {
+    Ok(match profile {
+        Some(profile) => {
+            let directory = kiro::directory(&profile)?.to_owned();
+            Arc::new(AcpCli::with_managed_kiro(directory, Some(profile)))
+        }
+        None => Arc::new(AcpCli::with_spec(&KIRO_SPEC)),
+    })
+}
+
+pub(crate) fn kiro_runtime(profile: managed::Profile) -> Result<Arc<AcpCli>, String> {
     let directory = kiro::directory(&profile)?.to_owned();
     let id = profile.id.clone();
     if let Some(runtime) = runtimes().lock().expect("acp runtimes lock").kiro_accounts.get(&id).cloned() {
@@ -2073,12 +2096,18 @@ fn submit_internal(
                 return;
             }
             let mut quota_rejected = false;
+            let mut claude_quota: Option<(String, Option<i64>)> = None;
             let ran = rt.verify_kiro_account().and_then(|_| rt.rpc_wait_observing(
                     "session/prompt",
                     json!({ "sessionId": acp, "prompt": blocks }),
                     None,
                     rt.kiro_ide.as_ref().map(|_| (linger_id.as_str(), turn)),
-                    |message| quota_rejected = kiro::exhausted_error(&message["error"]),
+                    |message| {
+                        quota_rejected = kiro::exhausted_error(&message["error"]);
+                        if rt.spec.engine == CLAUDE_PLATFORM {
+                            claude_quota = claude::exhausted_error(&message["error"]);
+                        }
+                    },
                 ))
                 .map(|_| ())
                 .map_err(|err| {
@@ -2093,19 +2122,57 @@ fn submit_internal(
                     let model = store.read(|data| data.sessions.sessions.iter().find(|row| row.id == linger_id)
                         .and_then(|row| row.extra.get("preferredModel")).and_then(Value::as_str)
                         .unwrap_or("").to_owned());
-                    let _ = managed::after_quota_rejection(store, Client::Kiro, profile, &workspace, &model);
+                    if wf_dispatch.is_none() && crate::workflows::runtime::user_dispatch(store, &linger_id).is_none() {
+                        let _ = managed::after_quota_rejection(store, Client::Kiro, profile, &workspace, &model);
+                    }
                 });
             }
             let wf_failed = ran.is_err();
+            let claude_update_quota = {
+                let mut inner = rt.inner.lock().expect("claude lock");
+                if inner.turns.get(&linger_id) == Some(&turn) {
+                    inner.claude_rate_limits.remove(&linger_id)
+                } else { None }
+            };
             if rt.abandon_prompt_if_replaced(&linger_id, turn, &acp_for_cancel) {
                 return;
             }
             rt.settle_process(&linger_id);
             rt.flush_text(&linger_id);
+            // Resolve a reused MCP wait while this turn still owns the prompt.
+            let wf_dispatch = rt.with_store(|store| crate::workflows::runtime::user_dispatch(store, &linger_id))
+                .flatten().or(wf_dispatch);
+            if !rt.turn_is(&linger_id, turn) { return; }
             rt.end_prompt(&linger_id);
             wait_bg.end_replying(&linger_id);
             rt.flush_phone(&linger_id);
-            crate::workflows::runtime::native_latest(&linger_id,wf_dispatch.as_deref(),if wf_failed{crate::workflows::adapter::EvidenceKind::TransportFailed}else{crate::workflows::adapter::EvidenceKind::AcpTurnSettled});
+            let failure = if wf_failed && quota_rejected && rt.spec.engine == KIRO_PLATFORM {
+                Some(crate::workflows::adapter::DeliveryFailure::QuotaExhausted {
+                    account_id: None,
+                    reason: "monthly_limit_reached".into(),
+                    reset_at_ms: None,
+                })
+            } else if rt.spec.engine == CLAUDE_PLATFORM {
+                let signal = match (claude_quota, claude_update_quota) {
+                    (Some((reason, rpc)), Some((_, update))) => Some((reason, rpc.max(update))),
+                    (rpc, update) => rpc.or(update),
+                };
+                signal.map(|(reason, reset_at_ms)| {
+                    crate::workflows::adapter::DeliveryFailure::QuotaExhausted {
+                        account_id: None,
+                        reason,
+                        reset_at_ms,
+                    }
+                })
+            } else {
+                None
+            };
+            crate::workflows::runtime::native_latest_with_failure(
+                &linger_id, wf_dispatch.as_deref(),
+                if wf_failed { crate::workflows::adapter::EvidenceKind::TransportFailed }
+                else { crate::workflows::adapter::EvidenceKind::AcpTurnSettled },
+                failure.filter(|_| wf_dispatch.is_some() && rt.turn_is(&linger_id, turn)),
+            );
             crate::bridge::request_state_push();
         })
     {

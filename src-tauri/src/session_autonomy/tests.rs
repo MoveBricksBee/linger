@@ -1722,7 +1722,9 @@ fn workflow_writer_reports_the_blocking_executor_and_retries_after_release() {
     assert!(repo.acquire_workflow_writer().unwrap());
     assert!(!repo.acquire_workflow_writer().unwrap());
     let shared = Resource::Fence { domain: "workspace-writers".into(), shared: true };
-    assert_eq!(repo.acquire(&goal.id, "new-lease", 1, &[shared]).unwrap_err(), "autonomy_resource_busy");
+    assert_eq!(repo.acquire(&goal.id, "new-lease", 1, &[shared.clone()]).unwrap_err(), "autonomy_resource_busy");
+    assert_eq!(repo.blocking_owners(&goal.id, &[shared.clone()]).unwrap(), vec!["legacy-workflows"]);
+    assert!(repo.blocking_owners("legacy-workflows", &[shared]).unwrap().is_empty());
 }
 
 #[test]

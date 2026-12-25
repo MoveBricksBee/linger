@@ -95,7 +95,8 @@ pub(crate) fn app_state_json_projected(
     // rows stay visible until backfill writes the stamp.
 
     let current_account = crate::platforms::grok_bot::cached_signed_in_account();
-    let (sessions, settings, hidden_active, recycle_versions, hidden_ids) = store.read(|d| {
+    let chatgpt_accounts = crate::client_accounts::chatgpt_account_overview(store);
+    let (mut sessions, settings, hidden_active, recycle_versions, hidden_ids) = store.read(|d| {
         let (visible, hidden_rows): (Vec<_>, Vec<_>) = d.sessions.sessions.iter()
             .partition(|session| crate::session_list::visible(session, current_account.as_deref()));
         let hidden = match d.sessions.active_session_id.as_deref() {
@@ -110,6 +111,11 @@ pub(crate) fn app_state_json_projected(
             hidden_rows.into_iter().map(|row| row.id.clone()).collect::<std::collections::BTreeSet<_>>(),
         )
     });
+    if let Some(rows) = sessions.as_array_mut() {
+        for row in rows {
+            chatgpt_accounts.stamp_session(row);
+        }
+    }
     if let Some(hidden_id) = hidden_active {
         let still =
             store.read(|d| d.sessions.active_session_id.as_deref() == Some(hidden_id.as_str()));
@@ -162,6 +168,7 @@ pub(crate) fn app_state_json_projected(
         "stoppableSessionIds":crate::platforms::chatgpt_native::public_stoppable_ids(store,wait),
         "sessionRecycleVersions": recycle_versions,
         "sessionClients": crate::client_catalog::session_clients(store),
+        "chatgptActiveAccount": chatgpt_accounts.active_json(),
     });
     state["workflowProjectGroups"] = json!(&*store.workflow_groups.read());
     crate::session_list::attach(store, &mut state, current_account.as_deref());

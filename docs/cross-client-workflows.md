@@ -62,6 +62,31 @@ Review 的 `passed`、`changes_requested`、`blocked` 决定流转。只要存�
 
 手动编辑代码、发送带图片的修复消息或沿用旧草稿时，修完后可在原编码聊天点「已修完，提交复审」。需要转到其他会话时，运行详情仍提供「复制完整修复任务」。
 
+## 额度不足自动等待与切号续跑
+
+在「模板设置 → 任务时限 → 额度不足时」中，默认策略为 **自动切号或等待额度刷新后继续**（`quotaPolicy: "wait_and_resume"`），也可改为 **暂停并交给我处理**（`"needs_input"`）。
+
+工作流可以先登记运行和各步骤的会话。首步或后续步骤暂时没有额度时，在实际投递时处理拒绝，保留运行记录。普通会话仍沿用原来的账号选择策略。
+
+- **何时重试**。只接受能关联到当前投递的结构化额度拒绝。复用普通 MCP 等待时也要核对当前投递，忽略旧回合、重复通知和人工消息。正文中出现 429 或 quota 不会触发重发。投递状态不明时需要人工核对（`needs_reconcile`）。
+- **暂停和停止**。在发送中或回合中暂停后，即使随后收到额度拒绝，工作流也保持暂停。继续时沿用原账号、重置时间、拒绝阶段和切号记录，先探测再投递。停止后清除活动等待提示。桌面端仅在当前步骤可安全修改时显示「修改当前步骤」，未决投递和手动复审不提供此入口。
+- **时限**。自动等待（`waiting_quota`）保留会话与项目目录租约，释放工作线程。调度、验证、续审、返工以及桌面和手机的总时限提示都扣除自动等待时间。手动暂停时间仍计入总时限。同号重试、换号和立即重试均累计当前步骤已使用的执行时间，进入下一步时重新计时。每次手动复审以提交时的累计等待为基准，只扣除本轮新增的等待，保留历史总量 `totalQuotaWaitMs`。
+- **账号选择**。探测核对原会话的账号身份。绑定损坏、账号被删除或身份不符时交给用户处理，不能用另一默认账号的额度放行。自动切号只改变工作流的会话。旧账号的耗尽窗口结束后，仍须探测确认可用才能切回。探测期间若用户暂停、停止或重试，工作流会重新核对运行版本，清理本次创建且尚未被接管的备用会话。
+- **续跑内容**。回合中断或换号后，新的 `dispatchId` 对应的任务带有 `[Quota Recovery Notice]`，提示执行者先检查工作区。格式补正始终只读，沿用原交付、快照和验证证据。Review 换号后须保持会话独立，重新读取分页证据。手动复审换号后若停止，确认写入结束即可再次提交，系统会校验已接管的复审会话。
+- **检测频率**。所有账号耗尽时，按最早重置时间安排检测，远期每 5 分钟补查。探测异常从 15 秒起指数退避，最长 5 分钟。单步自动续跑最多 5 次（`MAX_QUOTA_RESUMES`），超限转为 `needs_input`。用户也可以选择「立即重试」「暂停自动等待」或「停止并接管」。
+
+| 客户端 | 额度耗尽识别 | 自动等待探测 | 备用账号新建会话续跑 |
+| --- | --- | --- | --- |
+| ChatGPT | `codexErrorInfo`（`usageLimitExceeded` / `UsageLimitExceeded`） | 核对执行身份后查实时额度，无多账号登记时校验 `chatgpt_fresh` 的身份 | 静默后台支持（跳过共享额度池的同 `accountId` 工作区）；桌面通道仅等待 |
+| Grok CLI | `-32003` + `subscription:free-usage-exhausted` | `client_accounts::grok::quota` | 支持 |
+| Kiro CLI | `monthlyLimitReached` / `MonthlyLimitReached` | `_kiro/account/getUsage` | 支持 |
+| Antigravity | 发送前 `Insufficient AI Credits` 结构化拒绝标记 | `client_accounts::antigravity::quota`（无登记账号时按当前模型及 `usageGroups` 共享额度池判断，取所有耗尽窗口中最晚的 `resetsAt`，读取失败时退避） | 支持（需另开对应实例） |
+| Claude Code | ACP `usage_update` 的 `_meta["_claude/rateLimit"]`（`status: "rejected"`）或结构化 JSON-RPC 错误码/判别字段（`429`、`rate_limit_error` 等） | 合并同回合更新和 RPC 错误，保留有效结果。若带 `resetsAt` 则等到重置点后恢复；无重置时间时转 `needs_input`（`quota_reset_time_unavailable`） | 暂不支持 |
+| Cursor | 结构化滚动额度错误枚举（`ERROR_FREE_USER_RATE_LIMIT` / `ERROR_FREE_USER_USAGE_LIMIT` / `ERROR_PRO_USER_USAGE_LIMIT` / `ERROR_OUT_OF_USAGE`）或服务端 `usage-summary` 核实（需套餐 100% 且按量不可用） | 核对账号后按原始精度判断 `usage-summary`，耗尽时按 `billingCycleEnd` 等待，数据不足时退避 | 暂不支持（单窗口登录） |
+| Grok Bot、Kiro IDE | 暂无结构化额度信号 | 暂不支持 | 暂不支持（退回 `needs_input`） |
+
+ChatGPT 桌面版仅在目标线程中找到本次用户消息、原生回合已失败且没有助手结果时，才读取该回合的 `error.codexErrorInfo`。部分桌面版本不提供这些字段，此时无法从界面文字确认额度拒绝。Cursor 普通发送和 MCP 投递均需关联到本次请求，单凭错误文字或四舍五入到 100% 的显示值不能判定耗尽。
+
 ## 暂停、换客户端和手机控制
 
 暂停会阻止后续投递，允许正在执行的步骤完成。桌面端暂停后可以修改待执行步骤的客户端、模型、模式和指令。换成 Grok Bot 时选择已绑定的 Agent，其他客户端为修改后的步骤新建专用会话。原定义和已发送的交接原文留在历史中。
@@ -92,7 +117,11 @@ Cursor 和 Grok Bot 也会重新连接当前步骤的会话。Cursor 核对项�
 
 ## 本机准备与诊断
 
-ChatGPT 的桌面兼容通道需要本机调试连接。默认端口为 `9334`，兼容 `127.0.0.1`（IPv4）与 `::1`（IPv6）。工作流仅连接现有调试端口，不会为运行任务重启当前窗口。桌面发送可冷启动尚未运行的 ChatGPT；已有进程但调试连接不可用时保留窗口并报错，不会强杀重开。`LINGER_CHATGPT_NO_RELAUNCH=1` 同时禁止冷启动。共享桌面窗口繁忙时保持队列或报 busy，不改发其他聊天。
+电脑端支持静默后台时，工作流中新建的 ChatGPT 专用会话默认使用「静默后台」，无需开启调试端口。已保存的模板和已绑定的会话保留原通道。
+
+如果提示 ChatGPT 桌面未连接，编辑器会打开受影响的步骤。新建会话可在「运行通道」选择「静默后台」。绑定了桌面会话时，可在「会话」选择「新建专用会话」。如需沿用原会话，请在电脑端 Linger 修复「ChatGPT 连接」。处理完所有桌面步骤后再点「开始运行」。
+
+桌面兼容通道需要本机调试连接。默认端口为 `9334`，兼容 `127.0.0.1`（IPv4）与 `::1`（IPv6）。工作流会核对该端口上的 ChatGPT 主窗口，不会为运行任务重启当前窗口。普通桌面发送可冷启动尚未运行的 ChatGPT。`LINGER_CHATGPT_NO_RELAUNCH=1` 同时禁止冷启动。共享桌面窗口繁忙时保持队列或报 busy，不改发其他聊天。
 
 Grok 使用已安装的 Grok CLI。Claude 使用已安装的 Claude Code 登录状态及 `@agentclientprotocol/claude-agent-acp` 适配包。首次 npx 下载可能超过握手时限，应先准备适配包，或通过既有 `CLAUDE_ACP_BIN` 配置已安装的入口。Claude 官方账号可用 `claude auth status` 检查，未登录先运行 `claude auth login`。工作流不代填凭据、不登录账号。
 

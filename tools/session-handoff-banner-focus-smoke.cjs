@@ -6,7 +6,7 @@ const puppeteer = runtime.puppeteer();
 const assets = path.join(__dirname, '../frontend/assets');
 
 (async () => {
-  const browser = await puppeteer.launch({headless:true, executablePath:runtime.browserPath()});
+  const browser = await puppeteer.launch({headless:true, windowsHide:true, executablePath:runtime.browserPath()});
   try {
     for (const [desktop, width] of [[true, 1000], [false, 320], [false, 390]]) {
       const surface = desktop ? 'desktop' : 'phone-' + width;
@@ -91,11 +91,16 @@ const assets = path.join(__dirname, '../frontend/assets');
             sourceTitle:'如果我想把项目开源，项目文件需要改哪些？先给我计划'.repeat(3),
             targetTitle:'Cross-Client Session Transfer Plan ' + 'UnbrokenWorkspaceIdentifier'.repeat(9),
             phase, targetCreated: i % 2 === 1,
+            pendingSummary: phase === 'summary_needs_confirm' ? '待保存摘要' : undefined,
             archivePath:'/fixture/' + 'unbroken_archive_path_'.repeat(12)
           }));
           await window.lingerSessionHandoff.refresh();
         });
         await page.waitForFunction(() => document.querySelectorAll('.lsh-history-card').length === 6);
+        const actions = await page.$$eval('.lsh-history-card', cards =>
+          cards.map(card => card.querySelector('.lsh-history-card__actions')?.textContent));
+        assert.match(actions[2], /重试保存摘要/);
+        assert.match(actions[5], /前往目标会话/);
         const positions = await page.evaluate(() => {
           const body = document.querySelector('.lsh-body');
           return {overflow:body.scrollWidth-body.clientWidth,

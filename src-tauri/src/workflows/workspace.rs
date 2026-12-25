@@ -25,6 +25,9 @@ pub struct Workspace {
     /// Reconstructed from the run binding, never written into the original owner record.
     #[serde(skip)]
     pub(super) isolated_repair: bool,
+    /// True when this concurrent run executes inside its own worktree under `root/execute`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated_execute: bool,
 }
 
 fn command(path: &Path) -> Command {
@@ -132,7 +135,7 @@ fn optional_ref(path: &Path, args: &[&str]) -> Result<Option<String>> {
         .map_err(|_| "non_utf8_git_result".into())
 }
 
-fn current_branch(source: &Path) -> Result<Option<String>> {
+pub(super) fn current_branch(source: &Path) -> Result<Option<String>> {
     Ok(optional_ref(source, &["symbolic-ref", "--quiet", "HEAD"])?
         .and_then(|s| s.strip_prefix("refs/heads/").map(str::to_owned)))
 }
@@ -244,12 +247,92 @@ impl Workspace {
             branch: Some(branch.into()),
             runtime_files: runtime_files.to_vec(),
             isolated_repair: false,
+            isolated_execute: false,
             baseline: String::new(),
             excluded: vec![],
         };
         ws.save()?;
         let prepared = (|| {
             ws.baseline = ws.checkpoint("Linger workflow baseline")?;
+            ws.save()?;
+            ws.review_checkout(&ws.baseline)
+        })();
+        if let Err(error) = prepared {
+            ws.discard_unstarted();
+            return Err(error);
+        }
+        Ok(ws)
+    }
+
+    /// Prepare an isolated execution worktree without switching or editing `source`.
+    pub fn prepare_isolated(
+        source: &Path,
+        data_dir: &Path,
+        runtime_files: &[String],
+        requested_branch: Option<&str>,
+    ) -> Result<Self> {
+        let source = project_root(source)?;
+        let (original, available) = local_branches(&source)?;
+        let target = requested_branch
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(original.as_deref())
+            .ok_or("workflow_branch_detached")?;
+        if !available.iter().any(|b| b == target) {
+            return Err(format!("workflow_branch_missing:{target}"));
+        }
+        let parent = data_dir.join("workflow-runs");
+        if data_dir.canonicalize().is_ok_and(|p| p.starts_with(&source)) {
+            return Err("workflow_data_directory_inside_project".into());
+        }
+        fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+        let parent = parent.canonicalize().map_err(|e| e.to_string())?;
+        if parent.starts_with(&source) {
+            return Err("workflow_data_directory_inside_project".into());
+        }
+        let root = parent.join(crate::store::gen_id("workspace-"));
+        let owner = root
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or("workspace_owner_mismatch")?
+            .to_owned();
+        fs::create_dir(&root).map_err(|e| e.to_string())?;
+        let mut ws = Self {
+            root,
+            source_head: optional_ref(&source, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{target}")])?
+                .unwrap_or_default(),
+            source: source.clone(),
+            branch: Some(target.into()),
+            runtime_files: runtime_files.to_vec(),
+            isolated_repair: false,
+            isolated_execute: false,
+            baseline: String::new(),
+            excluded: vec![],
+        };
+        ws.save()?;
+        let prepared = (|| {
+            if original.as_deref() == Some(target) {
+                ws.baseline = ws.checkpoint("Linger workflow baseline")?;
+            } else {
+                ws.baseline = optional_ref(&source, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{target}")])?
+                    .ok_or_else(|| format!("workflow_branch_missing:{target}"))?;
+            }
+            let run_branch = format!("linger/wf-{owner}");
+            let exec_dir = ws.root.join("execute");
+            git(
+                &source,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    &run_branch,
+                    "--",
+                    &display_path(&exec_dir),
+                    &ws.baseline,
+                ],
+            )?;
+            ws.isolated_execute = true;
+            ws.branch = Some(run_branch);
             ws.save()?;
             ws.review_checkout(&ws.baseline)
         })();
@@ -286,6 +369,8 @@ impl Workspace {
     pub fn execution(&self) -> PathBuf {
         if self.isolated_repair {
             self.root.join("repair")
+        } else if self.isolated_execute {
+            self.root.join("execute")
         } else if self.branch.is_some() {
             self.source.clone()
         } else {
@@ -369,6 +454,28 @@ impl Workspace {
         {
             return;
         }
+        if self.isolated_execute {
+            let exec_dir = self.root.join("execute");
+            if exec_dir.exists()
+                && (self.owned(&exec_dir).is_err()
+                    || git(
+                        &self.source,
+                        &[
+                            "worktree",
+                            "remove",
+                            "--force",
+                            "--",
+                            &display_path(&exec_dir),
+                        ],
+                    )
+                    .is_err())
+            {
+                return;
+            }
+            if let Some(branch) = self.branch.as_deref().filter(|b| b.starts_with("linger/wf-")) {
+                let _ = git(&self.source, &["branch", "-D", "--", branch]);
+            }
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
     fn owned(&self, path: &Path) -> Result<()> {
@@ -384,7 +491,7 @@ impl Workspace {
         Ok(())
     }
     fn working_tree(&self) -> Result<String> {
-        if self.branch.is_none() && !self.isolated_repair {
+        if self.branch.is_none() && !self.isolated_repair && !self.isolated_execute {
             // In-progress runs created before direct branch development keep their own index.
             self.owned(&self.execution())?;
             git(&self.execution(), &["add", "-A", "--", "."])?;
@@ -852,5 +959,42 @@ mod tests {
         assert!(relative("src/lib.rs", true).is_ok());
         #[cfg(unix)]
         assert!(relative("C:/native-name", false).is_ok());
+    }
+
+    #[test]
+    fn prepare_isolated_uses_own_worktree_without_switching_source_branch() {
+        let base = std::env::temp_dir().join(crate::store::gen_id("linger-ws-iso-"));
+        let source = base.join("source");
+        fs::create_dir_all(&source).unwrap();
+        git(&source, &["init", "-b", "main"]).unwrap();
+        fs::write(source.join("file.txt"), "main-base").unwrap();
+        git(&source, &["add", "."]).unwrap();
+        git(&source, &["-c","user.name=Test","-c","user.email=test@localhost","commit","-m","main"]).unwrap();
+        git(&source, &["switch", "-c", "feature"]).unwrap();
+        fs::write(source.join("file.txt"), "feature-code").unwrap();
+        git(&source, &["add", "."]).unwrap();
+        git(&source, &["-c","user.name=Test","-c","user.email=test@localhost","commit","-m","feature"]).unwrap();
+        git(&source, &["switch", "main"]).unwrap();
+        fs::write(source.join("file.txt"), "main-dirty").unwrap();
+        let source_index = fs::read(source.join(".git/index")).unwrap();
+
+        let ws_feature = Workspace::prepare_isolated(&source, &base.join("data"), &[], Some("feature")).unwrap();
+        assert!(ws_feature.isolated_execute);
+        assert_eq!(ws_feature.execution(), ws_feature.root.join("execute"));
+        assert_eq!(current_branch(&source).unwrap().as_deref(), Some("main"));
+        assert_eq!(fs::read_to_string(source.join("file.txt")).unwrap(), "main-dirty");
+        assert_eq!(fs::read(source.join(".git/index")).unwrap(), source_index);
+        assert_eq!(fs::read_to_string(ws_feature.execution().join("file.txt")).unwrap(), "feature-code");
+        let branch_name = ws_feature.branch.clone().unwrap();
+        assert!(branch_name.starts_with("linger/wf-"));
+        ws_feature.discard_unstarted();
+        assert!(!ws_feature.root.exists());
+        assert_eq!(optional_ref(&source, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch_name}")]).unwrap(), None);
+
+        let ws_main = Workspace::prepare_isolated(&source, &base.join("data"), &[], None).unwrap();
+        assert_eq!(fs::read_to_string(ws_main.execution().join("file.txt")).unwrap(), "main-dirty");
+        assert_eq!(fs::read(source.join(".git/index")).unwrap(), source_index);
+        ws_main.discard_unstarted();
+        fs::remove_dir_all(base).unwrap();
     }
 }

@@ -2,7 +2,7 @@ use super::managed::{self, Adapter, Identity, Profile};
 use super::Client;
 use crate::{autochat::LingerBridge, store::Store};
 use serde_json::{json, Value};
-use std::{path::PathBuf, sync::OnceLock, time::{Duration, Instant}};
+use std::{path::PathBuf, sync::OnceLock, time::Duration};
 
 const CLIENT: Client = Client::Cursor;
 static BRIDGE: OnceLock<LingerBridge> = OnceLock::new();
@@ -12,7 +12,7 @@ thread_local! { static FIXTURE_BRIDGE: std::cell::RefCell<Option<LingerBridge>> 
 pub(crate) const ADAPTER: Adapter = Adapter {
     register,
     observe,
-    registration_label: "Cursor 登录邮箱（只有一个已登录账号时可留空）",
+    registration_label: "旧 Cursor 登录邮箱（仅兼容窗口登记，不代表 Grok Build 登录）",
     login: false,
 };
 
@@ -58,31 +58,6 @@ fn identity_with_timeout(bridge: &LingerBridge, target: &str, timeout: Duration)
     })
 }
 
-pub(super) fn current_identity() -> Result<Identity, String> {
-    let bridge = bridge()?;
-    let windows = || {
-        let mut windows = bridge.connected_clients();
-        windows.sort_unstable();
-        windows
-    };
-    let targets = windows();
-    let deadline = Instant::now() + Duration::from_secs(6);
-    let mut account: Option<Identity> = None;
-    for target in &targets {
-        let time_left = deadline.checked_duration_since(Instant::now())
-            .ok_or("检测 Cursor 窗口超时，请重新检测")?;
-        let current = identity_with_timeout(&bridge, target, time_left.min(Duration::from_secs(4)))?;
-        if account.as_ref().is_some_and(|previous| previous.key != current.key) {
-            return Err("检测到多个在线 Cursor 账号，请填写要登记的邮箱".into());
-        }
-        account = Some(current);
-    }
-    if windows() != targets {
-        return Err("Cursor 已连接窗口发生变化，请重新检测".into());
-    }
-    account.ok_or_else(|| "没有已连接的 Cursor 窗口，请确认已登录且 Linger 补丁已连接".into())
-}
-
 fn register(_: &Store, email: Option<&str>) -> Result<(Option<PathBuf>, Identity), String> {
     let bridge = bridge()?;
     let email = email.map(str::trim).filter(|value| !value.is_empty());
@@ -112,6 +87,12 @@ fn observe(_: &Store, profile: &Profile) -> Result<Identity, String> {
                 .filter(|value| value.key == profile.identity.key)
         })
         .ok_or_else(|| "Cursor 未找到目标账号的在线窗口，当前默认账号已保留".into())
+}
+
+pub(crate) fn display_quota(_: &Profile) -> Result<Value, String> {
+    // A legacy Cursor slot is not proof of an xAI Grok Build subscription.
+    // Do not open credentials, inspect other logged-in accounts, or infer quotas.
+    Err(crate::quota::grok_build_unavailable_reason())
 }
 
 pub(crate) fn route_create(
@@ -317,13 +298,15 @@ mod tests {
             "clientId":"cursor","action":"detectCurrent","revision":list(&store)["revision"]
         }), true).unwrap();
         let first = detect();
-        assert_eq!(first["status"], "available");
+        assert_eq!(first["status"], "unavailable");
+        assert!(first["label"].is_null());
         let added = request(&store, json!({
-            "clientId":"cursor","action":"registerCurrent","revision":first["revision"],
-            "candidateId":first["candidateId"],
+            "clientId":"cursor","action":"register","revision":first["revision"],
+            "path":"a@example.invalid",
         }), true).unwrap();
-        let a = added["currentId"].clone();
-        assert_eq!(detect()["currentId"], a);
+        let a = added["accounts"][0]["id"].clone();
+        assert_eq!(detect()["status"], "unavailable");
+        assert!(added["accounts"][0]["label"].as_str().unwrap().ends_with("旧 Cursor"));
         let peer_b = Peer::start(&bridge, "workbench-b", "b@example.invalid", workspace, new);
         assert_eq!(detect()["status"], "unavailable");
         let register = |email| {

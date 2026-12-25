@@ -2689,6 +2689,7 @@ pub(crate) fn submit_with_delivery(
                 Ok(Value::Bool(false)) => delivery.set(Stage::Busy)?,
                 Err(error) => delivery.set(Stage::Rejected {
                     error: error.clone(),
+                    quota_rejected: false,
                 })?,
                 _ => {}
             }
@@ -2997,6 +2998,11 @@ fn submit_inner(
         }
     }
 
+    // 0. 仅剩挂起等待（重连窗口）时留在待发队列，不走等待投递或 CDP 抢发。
+    if wait.only_parked_waits(session_id) {
+        return Ok(Value::Bool(false));
+    }
+
     // 1. 如果有活跃等待，直接投递等待闭环
     if !wait.pending_request_ids(session_id).is_empty() {
         if let Some(account) = &account { verified_account_page(account, bound.as_deref())?; }
@@ -3004,6 +3010,11 @@ fn submit_inner(
             return submit_mcp_confirmed(store, wait, session_id, text, images, delivery, workflow);
         }
         return crate::commands::resolve_and_append(store, wait, session_id, text, images);
+    }
+    // 上一轮仍在回复中（包括 Antigravity 等后台任务唤醒时隐藏停止按钮）、
+    // 回执尚未确认或模型已发起等待但尚未入队时，留在待发队列，不走 CDP 抢发。
+    if wait.grok_send_should_queue(session_id) {
+        return Ok(Value::Bool(false));
     }
     if workflow.is_some() && bound.is_none() && delivery.is_none() {
         return Ok(Value::Bool(false));
@@ -3168,6 +3179,7 @@ fn submit_inner(
             before: Some(before.clone()), input: None, body: body.clone(), witness: None };
         save_pending_stop_run(store, session_id, &run, true)?;
         if wait.has_pending_for_session(session_id)
+            || wait.grok_send_should_queue(session_id)
             || !transcript::checkpoint(path).is_ok_and(|current| current == *before)
         {
             save_pending_stop_run(store, session_id, &run, false)?;
@@ -3245,7 +3257,8 @@ fn submit_inner(
                     save_workflow_turn(store, session_id, evidence, false)?;
                 }
                 if tracks_input { let _ = send_ui("forgetDelivery", &prepared); }
-                if let Some(profile) = &account {
+                if let Some(profile) = account.as_ref().filter(|_| workflow_fence.is_none()
+                    && crate::workflows::runtime::outgoing_stamp().is_none()) {
                     let model = send_ui("models", &Value::Null).unwrap_or(Value::Null);
                     if let Some(model) = model["model"].as_str().filter(|id| !id.is_empty()) {
                         let _ = managed::after_quota_rejection(store, Client::Antigravity, profile, &workspace, model);
@@ -3498,6 +3511,7 @@ fn submit_tracked_desktop(
         attempt: attempt.clone(),
     })?;
     if wait.has_pending_for_session(session)
+        || wait.grok_send_should_queue(session)
         || path.as_deref().is_some_and(|path| {
             !transcript::checkpoint(path).is_ok_and(|current| Some(current) == attempt.cursor)
         })
@@ -3519,6 +3533,7 @@ fn submit_tracked_desktop(
             delivery
                 .set(Stage::Rejected {
                     error: error.to_owned(),
+                    quota_rejected: false,
                 })
                 .map_err(|_| UNKNOWN.to_owned())?;
             let _ = ui("forgetDelivery", &prepared);
@@ -3549,10 +3564,11 @@ fn submit_tracked_desktop(
                 delivery
                     .set(Stage::Rejected {
                         error: error.to_owned(),
+                        quota_rejected: true,
                     })
                     .map_err(|_| UNKNOWN.to_owned())?;
                 let _ = ui("forgetDelivery", &prepared);
-                if let Some(profile) = account {
+                if let Some(profile) = account.as_ref().filter(|_| crate::workflows::runtime::outgoing_stamp().is_none()) {
                     if let Some(model) = ui("models", &Value::Null)
                         .ok()
                         .and_then(|value| value["model"].as_str().map(str::to_owned))
@@ -4127,7 +4143,10 @@ pub(crate) fn models_for_account(store: &Store, session: Option<&str>) -> Result
     if let Some(profile) = profile {
         let conversation = session.and_then(|id| bound_conversation(store, id));
         let page = verified_account_page(&profile, conversation.as_deref())?;
-        return ui_call_on(&page.ws_url, "models", &Value::Null);
+        let mut snapshot = ui_call_on(&page.ws_url, "models", &Value::Null)?;
+        // Shared quota belongs to the default instance, not necessarily this session.
+        snapshot["port"] = json!(accounts::port(profile.directory.as_deref())?);
+        return Ok(snapshot);
     }
     models_snapshot()
 }
@@ -4266,13 +4285,33 @@ fn native_model_choice<'a>(snapshot: &'a Value, models: &[PickerModel], model: &
     })
 }
 
+/// Shown while the saved choice has not reached the native composer yet.
+const DEFERRED_MODEL_NOTE: &str = "Antigravity 正在回复，已保存，下次新建回合时应用";
+
+/// The bound native page is still running a turn (including a blocked
+/// `wait_for_user_input`). Switching now would be refused or would change the
+/// running turn, so the choice is only saved and applied by the next CDP send.
+fn defer_model_switch(snapshot: &Value, on_thread: bool) -> bool {
+    on_thread && snapshot["busy"] == true
+}
+
+/// The saved choice differs from the bound page's live model: it is applied
+/// when Linger opens the next native turn (`submit_inner` selects it first).
+fn model_choice_pending(snapshot: &Value, on_thread: bool, preferred: &str) -> bool {
+    on_thread && !preferred.is_empty() && snapshot["model"].as_str().is_some_and(|live| !live.is_empty() && live != preferred)
+}
+
 pub fn model_snapshot(store: &Store, session_id: &str) -> Result<Value, String> {
     let mut snapshot = models_for_account(store, Some(session_id))?;
     let preferred = store.read(|data| data.sessions.sessions.iter().find(|s| s.id == session_id)
         .and_then(|s| s.extra.get("preferredModel")).and_then(Value::as_str).map(str::to_owned));
     let bound = bound_conversation(store, session_id);
+    let on_thread = bound.is_some() && bound.as_deref() == snapshot["threadId"].as_str();
     if let Some(preferred) = preferred.filter(|s| !s.is_empty()) {
         if let Some(model) = snapshot["models"].as_array().and_then(|rows| rows.iter().find(|row| row["id"] == preferred || row["label"] == preferred)).cloned() {
+            if model_choice_pending(&snapshot, on_thread, model["id"].as_str().unwrap_or("")) {
+                snapshot["note"] = json!(if snapshot["busy"] == true { DEFERRED_MODEL_NOTE } else { "已保存，下次新建回合时应用" });
+            }
             snapshot["model"] = model["id"].clone(); snapshot["modelLabel"] = model["label"].clone();
         }
     } else if bound.as_deref() != snapshot["threadId"].as_str() {
@@ -4290,13 +4329,21 @@ pub fn set_model_options(store: &Store, session_id: &str, model: &str, effort: &
     let exists = store.read(|data| data.sessions.sessions.iter().any(|s| s.id == session_id));
     if !exists { return Err("Antigravity 会话不存在".into()); }
     let on_thread = bound_conversation(store, session_id).as_deref() == snapshot["threadId"].as_str();
-    if on_thread {
+    // Busy: save the preference only; the next new turn selects it before sending.
+    let mut deferred = defer_model_switch(&snapshot, on_thread);
+    if on_thread && !deferred {
         let id = selected["id"].as_str().unwrap_or(model);
-        if let Some(profile) = managed::session_profile(store, Client::Antigravity, session_id)? {
+        let switched = if let Some(profile) = managed::session_profile(store, Client::Antigravity, session_id)? {
             let conversation = bound_conversation(store, session_id);
             let page = verified_account_page(&profile, conversation.as_deref())?;
-            switch_model_with(id, |method, params| ui_call_on(&page.ws_url, method, params))?;
-        } else { switch_model(id)?; }
+            switch_model_with(id, |method, params| ui_call_on(&page.ws_url, method, params))
+        } else { switch_model(id) };
+        match switched {
+            Ok(()) => {}
+            // The turn started between the status read and the switch.
+            Err(error) if error.contains("正在回复") => deferred = true,
+            Err(error) => return Err(error),
+        }
     }
     store.mutate_sessions(|data| {
         if let Some(session) = data.sessions.iter_mut().find(|s| s.id == session_id) {
@@ -4316,7 +4363,12 @@ pub fn set_model_options(store: &Store, session_id: &str, model: &str, effort: &
         }
     })?;
     crate::bridge::request_state_push();
-    model_snapshot(store, session_id)
+    let mut result = model_snapshot(store, session_id)?;
+    if deferred {
+        result["note"] = json!(DEFERRED_MODEL_NOTE);
+        result["deferred"] = json!(true);
+    }
+    Ok(result)
 }
 
 pub(crate) fn bound_conversation(store: &Store, session_id: &str) -> Option<String> {
@@ -4334,11 +4386,33 @@ fn bound_linger_session(store: &Store, conversation: &str) -> Option<String> {
 }
 
 pub fn create_session(store: &Store, cwd: &str, model: Option<&str>) -> Result<Value, String> {
-    let cwd = match crate::commands::workspace::claim_from_grok_cli_cwd(cwd) {
+    let cwd_owned = match crate::commands::workspace::claim_from_grok_cli_cwd(cwd) {
         crate::commands::workspace::WorkspaceClaim::Authoritative(cwd) => cwd,
         _ => return Err("缺少有效项目目录".into()),
     };
-    let account = managed::profile_for_creation(store, Client::Antigravity, &cwd, model.unwrap_or("").trim())?;
+    let account = managed::profile_for_creation(store, Client::Antigravity, &cwd_owned, model.unwrap_or("").trim())?;
+    create_session_with_account(store, &cwd_owned, model, account)
+}
+
+pub(crate) fn create_session_for_profile(
+    store: &Store,
+    cwd: &str,
+    model: Option<&str>,
+    profile: Option<managed::Profile>,
+) -> Result<Value, String> {
+    let cwd_owned = match crate::commands::workspace::claim_from_grok_cli_cwd(cwd) {
+        crate::commands::workspace::WorkspaceClaim::Authoritative(cwd) => cwd,
+        _ => return Err("缺少有效项目目录".into()),
+    };
+    create_session_with_account(store, &cwd_owned, model, profile)
+}
+
+fn create_session_with_account(
+    store: &Store,
+    cwd: &str,
+    model: Option<&str>,
+    account: Option<managed::Profile>,
+) -> Result<Value, String> {
     let page = account.as_ref().map(|profile| verified_account_page(profile, None)).transpose()?;
     let chosen = model.unwrap_or("").trim();
     let preferred = if chosen.is_empty() { None } else {
@@ -4351,8 +4425,8 @@ pub fn create_session(store: &Store, cwd: &str, model: Option<&str>) -> Result<V
     let linger_id = format!("{ANTIGRAVITY_SESSION_PREFIX}draft-{}", crate::store::gen_id("local"));
     let seed = || {
         store.op_upsert_empty_session(&linger_id)?;
-        store.op_restamp_workspace(&linger_id, &cwd)?;
-        let title = Path::new(&cwd).file_name().and_then(|s| s.to_str()).unwrap_or("Antigravity");
+        store.op_restamp_workspace(&linger_id, cwd)?;
+        let title = Path::new(cwd).file_name().and_then(|s| s.to_str()).unwrap_or("Antigravity");
         store.op_set_provisional_title(&linger_id, title.into())?;
         store.mutate_sessions(|data| {
             let session = data.sessions.iter_mut().find(|s| s.id == linger_id).unwrap();
@@ -4400,6 +4474,20 @@ pub fn read_account_quota() -> Result<Value, String> {
     snapshot["port"] = json!(cdp_port());
     snapshot["label"] = json!("Antigravity");
     Ok(snapshot)
+}
+
+pub(crate) fn read_display_quota() -> Result<Value, String> {
+    let mut snapshot = ui_call("quota", &json!({"displayOnly":true}))?;
+    snapshot["active"] = json!(true);
+    snapshot["port"] = json!(cdp_port());
+    snapshot["label"] = json!("Antigravity");
+    Ok(snapshot)
+}
+
+pub(crate) fn registered_quota_display(profile: &managed::Profile) -> Result<Value, String> {
+    let page = native_page_at(accounts::port(profile.directory.as_deref())?, None)?;
+    let request = json!({"identity":profile.identity.key,"displayOnly":true});
+    ui_call_on_with_timeout(&page.ws_url, "quota", &request, Some(Duration::from_secs(8)))
 }
 
 pub(crate) fn managed_quota(profile: &managed::Profile, query: managed::QuotaQuery<'_>) -> Result<Value, String> {
@@ -5207,6 +5295,91 @@ mod tests {
             let other = find("chatgpt-draft-other");
             assert_eq!(other.title, "linger", "Antigravity sync must not touch other clients");
         });
+
+        drop(store);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn antigravity_submit_queues_while_replying_or_only_parked() {
+        let root = std::env::temp_dir().join(crate::store::gen_id("linger-antigravity-queue-"));
+        let store = Store::load(root.clone());
+        let id = "antigravity-draft-queue";
+        let live_id = "antigravity-draft-live-wait";
+        store
+            .mutate_sessions(|data| {
+                data.sessions = serde_json::from_value(json!([
+                    {"id": id, "title": "Queue test", "platform": "antigravity", "messages": []},
+                    {"id": live_id, "title": "Live wait test", "platform": "antigravity", "messages": []}
+                ]))
+                .unwrap();
+            })
+            .unwrap();
+
+        let wait = WaitState::default();
+        wait.start_replying_from_user(id, id);
+        let result = submit(&store, &wait, id, "queued while replying".into(), Vec::new());
+        assert_eq!(
+            result.unwrap(),
+            Value::Bool(false),
+            "replying session must queue before touching CDP even if native stop button is absent"
+        );
+        assert!(store.read(|data| data.sessions.sessions[0].messages.is_empty()));
+
+        wait.end_replying_quietly(id);
+        assert!(wait.note_model_wait_open(id));
+        let model_wait = submit(&store, &wait, id, "queued during model wait".into(), Vec::new());
+        assert_eq!(
+            model_wait.unwrap(),
+            Value::Bool(false),
+            "pending model wait must queue before touching CDP"
+        );
+        assert!(store.read(|data| data.sessions.sessions[0].messages.is_empty()));
+
+        let make_request = |request_id: &str, session_id: &str, message: &str, mcp_client: Option<&str>| crate::wait::WaitRequest {
+            execution_report: None,
+            decision: None,
+            request_id: request_id.into(),
+            session_id: session_id.into(),
+            composer_id: None,
+            message: message.into(),
+            prompt: String::new(),
+            title: None,
+            followups: Vec::new(),
+            images: Vec::new(),
+            deadline_ms: 0,
+            progress_total_ms: 0,
+            mcp_client: mcp_client.map(str::to_owned),
+            grok_session_id: None,
+            tool_call_id: None,
+        };
+        wait.register_connection("park-conn".into(), None, None);
+        let (park_tx, _park_rx) = std::sync::mpsc::channel();
+        wait.enqueue(
+            make_request("req-parked", id, "parked wait", Some("grok")),
+            Some("park-conn".into()),
+            Some(park_tx),
+        );
+        wait.park_client("park-conn");
+        assert!(wait.only_parked_waits(id));
+        let parked = submit(&store, &wait, id, "queued while parked".into(), Vec::new());
+        assert_eq!(
+            parked.unwrap(),
+            Value::Bool(false),
+            "parked wait must queue instead of resolving or hitting CDP"
+        );
+        assert!(store.read(|data| data.sessions.sessions[0].messages.is_empty()));
+
+        // A live (unparked) wait must still resolve immediately even if the session was replying.
+        wait.start_replying_from_user(live_id, live_id);
+        let (live_tx, live_rx) = std::sync::mpsc::channel();
+        wait.enqueue(make_request("req-live", live_id, "ready", None), None, Some(live_tx));
+        let resolved = submit(&store, &wait, live_id, "answer live wait".into(), Vec::new());
+        assert_eq!(resolved.unwrap(), Value::Bool(true));
+        match live_rx.try_recv().expect("live wait should receive the reply immediately") {
+            crate::wait::BridgeReply::Resolve { text, .. } => assert_eq!(text, "answer live wait"),
+            other => panic!("unexpected bridge reply: {other:?}"),
+        }
 
         drop(store);
         let _ = fs::remove_dir_all(root);

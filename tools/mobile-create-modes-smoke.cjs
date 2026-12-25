@@ -415,6 +415,7 @@ if (out) fs.mkdirSync(out, { recursive: true });
       return;
     }
 
+    await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'no-preference' }]);
     for (const theme of ['light', 'dark']) {
       for (const [width, height] of [[320, 568], [390, 844], [430, 932], [844, 390], [320, 320]]) {
         await page.setViewport({ width, height, isMobile: true, hasTouch: true });
@@ -475,8 +476,32 @@ if (out) fs.mkdirSync(out, { recursive: true });
     await shot('swipe-dismissed');
     await open();
     assert.equal(await dragOffset(), 0, 'Reopening clears gesture styles');
-    point = await beginDrag(); await moveDrag(point, 0, 40, 2, 5);
-    await endDrag(); await waitClosed();
+    // Keep native dragging above. Exercise the velocity boundary with a controlled
+    // clock so CDP round trips cannot turn a short flick into a slow drag.
+    const shortSwipe = gap => page.evaluate(gap => {
+      const sheet = document.getElementById('create-mode-sheet');
+      const target = sheet.querySelector('.create-mode-handle');
+      let now = performance.now();
+      const fire = (type, y) => {
+        const touch = new Touch({ identifier: 1, target, clientX: 165, clientY: y });
+        target.dispatchEvent(new TouchEvent(type, {
+          bubbles: true, cancelable: true, changedTouches: [touch],
+          touches: type === 'touchend' ? [] : [touch],
+        }));
+      };
+      Object.defineProperty(performance, 'now', { configurable: true, value: () => now });
+      try {
+        fire('touchstart', 600);
+        now += gap; fire('touchmove', 620);
+        now += gap; fire('touchmove', 640);
+        now += 5; fire('touchend', 640);
+        return sheet.classList.contains('is-dismissing');
+      } finally { delete performance.now; }
+    }, gap);
+    assert.equal(await shortSwipe(60), false);
+    await waitSnapped();
+    assert.equal(await shortSwipe(20), true);
+    await waitClosed();
 
     // Compact screens keep native option scrolling; header swipes still close.
     await page.setViewport({ width: 390, height: 240, isMobile: true, hasTouch: true });
@@ -495,7 +520,13 @@ if (out) fs.mkdirSync(out, { recursive: true });
     await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
     await open(); point = await beginDrag(); await moveDrag(point, 0, 110);
     await endDrag(); await waitClosed();
-    await page.emulateMediaFeatures([]);
+    await open();
+    assert.equal(await page.evaluate(() => {
+      document.getElementById('create-mode-backdrop').click();
+      return document.getElementById('create-mode-sheet').hidden && !document.getElementById('list-screen').inert;
+    }), true, 'Reduced motion closes synchronously');
+    await waitClosed();
+    await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'no-preference' }]);
 
     await open();
     await page.evaluate(() => history.back()); await waitClosed();
@@ -531,7 +562,11 @@ if (out) fs.mkdirSync(out, { recursive: true });
     assert.equal(await page.evaluate(() => document.activeElement.id), 'create-conversation');
     assert.deepEqual(await choiceFocusStyle(), { outline: 'none', labelDecoration: 'underline' },
       'Keyboard activation underlines the focused choice');
-    await page.keyboard.press('Escape'); await waitClosed();
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Enter');
+    await waitClosed();
+    assert.equal(await page.$eval('#compose-sheet', el => el.hidden), true, 'Enter during dismissal is inert');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'compose-btn');
 
     await open();
     await page.mouse.move(195, 80);
@@ -546,7 +581,27 @@ if (out) fs.mkdirSync(out, { recursive: true });
       'The pressed backdrop still covers the viewport: ' + backdropInsets.join(', '));
     await page.mouse.up();
     await waitClosed();
-    await open(); await page.touchscreen.tap(2, 2); await waitClosed();
+    await open();
+    const outsideTap = await page.evaluate(() => {
+      const backdrop = document.getElementById('create-mode-backdrop');
+      const before = getComputedStyle(backdrop).webkitTapHighlightColor;
+      backdrop.click();
+      return {
+        highlight: before,
+        hitDuringExit: document.elementFromPoint(2, 2)?.id,
+        listInert: document.getElementById('list-screen').inert,
+      };
+    });
+    assert.deepEqual(outsideTap, {
+      highlight: 'rgba(0, 0, 0, 0)', hitDuringExit: 'create-mode-backdrop', listInert: true,
+    }, 'The full-screen backdrop never paints a tap highlight or passes taps during exit');
+    await waitClosed();
+
+    await open();
+    await page.touchscreen.tap(2, 2);
+    await page.touchscreen.tap(2, 2);
+    await waitClosed();
+    assert.equal(await page.$eval('#chat-screen', el => el.hidden), true);
 
     await open(); await tap('#create-conversation');
     await page.waitForSelector('#compose-sheet:not([hidden])');
@@ -570,6 +625,15 @@ if (out) fs.mkdirSync(out, { recursive: true });
     await page.waitForFunction(() => !lingerWorkflows.state.open && !history.state?.lingerWorkflow);
     assert.ok(await page.$eval('#create-mode-sheet', element => element.hidden), 'Workflow back returns directly to the list');
     assert.equal(await page.$('#workflow-manage'), null, 'The list menu has no duplicate workflow entry');
+    await open();
+    await page.evaluate(() => {
+      // A cached workflow module resolves in the next microtask, during exit.
+      document.getElementById('workflow-launch').click();
+      document.getElementById('create-mode-backdrop').click();
+    });
+    await waitClosed();
+    assert.equal(await page.evaluate(() => !!(lingerWorkflows.state.open || history.state?.lingerWorkflow)), false,
+      'Cancellation invalidates pending workflow navigation');
     await open(); await tap('#workflow-launch');
     await page.waitForSelector('#linger-workflows:not([hidden])');
     assert.equal(await page.$eval('#list-tools', element => element.open), false);

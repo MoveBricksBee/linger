@@ -1,0 +1,148 @@
+/* 标题栏额度圆环。摘掉 index.html 里对应的 link 即回滚。 */
+.linger-ui-titlebar.linger-ui-titlebar:has(.linger-quota:is(:hover, :focus-within, .is-open)) {
+  position: relative;
+  z-index: 40;
+  overflow: visible;
+  container-type: normal;
+}
+.linger-quota {
+  position: relative;
+  flex: none;
+  margin-right: 0;
+}
+.linger-client-quota {
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+.linger-quota__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: auto;
+  height: 28px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #3fb950;
+  cursor: default;
+}
+.linger-quota__btn[aria-expanded] { cursor: pointer; }
+.linger-quota__btn svg { flex: none; }
+.linger-quota__summary {
+  color: var(--linger-ui-text-secondary, var(--linger-ui-text));
+  font-size: var(--linger-ui-fs-11, 11px);
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.linger-quota__btn:hover,
+.linger-quota:focus-within .linger-quota__btn {
+  background: color-mix(in srgb, var(--linger-ui-text, #e6e6f0) 8%, transparent);
+}
+.linger-quota--high .linger-quota__btn { color: #d29922; }
+.linger-quota--full,
+.linger-quota--error { color: #f85149; }
+.linger-quota--full .linger-quota__btn,
+.linger-quota--error .linger-quota__btn { color: #f85149; }
+.linger-quota__ring-track,
+.linger-quota__ring-arc,
+.linger-quota__ring-dash {
+  fill: none;
+  stroke: currentColor;
+}
+.linger-quota__ring-track {
+  opacity: 0.28;
+  stroke-width: 2.2;
+}
+.linger-quota__ring-arc {
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  transform: rotate(-90deg);
+  transform-origin: 11px 11px;
+}
+.linger-quota__ring-dash {
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.linger-quota__pop {
+  display: none;
+  /* 标题栏高度紧凑，而且 container-type 会把溢出裁掉。
+     固定到视口，再由脚本把整张卡片挪进窗口，周期时分才不会被裁掉。 */
+  position: fixed;
+  z-index: 80;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: calc(100vw - 16px);
+  padding: 8px 10px;
+  border: 1px solid var(--linger-ui-elevation-border, #ffffff14);
+  border-radius: 8px;
+  background: var(--linger-ui-surface-elevated, var(--linger-ui-surface-2, #1c2128));
+  box-shadow: 0 10px 28px #00000066;
+  color: var(--linger-ui-text, #e6e6f0);
+}
+.linger-quota__pop::before {
+  content: "";
+  position: absolute;
+  right: 0;
+  bottom: 100%;
+  left: 0;
+  height: 10px;
+}
+.linger-quota:is(:hover, :focus-within, .is-open) .linger-quota__pop {
+  display: block;
+}
+.linger-quota.is-open .linger-quota__pop {
+  min-width: min(260px, calc(100vw - 16px));
+  max-height: max(160px, calc(100dvh - 90px));
+  overflow: auto;
+}
+.linger-quota__who,
+.linger-quota__row,
+.linger-quota__time {
+  font-size: 12px;
+  line-height: 1.45;
+}
+.linger-quota__who {
+  margin-bottom: 4px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.linger-quota__row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.linger-quota__row span:first-child {
+  flex: none;
+}
+.linger-quota__row span:last-child {
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.linger-quota__time {
+  margin-top: 6px;
+  color: var(--linger-ui-text-secondary, #9a9aad);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.linger-quota__time + .linger-quota__time {
+  margin-top: 2px;
+}
+.linger-quota__usage-group + .linger-quota__usage-group {
+  margin-top: 9px;
+}
+.linger-quota__reset {
+  color: var(--linger-ui-text-secondary, #9a9aad);
+  font-size: 11px;
+  line-height: 1.45;
+}
+.linger-quota__err {
+  margin-top: 4px;
+  color: var(--linger-ui-danger-text, #f85149);
+  font-size: 11px;
+}

@@ -331,6 +331,44 @@ fn complete_cursor_stop(
     Ok(result)
 }
 
+fn cursor_quota_error_code(status: &Value) -> Option<&'static str> {
+    let code = status
+        .pointer("/error/code")
+        .or_else(|| status.get("errorCode"))
+        .or_else(|| status.pointer("/errorDetails/error"))
+        .and_then(Value::as_str)?;
+    match code {
+        "ERROR_FREE_USER_RATE_LIMIT" => Some("cursor_free_user_rate_limit"),
+        "ERROR_FREE_USER_USAGE_LIMIT" => Some("cursor_free_user_usage_limit"),
+        "ERROR_PRO_USER_USAGE_LIMIT" => Some("cursor_pro_user_usage_limit"),
+        "ERROR_OUT_OF_USAGE" => Some("cursor_out_of_usage"),
+        _ => None,
+    }
+}
+
+fn cursor_quota_failure(status: &Value) -> Option<super::adapter::DeliveryFailure> {
+    if status["status"].as_str() == Some("aborted") {
+        return None;
+    }
+    if let Some(reason) = cursor_quota_error_code(status) {
+        let reading = crate::quota::cursor_quota_fresh().ok();
+        let reset_at_ms = reading.as_ref().and_then(|(_, parsed)| parsed.reset_at_ms());
+        return Some(super::adapter::DeliveryFailure::QuotaExhausted {
+            reason: reason.into(),
+            account_id: reading.map(|(key, _)| key),
+            reset_at_ms,
+        });
+    }
+    let (account_id, parsed) = crate::quota::cursor_quota_fresh().ok()?;
+    parsed.is_exhausted().then(|| {
+        super::adapter::DeliveryFailure::QuotaExhausted {
+            reason: "cursor_usage_exhausted".into(),
+            account_id: Some(account_id),
+            reset_at_ms: parsed.reset_at_ms(),
+        }
+    })
+}
+
 pub(super) fn watch(app: &AppHandle, run: &WorkflowRun, a: &StepAttempt) -> Result<()> {
     if run.definition.steps[a.step_index].target.engine == "cursor" {
         let db = SqliteBubbles::default_path().map(SqliteBubbles::new);
@@ -362,7 +400,7 @@ pub(super) fn watch(app: &AppHandle, run: &WorkflowRun, a: &StepAttempt) -> Resu
                 // A prompt delivered as an MCP tool result does not create a native
                 // user bubble. The next MCP wait carries completion through ingress.
                 // A native final answer can also prove identity with its result block.
-                if let Some(origin) =
+                let mut turn = if let Some(origin) =
                     cursor_wait_origin(&store, a).filter(|_| native.user.trim() != a.prompt.trim())
                 {
                     if !origin.is_empty() && native.user_key != origin {
@@ -376,18 +414,20 @@ pub(super) fn watch(app: &AppHandle, run: &WorkflowRun, a: &StepAttempt) -> Resu
                         )
                         .is_ok()
                     });
-                    return Some((
-                        true,
-                        VisibleTurn {
-                            matched: true,
-                            body: native.answer.filter(|_| matched),
-                            ..Default::default()
-                        },
-                    ));
-                }
-                let mut turn = exchange(&a.prompt, &native.user, native.answer);
+                    if origin.is_empty() && !matched { return Some((true, VisibleTurn::default())); }
+                    VisibleTurn {
+                        matched: true,
+                        body: native.answer.filter(|_| matched),
+                        ..Default::default()
+                    }
+                } else {
+                    exchange(&a.prompt, &native.user, native.answer)
+                };
                 turn.failed = status["hasError"] == true
                     || matches!(status["status"].as_str(), Some("aborted" | "failed"));
+                if turn.failed && turn.matched {
+                    turn.failure = cursor_quota_failure(&status);
+                }
                 Some((true, turn))
             },
         )
@@ -450,5 +490,29 @@ mod tests {
         assert!(complete_cursor_stop(&wait, session, &current, json!({"ok":true})).is_ok());
         assert!(wait.pending_request_ids(session).is_empty());
         assert_eq!(wait.pending_request_ids(other), ["other"]);
+    }
+
+    #[test]
+    fn cursor_quota_error_code_accepts_only_rolling_usage_enums() {
+        assert_eq!(
+            cursor_quota_error_code(&json!({"errorDetails":{"error":"ERROR_OUT_OF_USAGE"}})),
+            Some("cursor_out_of_usage")
+        );
+        assert_eq!(
+            cursor_quota_error_code(&json!({"errorCode":"ERROR_FREE_USER_RATE_LIMIT"})),
+            Some("cursor_free_user_rate_limit")
+        );
+        assert_eq!(
+            cursor_quota_error_code(&json!({"error":{"code":"ERROR_RATE_LIMITED_CHANGEABLE"}})),
+            None
+        );
+        assert_eq!(
+            cursor_quota_error_code(&json!({"error":{"code":"ERROR_USER_ABORTED_REQUEST"}})),
+            None
+        );
+        assert_eq!(
+            cursor_quota_error_code(&json!({"message":"429 usage limit exceeded"})),
+            None
+        );
     }
 }

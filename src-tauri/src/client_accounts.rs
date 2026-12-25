@@ -27,6 +27,7 @@ pub(crate) mod grok;
 pub(crate) mod grok_bot;
 pub(crate) mod kiro;
 pub(crate) mod managed;
+pub(crate) mod switch;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Client {
@@ -72,7 +73,7 @@ impl Client {
             Self::Claude => "Claude Code",
             Self::Grok => "Grok CLI",
             Self::Kiro => "Kiro CLI",
-            Self::Cursor => "Cursor",
+            Self::Cursor => "Grok Build",
             Self::Antigravity => "Antigravity",
             Self::GrokBot => "Grok Bot",
         }
@@ -96,18 +97,36 @@ impl Client {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Profile {
-    id: String,
-    directory: PathBuf,
-    user_id: String,
-    account_id: String,
-    label: String,
+pub(super) struct Profile {
+    pub(super) id: String,
+    pub(super) directory: PathBuf,
+    pub(super) user_id: String,
+    pub(super) account_id: String,
+    pub(super) label: String,
 }
 
-struct DesktopLogin {
-    user_id: String,
-    account_id: String,
-    email: Option<String>,
+#[derive(Clone)]
+pub(super) struct DesktopLogin {
+    pub(super) user_id: String,
+    pub(super) account_id: String,
+    pub(super) email: Option<String>,
+}
+
+pub(super) fn desktop_login_matches(login: &DesktopLogin, profile: &Profile) -> bool {
+    login.matches(profile)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaskResumePolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allowed_account_ids: Vec<String>,
+    #[serde(default)]
+    pub allowed_workspaces: Vec<String>,
+    #[serde(default)]
+    pub policy_revision: u64,
 }
 
 #[cfg(test)]
@@ -183,6 +202,8 @@ struct Registry {
     retry_at: Option<i64>,
     #[serde(default, skip_serializing_if = "current::Ignored::is_empty")]
     ignored_current: current::Ignored,
+    #[serde(default)]
+    task_resume: TaskResumePolicy,
 }
 
 impl current::Registry for Registry {
@@ -209,6 +230,28 @@ impl Registry {
             Some(id) => self.accounts.iter().find(|p| &p.id == id),
             None => desktop?.profile(&self.accounts),
         }
+    }
+
+    fn verify_desktop_alignment(&self, id: &str, desktop: Option<&DesktopLogin>) -> Result<(), String> {
+        let profile = self.accounts.iter().find(|profile| profile.id == id).ok_or("找不到目标账号")?;
+        let login = desktop.ok_or("无法核验 ChatGPT 桌面端登录，请在官方客户端切换后重新核对。未修改静默默认。")?;
+        if !login.matches(profile) {
+            return Err("桌面端登录尚未切换到目标账号，请在 ChatGPT 官方客户端切换后重新核对。未修改静默默认。".into());
+        }
+        Ok(())
+    }
+
+    fn alignment_view(&self, id: &str, desktop: Option<&DesktopLogin>) -> Value {
+        let mut view = self.view(desktop);
+        let aligned = view["desktopAccount"]["id"].as_str() == Some(id)
+            && view["silentDefaultId"].as_str() == Some(id);
+        view["alignmentVerified"] = json!(aligned);
+        view["note"] = if aligned {
+            json!("已核对桌面登录和新静默默认。已有会话不变。")
+        } else {
+            json!("桌面端登录或静默默认已变化，无法确认两者一致，请重新检查。已有会话不变。")
+        };
+        view
     }
 
     fn desktop_for_routing(&self) -> Option<DesktopLogin> {
@@ -238,8 +281,11 @@ impl Registry {
         };
         json!({"accounts":rows,"activeId":active_id,
             "silentDefaultId":self.active_id,"desktopAccount":desktop_account,"revision":self.revision,
+            "assistedAlignment":true,
+            "switchSupported":true,
             "automatic":self.automatic,"note":note,"retryAt":if exhausted { self.retry_at } else { None },
-            "exhausted":exhausted})
+            "exhausted":exhausted,
+            "taskResumePolicy":self.task_resume})
     }
 
     fn exhausted_for(&self, id: Option<&String>) -> bool {
@@ -315,8 +361,197 @@ fn reorder_backups<T: Clone>(
     Ok(())
 }
 
-fn has_bound_session(store: &Store, owns: impl Fn(&crate::store::Session) -> bool) -> bool {
-    store.read(|data| data.sessions.sessions.iter().chain(data.sessions.deleted_sessions.iter().map(|row| &row.session)).any(owns))
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BoundCounts {
+    live: usize,
+    deleted: usize,
+}
+
+impl BoundCounts {
+    fn is_empty(self) -> bool {
+        self.live == 0 && self.deleted == 0
+    }
+
+    fn summary(self) -> String {
+        match (self.live, self.deleted) {
+            (live, 0) => format!("{live} 个活跃会话"),
+            (0, deleted) => format!("{deleted} 个回收站会话"),
+            (live, deleted) => format!("{live} 个活跃会话、{deleted} 个回收站会话"),
+        }
+    }
+}
+
+fn codex_bound_id(session: &crate::store::Session) -> Option<&str> {
+    session
+        .extra
+        .get("chatgptClientAccountBinding")
+        .and_then(|value| value["id"].as_str())
+}
+
+fn attach_bound_counts(
+    view: &mut Value,
+    store: &Store,
+    id_of: impl Fn(&crate::store::Session) -> Option<&str>,
+) {
+    let counts = store.read(|data| {
+        let mut map: HashMap<String, BoundCounts> = HashMap::new();
+        for session in &data.sessions.sessions {
+            if let Some(id) = id_of(session) {
+                map.entry(id.to_owned()).or_default().live += 1;
+            }
+        }
+        for row in &data.sessions.deleted_sessions {
+            if let Some(id) = id_of(&row.session) {
+                map.entry(id.to_owned()).or_default().deleted += 1;
+            }
+        }
+        map
+    });
+    if let Some(rows) = view.get_mut("accounts").and_then(Value::as_array_mut) {
+        for row in rows {
+            let entry = row["id"]
+                .as_str()
+                .and_then(|id| counts.get(id))
+                .copied()
+                .unwrap_or_default();
+            row["boundSessions"] = json!({"live": entry.live, "deleted": entry.deleted});
+        }
+    }
+}
+
+fn check_expected_bound(request: &Value, key: &str, actual: usize) -> Result<(), String> {
+    if let Some(expected) = request.get(key) {
+        if !expected.as_u64().is_some_and(|limit| (actual as u64) <= limit) {
+            return Err("关联会话数量已变化，请刷新并重新确认后再删除".into());
+        }
+    }
+    Ok(())
+}
+
+fn unbind_bound_sessions_for_remove(
+    store: &Store,
+    request: &Value,
+    session_label: &str,
+    is_running: &impl Fn(&str) -> bool,
+    owns: impl Fn(&crate::store::Session) -> bool,
+    unbind: impl Fn(&mut crate::store::Session),
+) -> Result<BoundCounts, String> {
+    use std::collections::HashSet;
+    let (live_ids, deleted_ids) = store.read(|data| {
+        let live = data
+            .sessions
+            .sessions
+            .iter()
+            .filter(|session| owns(session))
+            .map(|session| session.id.clone())
+            .collect::<Vec<_>>();
+        let deleted = data
+            .sessions
+            .deleted_sessions
+            .iter()
+            .filter(|row| owns(&row.session))
+            .map(|row| row.session.id.clone())
+            .collect::<Vec<_>>();
+        (live, deleted)
+    });
+    let counts = BoundCounts {
+        live: live_ids.len(),
+        deleted: deleted_ids.len(),
+    };
+    if counts.is_empty() {
+        return Ok(counts);
+    }
+    let running = live_ids
+        .iter()
+        .filter(|id| store.session_change_busy(id) || is_running(id))
+        .count();
+    if running > 0 {
+        return Err(format!(
+            "仍有 {running} 个关联会话正在执行或投递中，请先停止或等待完成后再删除此账号"
+        ));
+    }
+    if request["confirmUnbind"] != true {
+        return Err(format!(
+            "已有{session_label}绑定此账号（{}），确认后可解绑并删除",
+            counts.summary()
+        ));
+    }
+    check_expected_bound(request, "expectedLive", counts.live)?;
+    check_expected_bound(request, "expectedDeleted", counts.deleted)?;
+    let checked_live: HashSet<&str> = live_ids.iter().map(String::as_str).collect();
+    let mut plan_error: Option<String> = None;
+    let committed = store.commit_session_metadata(
+        |sessions| {
+            let mut planned_live = 0usize;
+            let mut planned_deleted = 0usize;
+            let mut ids = HashSet::new();
+            for session in &sessions.sessions {
+                if owns(session) {
+                    if !checked_live.contains(session.id.as_str()) {
+                        plan_error = Some("关联会话列表已变化，请刷新并重新确认后再删除".into());
+                        return None;
+                    }
+                    planned_live += 1;
+                    ids.insert(session.id.clone());
+                }
+            }
+            for row in &sessions.deleted_sessions {
+                if owns(&row.session) {
+                    planned_deleted += 1;
+                    ids.insert(row.session.id.clone());
+                }
+            }
+            if planned_live == 0 && planned_deleted == 0 {
+                return None;
+            }
+            if let Err(err) = check_expected_bound(request, "expectedLive", planned_live)
+                .and_then(|()| check_expected_bound(request, "expectedDeleted", planned_deleted))
+            {
+                plan_error = Some(err);
+                return None;
+            }
+            Some((
+                ids,
+                BoundCounts {
+                    live: planned_live,
+                    deleted: planned_deleted,
+                },
+            ))
+        },
+        |sessions, (ids, _)| {
+            for session in &mut sessions.sessions {
+                if ids.contains(&session.id) && owns(session) {
+                    unbind(session);
+                }
+            }
+            for row in &mut sessions.deleted_sessions {
+                if ids.contains(&row.session.id) && owns(&row.session) {
+                    unbind(&mut row.session);
+                }
+            }
+        },
+    )?;
+    if let Some(err) = plan_error {
+        return Err(err);
+    }
+    Ok(committed.map(|(_, counts)| counts).unwrap_or_default())
+}
+
+fn registry_save_error_after_unbind(unbound: BoundCounts, error: String) -> String {
+    if unbound.is_empty() {
+        error
+    } else {
+        format!(
+            "已解除 {} 绑定，但账号登记保存失败，请刷新后重试删除：{error}",
+            unbound.summary()
+        )
+    }
+}
+
+fn append_unbind_note(note: &mut String, unbound: BoundCounts) {
+    if !unbound.is_empty() {
+        note.push_str(&format!("（已解除 {} 绑定）", unbound.summary()));
+    }
 }
 
 fn load(root: &Path) -> Result<Registry, String> {
@@ -362,28 +597,29 @@ fn commit<G>(
     state: Registry,
     check: &impl Fn() -> Result<G, String>,
 ) -> Result<Registry, String> {
-    commit_with(root, state, check, || Ok(()))
+    commit_with(root, state, check, |_| Ok(BoundCounts::default()))
 }
 
 fn commit_with<G>(
     root: &Path,
     mut state: Registry,
     check: &impl Fn() -> Result<G, String>,
-    before_write: impl FnOnce() -> Result<(), String>,
+    before_write: impl FnOnce(&mut Registry) -> Result<BoundCounts, String>,
 ) -> Result<Registry, String> {
     let _authorization = check()?;
     let _guard = repository_lock(root, Client::Codex)?;
     if load(root)?.revision != state.revision {
         return Err(STALE.into());
     }
-    before_write()?;
+    let unbound = before_write(&mut state)?;
     if state.note != ALL_EXHAUSTED {
         state.exhausted_id = None;
         state.retry_at = None;
     }
     state.revision += 1;
     state.selection_version = 1;
-    write_registry(root, Client::Codex, &state)?;
+    write_registry(root, Client::Codex, &state)
+        .map_err(|error| registry_save_error_after_unbind(unbound, error))?;
     crate::bridge::request_state_push();
     Ok(state)
 }
@@ -412,6 +648,99 @@ fn identity(usage: &Value) -> Result<(&str, &str), String> {
         nonempty("user_id").ok_or(UNKNOWN)?,
         nonempty("account_id").ok_or(UNKNOWN)?,
     ))
+}
+
+// Display-only snapshots. Never feed these historical observations into
+// account selection, task delivery or quota recovery decisions.
+type QuotaKey = (PathBuf, String, PathBuf, String, String);
+fn quota_key(root: &Path, profile: &Profile) -> QuotaKey {
+    (root.to_owned(), profile.id.clone(), profile.directory.clone(),
+        profile.user_id.clone(), profile.account_id.clone())
+}
+fn account_quota_cache() -> &'static std::sync::Mutex<HashMap<QuotaKey, Value>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<QuotaKey, Value>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+fn display_quota(usage: &Value, now: i64) -> Value {
+    let window = |value: &Value| -> Value {
+        if !value.is_object() { return Value::Null; }
+        let remaining = value["used_percent"].as_f64()
+            .filter(|n| n.is_finite() && (0.0..=100.0).contains(n))
+            .map(|n| 100.0 - n);
+        json!({"remainingPercent":remaining,
+            "durationSeconds":value["limit_window_seconds"].as_i64().filter(|n| *n > 0),
+            "resetsAt":value["reset_at"].as_i64().filter(|n| *n > 0)})
+    };
+    let limits = &usage["rate_limit"];
+    json!({"checkedAt":now,"status":"observed",
+        "primary":window(&limits["primary_window"]),
+        "secondary":window(&limits["secondary_window"]),
+        "restricted":!usage["limit_reason"].is_null()})
+}
+fn cached_current_display(profile: &Profile, snapshot: &Value) -> Option<Value> {
+    if snapshot["authMode"] != "chatgpt" || !snapshot["error"].is_null()
+        || snapshot["userId"] != profile.user_id || snapshot["accountId"] != profile.account_id {
+        return None;
+    }
+    let checked = snapshot["updatedAt"].as_i64().filter(|n| *n > 0)?;
+    let window = |value: &Value| {
+        if !value.is_object() { return Value::Null; }
+        json!({"used_percent":value["usedPercent"],"reset_at":value["resetsAt"],
+            "limit_window_seconds":value["windowDurationMins"].as_i64().and_then(|n|n.checked_mul(60))})
+    };
+    Some(display_quota(&json!({"limit_reason":snapshot["limitReason"],"rate_limit":{
+        "primary_window":window(&snapshot["primary"]),
+        "secondary_window":window(&snapshot["secondary"])}}), checked))
+}
+fn attach_account_quotas(root: &Path, registry: &Registry, view: &mut Value) {
+    let current = crate::quota::chatgpt_cached();
+    view["accountQuotaSupported"] = json!(true);
+    let cache = account_quota_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rows) = view["accounts"].as_array_mut() {
+        for row in rows {
+            if let Some(profile) = registry.accounts.iter().find(|p| row["id"] == p.id) {
+                let explicit = cache.get(&quota_key(root, profile));
+                let current = cached_current_display(profile, &current);
+                let newest = current.filter(|q| q["checkedAt"].as_i64() > explicit.and_then(|v|v["checkedAt"].as_i64()));
+                row["quota"] = newest.or_else(|| explicit.cloned())
+                    .unwrap_or_else(|| json!({"status":"unknown"}));
+            }
+        }
+    }
+}
+fn refresh_account_quota<G>(
+    root: &Path, request: &Value, check: &impl Fn() -> Result<G, String>,
+) -> Result<Registry, String> {
+    // One explicit user-requested read at a time, no background polling of
+    // registered logins and no model requests. Do not hold the pairing lock
+    // across a slow native read.
+    static PROBE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _probe = PROBE.try_lock().map_err(|_| "已有账号额度查询正在进行，请稍后再试")?;
+    let state = load(root)?;
+    if Some(state.revision) != request["revision"].as_u64() { return Err(STALE.into()); }
+    let id = request["id"].as_str().ok_or("缺少账号")?;
+    let profile = state.accounts.iter().find(|p| p.id == id).ok_or("找不到目标账号")?;
+    let key = quota_key(root, profile);
+    // Authorization is checked again before returning or caching any result.
+    check()?;
+    let receipt = crate::quota::registered_profile_usage(&profile.directory, "",
+        Instant::now() + Duration::from_secs(12));
+    let now = crate::store::now_ms();
+    let quota = match receipt {
+        Ok(usage) if validate(profile, &usage).is_ok() => display_quota(&usage, now),
+        _ => json!({"checkedAt":now,"status":"unavailable"}),
+    };
+    let _authorization = check()?;
+    let latest = load(root)?;
+    if latest.revision != state.revision || !latest.accounts.iter().any(|p| quota_key(root,p) == key) {
+        return Err(STALE.into());
+    }
+    let mut cache = account_quota_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|k,_| k.0.as_path() != root || latest.accounts.iter().any(|p| &quota_key(root,p) == k));
+    if cache.len() >= 128 && !cache.contains_key(&key) { cache.clear(); }
+    cache.insert(key, quota);
+    Ok(latest)
 }
 
 fn validate(profile: &Profile, usage: &Value) -> Result<(), String> {
@@ -574,18 +903,28 @@ fn observe_codex_with(
     if let Some(profile) = login.profile(&state.accounts) {
         return Ok(current::Observed::Registered { id: profile.id.clone(), label: profile.label.clone() });
     }
-    let directory = directory()?;
-    let profile = registration_profile(directory.clone(), &usage(&directory)?)?;
+    let result = directory().and_then(|directory| {
+        let profile = registration_profile(directory.clone(), &usage(&directory)?)?;
+        Ok((directory, profile))
+    });
     if !desktop().is_ok_and(|after| login.same_account(&after)) {
         return Err("ChatGPT 桌面端登录已变化，请重新检测".into());
     }
+    let visible = |message: &str| current::Observed::Visible {
+        label: login.email.clone().unwrap_or_else(|| "ChatGPT 桌面当前账号".into()),
+        message: message.into(),
+    };
+    let (directory, profile) = match result {
+        Ok(result) => result,
+        Err(_) => return Ok(visible("当前桌面登录已核验，默认 Codex 配置无法核验，仅显示当前账号"))
+    };
     if !login.matches(&profile) {
-        return Err("默认 Codex 配置与 ChatGPT 桌面端账号或工作区不一致，请导入对应配置".into());
+        return Ok(visible("默认 Codex 配置与 ChatGPT 桌面端账号或工作区不一致，仅显示桌面登录"));
     }
     if state.accounts.iter().any(|other| {
         other.directory == directory || same_file::is_same_file(&other.directory, &directory).unwrap_or(false)
     }) {
-        return Err(current::DIRECTORY_CHANGED.into());
+        return Ok(visible(current::DIRECTORY_CHANGED));
     }
     Ok(current::Observed::Candidate {
         digest: codex_digest(&profile),
@@ -605,19 +944,36 @@ pub(crate) fn handle_checked<G>(
     desktop: bool,
     check: impl Fn() -> Result<G, String>,
 ) -> Result<Value, String> {
+    handle_checked_with_running(store, request, desktop, check, &|_| false)
+}
+
+pub(crate) fn handle_checked_with_running<G>(
+    store: &Store,
+    request: Value,
+    desktop: bool,
+    check: impl Fn() -> Result<G, String>,
+    is_running: &impl Fn(&str) -> bool,
+) -> Result<Value, String> {
     match Client::from_request(&request)? {
-        Client::Codex => handle_codex(store, &request, desktop, &check),
-        Client::Claude => claude::handle(store, &request, desktop, &check),
-        client => managed::handle(store, client, &request, desktop, &check),
+        Client::Codex => handle_codex(store, &request, desktop, &check, is_running),
+        Client::Claude => claude::handle(store, &request, desktop, &check, is_running),
+        client => managed::handle(store, client, &request, desktop, &check, is_running),
     }
 }
 
 fn handle_codex<G>(
-    store: &Store, request: &Value, desktop: bool, check: &impl Fn() -> Result<G, String>,
+    store: &Store,
+    request: &Value,
+    desktop: bool,
+    check: &impl Fn() -> Result<G, String>,
+    is_running: &impl Fn(&str) -> bool,
 ) -> Result<Value, String> {
     let root = store.dir();
     if current::is_action(request) {
         return current::handle(root, Client::Codex, request, desktop, check, || load(root), observe_codex_current);
+    }
+    if switch::is_switch_action(request) {
+        return switch::handle(store, request, desktop, check, is_running);
     }
     check()?;
     let action = request["action"].as_str().ok_or("缺少账号操作")?;
@@ -625,7 +981,21 @@ fn handle_codex<G>(
     let desktop_login = || observed.get_or_init(DesktopLogin::current).as_ref();
     if action == "list" {
         let login = desktop_login();
-        let view = load(root)?.view(login);
+        let state = load(root)?;
+        let mut view = state.view(login);
+        attach_account_quotas(root, &state, &mut view);
+        attach_bound_counts(&mut view, store, codex_bound_id);
+        if let Some(op) = switch::active_operation_summary(root) {
+            view["switchOperation"] = op;
+        }
+        let _authorization = check()?;
+        return Ok(view);
+    }
+    if action == "refreshQuota" {
+        let state = refresh_account_quota(root, request, check)?;
+        let mut view = state.view(desktop_login());
+        attach_account_quotas(root, &state, &mut view);
+        attach_bound_counts(&mut view, store, codex_bound_id);
         let _authorization = check()?;
         return Ok(view);
     }
@@ -641,7 +1011,7 @@ fn handle_codex<G>(
             let usage = crate::quota::registered_profile_usage(&directory, "", deadline)?;
             register(&mut state, directory, &usage)?;
         }
-        "select" => {
+        "select" | "alignDesktop" => {
             let profile = state
                 .accounts
                 .iter()
@@ -649,6 +1019,9 @@ fn handle_codex<G>(
                 .ok_or("找不到目标账号")?;
             let usage = crate::quota::registered_profile_usage(&profile.directory, "", deadline)?;
             validate(profile, &usage)?;
+            if action == "alignDesktop" {
+                state.verify_desktop_alignment(id, desktop_login())?;
+            }
             state.note = format!("后续新静默会话默认使用 {}", profile.label);
             state.activate(id);
         }
@@ -668,31 +1041,132 @@ fn handle_codex<G>(
             }
             .into();
         }
-        "remove" if desktop => {
-            if state.active(desktop_login()).is_some_and(|p| p.id == id) {
-                return Err("请先选用其他默认账号".into());
+        "taskResumePolicy" => {
+            let enabled = request["enabled"]
+                .as_bool()
+                .unwrap_or(state.task_resume.enabled);
+            let allowed_accounts = if let Some(ids) = request["allowedAccountIds"].as_array() {
+                let mut valid = Vec::new();
+                for value in ids {
+                    let id = value.as_str().ok_or("无效的授权账号 ID")?;
+                    if !state.accounts.iter().any(|p| p.id == id) {
+                        return Err("授权列表包含未登记的账号，请刷新后重试".into());
+                    }
+                    if !valid.iter().any(|existing: &String| existing == id) {
+                        valid.push(id.to_owned());
+                    }
+                }
+                valid
+            } else {
+                state.task_resume.allowed_account_ids.clone()
+            };
+            let allowed_workspaces = if let Some(list) = request["allowedWorkspaces"].as_array() {
+                let mut workspaces = Vec::new();
+                for value in list {
+                    let ws = value
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("无效的项目路径")?;
+                    if !workspaces.iter().any(|existing: &String| existing == ws) {
+                        workspaces.push(ws.to_owned());
+                    }
+                }
+                workspaces
+            } else {
+                state.task_resume.allowed_workspaces.clone()
+            };
+            if enabled && allowed_accounts.len() < 2 {
+                return Err("请先选择至少两个允许参与任务续跑的已授权账号".into());
             }
+            state.task_resume.enabled = enabled;
+            state.task_resume.allowed_account_ids = allowed_accounts;
+            state.task_resume.allowed_workspaces = allowed_workspaces;
+            state.task_resume.policy_revision = state
+                .task_resume
+                .policy_revision
+                .checked_add(1)
+                .ok_or("策略版本超出上限")?;
+            state.note = if enabled {
+                "已开启额度用完后自动换号继续当前任务（仅作用于已授权账号和项目）"
+            } else {
+                "已关闭额度用完后自动换号继续当前任务"
+            }
+            .into();
+        }
+        "remove" => {
             let index = state.accounts.iter().position(|p| p.id == id).ok_or("找不到目标账号")?;
-            state.ignored_current.insert(codex_digest(&state.accounts.remove(index)));
-            state.note = "已从 Linger 移除此账号配置".into();
-            if state.automatic && state.accounts.len() < 2 {
-                state.automatic = false;
-                state.note = "已移除账号，仅剩一个客户端账号，自动切换已关闭".into();
+            let removed = state.accounts.remove(index);
+            state
+                .task_resume
+                .allowed_account_ids
+                .retain(|allowed| allowed != id);
+            if state.task_resume.enabled && state.task_resume.allowed_account_ids.len() < 2 {
+                state.task_resume.enabled = false;
+                state.task_resume.policy_revision =
+                    state.task_resume.policy_revision.saturating_add(1);
             }
+            let was_explicit_default = state.active_id.as_deref() == Some(id);
+            if was_explicit_default {
+                state.active_id = None;
+                state.generation = state
+                    .generation
+                    .checked_add(1)
+                    .ok_or("账号列表版本超出上限")?;
+            }
+            state.ignored_current.insert(codex_digest(&removed));
+            state.note = if state.automatic && state.accounts.len() < 2 {
+                state.automatic = false;
+                if state.accounts.is_empty() {
+                    "已移除账号，自动切换已关闭"
+                } else {
+                    "已移除账号，仅剩一个客户端账号，自动切换已关闭"
+                }
+            } else if was_explicit_default {
+                "已移除默认账号登记，未另选时将跟随桌面端"
+            } else {
+                "已从 Linger 移除此账号配置"
+            }
+            .into();
         }
         _ => return Err("此设备不支持该账号操作".into()),
     }
     let login = desktop_login();
-    let state = commit_with(root, state, check, || {
-        if action == "remove" && has_bound_session(store, |session| {
-            session.extra.get("chatgptClientAccountBinding")
-                .and_then(|value| value["id"].as_str()) == Some(id)
-        }) {
-            return Err("已有静默会话绑定此账号，无法移除".into());
+    let state = commit_with(root, state, check, |state| {
+        if action != "remove" {
+            return Ok(BoundCounts::default());
         }
-        Ok(())
+        let unbound = unbind_bound_sessions_for_remove(
+            store,
+            request,
+            "静默会话",
+            is_running,
+            |session| codex_bound_id(session) == Some(id),
+            |session| {
+                session.extra.remove("chatgptClientAccountBinding");
+                session.extra.remove("chatgptNativeRolloutPath");
+            },
+        )?;
+        append_unbind_note(&mut state.note, unbound);
+        Ok(unbound)
     })?;
-    Ok(state.view(login))
+    let refreshed_login = if action == "alignDesktop" { DesktopLogin::current() } else { None };
+    // The registry may have changed while the post-save identity check was in
+    // flight. Return the freshest revision instead of reporting stale success.
+    let state = if action == "alignDesktop" {
+        let _authorization = check()?;
+        load(root)?
+    } else {
+        state
+    };
+    let mut view = if action == "alignDesktop" {
+        state.alignment_view(id, refreshed_login.as_ref())
+    } else {
+        state.view(login)
+    };
+    attach_account_quotas(root, &state, &mut view);
+    attach_bound_counts(&mut view, store, codex_bound_id);
+    Ok(view)
 }
 
 /// Serialize publishing a new bound draft with account removal. Native probes
@@ -821,7 +1295,584 @@ fn route(
     Err(state.display_note())
 }
 
+pub(crate) enum WorkflowChatGptQuota {
+    Recovered,
+    SwitchTo {
+        profile_id: String,
+        label: String,
+        binding: Value,
+        exhausted_id: String,
+    },
+    AllExhausted {
+        reset_at_ms: Option<i64>,
+        exhausted_id: Option<String>,
+    },
+    Unavailable {
+        reason: String,
+    },
+    AccountMismatch {
+        reason: String,
+    },
+}
+
+fn min_reset(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+pub(crate) fn probe_workflow_chatgpt(
+    store: &Store,
+    current_binding: Option<&Value>,
+    model: &str,
+    candidates: &mut crate::workflows::types::QuotaCandidates,
+    deadline: Instant,
+) -> WorkflowChatGptQuota {
+    probe_workflow_chatgpt_with(
+        store,
+        current_binding,
+        model,
+        &candidates.excluded,
+        deadline,
+        &mut candidates.source_reset_ms,
+        &crate::quota::registered_profile_usage,
+    )
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum CandidateQueryOutcome {
+    SourceRecovered,
+    SwitchTo {
+        profile_id: String,
+        label: String,
+        binding: Value,
+        exhausted_id: String,
+        source_reset_ms: Option<i64>,
+    },
+    AllExhausted {
+        reset_at_ms: Option<i64>,
+        exhausted_id: Option<String>,
+        source_reset_ms: Option<i64>,
+        per_account_resets: HashMap<String, i64>,
+    },
+    ModelUnavailable {
+        reason: String,
+    },
+    QuotaUnknown {
+        reason: String,
+    },
+    AuthOrIdentityFailed {
+        reason: String,
+    },
+    NoAuthorizedBackup,
+}
+
+pub(crate) struct CandidateQueryInput<'a> {
+    pub current_binding: Option<&'a Value>,
+    pub model: &'a str,
+    pub effort: &'a str,
+    pub service_tier: &'a str,
+    pub allowed_ids: Option<&'a [String]>,
+    pub exclude_ids: &'a [String],
+    pub exhausted_until: &'a HashMap<String, i64>,
+    pub deadline: Instant,
+}
+
+fn options_supported_by_usage(usage: &Value, model: &str, effort: &str, service_tier: &str) -> bool {
+    if !model.is_empty() && usage["modelAvailable"] != true {
+        return false;
+    }
+    if effort.is_empty() && service_tier.is_empty() {
+        return true;
+    }
+    let Some(models) = usage["models"].as_array() else {
+        // When a usage fixture/probe does not return full model option metadata,
+        // callers enforce strict catalog validation in `validate_options` before draft creation.
+        return true;
+    };
+    let Some(item) = models.iter().find(|entry| entry["id"] == model) else {
+        return model.is_empty();
+    };
+    if !effort.is_empty()
+        && !item["efforts"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|e| e["id"] == effort))
+    {
+        return false;
+    }
+    if !service_tier.is_empty()
+        && !item["params"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["id"] == "serviceTier")
+            .any(|p| {
+                p["values"]
+                    .as_array()
+                    .is_some_and(|vals| vals.iter().any(|v| v["value"] == service_tier))
+            })
+    {
+        return false;
+    }
+    true
+}
+
+pub(crate) fn query_chatgpt_candidates(
+    store: &Store,
+    input: &CandidateQueryInput<'_>,
+) -> CandidateQueryOutcome {
+    query_chatgpt_candidates_with(store, input, &crate::quota::registered_profile_usage)
+}
+
+pub(crate) fn query_chatgpt_candidates_with(
+    store: &Store,
+    input: &CandidateQueryInput<'_>,
+    probe: &impl Fn(&Path, &str, Instant) -> Result<Value, String>,
+) -> CandidateQueryOutcome {
+    let state = match load(store.dir()) {
+        Ok(state) => state,
+        Err(reason) => return CandidateQueryOutcome::QuotaUnknown { reason },
+    };
+    let active = match input.current_binding {
+        Some(bound) if bound["unregistered"] == true => {
+            return match fallback_single_chatgpt_quota(bound) {
+                WorkflowChatGptQuota::Recovered => CandidateQueryOutcome::SourceRecovered,
+                WorkflowChatGptQuota::AllExhausted {
+                    reset_at_ms,
+                    exhausted_id,
+                } => CandidateQueryOutcome::AllExhausted {
+                    reset_at_ms,
+                    exhausted_id,
+                    source_reset_ms: reset_at_ms,
+                    per_account_resets: HashMap::new(),
+                },
+                WorkflowChatGptQuota::Unavailable { reason } => {
+                    CandidateQueryOutcome::QuotaUnknown { reason }
+                }
+                WorkflowChatGptQuota::AccountMismatch { reason } => {
+                    CandidateQueryOutcome::AuthOrIdentityFailed { reason }
+                }
+                WorkflowChatGptQuota::SwitchTo { .. } => CandidateQueryOutcome::NoAuthorizedBackup,
+            };
+        }
+        Some(bound) => match bound["id"]
+            .as_str()
+            .and_then(|id| state.accounts.iter().find(|p| p.id == id))
+        {
+            Some(profile) if matches_binding(profile, bound) => Some(profile),
+            _ => {
+                return CandidateQueryOutcome::AuthOrIdentityFailed {
+                    reason: "bound_account_unavailable".into(),
+                };
+            }
+        },
+        None => None,
+    };
+    let Some(active) = active else {
+        return CandidateQueryOutcome::AuthOrIdentityFailed {
+            reason: "original_identity_missing".into(),
+        };
+    };
+    let source = match probe(&active.directory, input.model, input.deadline) {
+        Ok(usage) => usage,
+        Err(reason) => return CandidateQueryOutcome::QuotaUnknown { reason },
+    };
+    if let Err(reason) = validate(active, &source) {
+        return CandidateQueryOutcome::AuthOrIdentityFailed { reason };
+    }
+    let now_ms = crate::store::now_ms();
+    match capacity(&source, input.model) {
+        Availability::Available => CandidateQueryOutcome::SourceRecovered,
+        Availability::Unknown => CandidateQueryOutcome::QuotaUnknown {
+            reason: "quota_unknown".into(),
+        },
+        Availability::Exhausted(reset_sec) => {
+            let source_reset_ms = reset_sec.map(|s| s.saturating_mul(1000));
+            let mut earliest_reset = source_reset_ms;
+            let mut per_account_resets = HashMap::new();
+            if let Some(ms) = source_reset_ms {
+                per_account_resets.insert(active.id.clone(), ms);
+            }
+            let mut eligible_candidates = 0usize;
+            let mut model_incompatible = 0usize;
+            let mut unknown_candidates = 0usize;
+            let mut exhausted_candidates = 0usize;
+            let mut auth_failed_candidates = 0usize;
+
+            for candidate in &state.accounts {
+                if Instant::now() >= input.deadline {
+                    break;
+                }
+                if candidate.id == active.id || candidate.account_id == active.account_id {
+                    continue;
+                }
+                if let Some(allowed) = input.allowed_ids {
+                    if !allowed.iter().any(|id| id == &candidate.id) {
+                        continue;
+                    }
+                }
+                eligible_candidates += 1;
+                if let Some(&until) = input.exhausted_until.get(&candidate.id) {
+                    if until > now_ms {
+                        exhausted_candidates += 1;
+                        earliest_reset = min_reset(earliest_reset, Some(until));
+                        per_account_resets.insert(candidate.id.clone(), until);
+                        continue;
+                    }
+                }
+                let attempt = input.deadline.min(Instant::now() + Duration::from_secs(8));
+                let Ok(usage) = probe(&candidate.directory, input.model, attempt) else {
+                    unknown_candidates += 1;
+                    continue;
+                };
+                if validate(candidate, &usage).is_err() {
+                    auth_failed_candidates += 1;
+                    continue;
+                }
+                match capacity(&usage, input.model) {
+                    Availability::Available => {
+                        if input.exclude_ids.iter().any(|id| id == &candidate.id) {
+                            continue;
+                        }
+                        if !options_supported_by_usage(
+                            &usage,
+                            input.model,
+                            input.effort,
+                            input.service_tier,
+                        ) {
+                            model_incompatible += 1;
+                            continue;
+                        }
+                        return CandidateQueryOutcome::SwitchTo {
+                            profile_id: candidate.id.clone(),
+                            label: candidate.label.clone(),
+                            binding: json!({
+                                "id": candidate.id,
+                                "revision": state.revision,
+                                "generation": state.generation,
+                                "userId": candidate.user_id,
+                                "accountId": candidate.account_id,
+                                "model": input.model,
+                            }),
+                            exhausted_id: active.id.clone(),
+                            source_reset_ms,
+                        };
+                    }
+                    Availability::Exhausted(cand_reset) => {
+                        exhausted_candidates += 1;
+                        let ms = cand_reset.map(|s| s.saturating_mul(1000));
+                        earliest_reset = min_reset(earliest_reset, ms);
+                        if let Some(ms) = ms {
+                            per_account_resets.insert(candidate.id.clone(), ms);
+                        }
+                    }
+                    Availability::Unknown => {
+                        unknown_candidates += 1;
+                    }
+                }
+            }
+
+            if eligible_candidates == 0 && input.allowed_ids.is_some() {
+                return CandidateQueryOutcome::NoAuthorizedBackup;
+            }
+            if exhausted_candidates == 0 && model_incompatible > 0 && unknown_candidates == 0 {
+                return CandidateQueryOutcome::ModelUnavailable {
+                    reason: "候选账号均不支持当前模型或推理档位".into(),
+                };
+            }
+            if exhausted_candidates == 0 && auth_failed_candidates > 0 && unknown_candidates == 0 {
+                return CandidateQueryOutcome::AuthOrIdentityFailed {
+                    reason: "候选账号登录身份已变化或授权失效".into(),
+                };
+            }
+            if exhausted_candidates == 0 && unknown_candidates > 0 && source_reset_ms.is_none() {
+                return CandidateQueryOutcome::QuotaUnknown {
+                    reason: "备用账号额度暂时无法确认".into(),
+                };
+            }
+            CandidateQueryOutcome::AllExhausted {
+                reset_at_ms: earliest_reset,
+                exhausted_id: Some(active.id.clone()),
+                source_reset_ms,
+                per_account_resets,
+            }
+        }
+    }
+}
+
+fn probe_workflow_chatgpt_with(
+    store: &Store,
+    current_binding: Option<&Value>,
+    model: &str,
+    exclude_ids: &[String],
+    deadline: Instant,
+    source_reset_ms: &mut Option<i64>,
+    probe: &impl Fn(&Path, &str, Instant) -> Result<Value, String>,
+) -> WorkflowChatGptQuota {
+    let empty_exhausted = HashMap::new();
+    let input = CandidateQueryInput {
+        current_binding,
+        model,
+        effort: "",
+        service_tier: "",
+        allowed_ids: None,
+        exclude_ids,
+        exhausted_until: &empty_exhausted,
+        deadline,
+    };
+    match query_chatgpt_candidates_with(store, &input, probe) {
+        CandidateQueryOutcome::SourceRecovered => WorkflowChatGptQuota::Recovered,
+        CandidateQueryOutcome::SwitchTo {
+            profile_id,
+            label,
+            binding,
+            exhausted_id,
+            source_reset_ms: src_reset,
+        } => {
+            *source_reset_ms = src_reset;
+            WorkflowChatGptQuota::SwitchTo {
+                profile_id,
+                label,
+                binding,
+                exhausted_id,
+            }
+        }
+        CandidateQueryOutcome::AllExhausted {
+            reset_at_ms,
+            exhausted_id,
+            source_reset_ms: src_reset,
+            ..
+        } => {
+            *source_reset_ms = src_reset;
+            WorkflowChatGptQuota::AllExhausted {
+                reset_at_ms,
+                exhausted_id,
+            }
+        }
+        CandidateQueryOutcome::ModelUnavailable { .. } | CandidateQueryOutcome::NoAuthorizedBackup => {
+            WorkflowChatGptQuota::AllExhausted {
+                reset_at_ms: *source_reset_ms,
+                exhausted_id: current_binding
+                    .and_then(|b| b["id"].as_str())
+                    .map(str::to_owned),
+            }
+        }
+        CandidateQueryOutcome::QuotaUnknown { reason } => {
+            WorkflowChatGptQuota::Unavailable { reason }
+        }
+        CandidateQueryOutcome::AuthOrIdentityFailed { reason } => {
+            WorkflowChatGptQuota::AccountMismatch { reason }
+        }
+    }
+}
+
+pub(crate) fn task_resume_policy(store: &Store) -> Result<TaskResumePolicy, String> {
+    load_task_resume_policy_from_dir(store.dir())
+}
+
+pub(crate) fn load_task_resume_policy_from_dir(dir: &Path) -> Result<TaskResumePolicy, String> {
+    Ok(load(dir)?.task_resume)
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ChatgptAccountOverview {
+    pub labels_by_id: HashMap<String, String>,
+    pub active_id: Option<String>,
+    pub active_label: Option<String>,
+}
+
+impl ChatgptAccountOverview {
+    pub(crate) fn active_json(&self) -> Value {
+        match (&self.active_id, &self.active_label) {
+            (Some(id), Some(label)) if !id.is_empty() && !label.is_empty() => {
+                json!({ "id": id, "label": label })
+            }
+            _ => Value::Null,
+        }
+    }
+
+    pub(crate) fn stamp_session(&self, row: &mut Value) {
+        let Some(obj) = row.as_object_mut() else {
+            return;
+        };
+        let is_chatgpt = obj.get("platform").and_then(Value::as_str) == Some("chatgpt")
+            || obj.get("id").and_then(Value::as_str).is_some_and(|id| id.starts_with("chatgpt-"));
+        if !is_chatgpt {
+            return;
+        }
+        if let Some(bound_id) = obj
+            .get(crate::platforms::chatgpt_native::ACCOUNT_BINDING)
+            .and_then(|v| v["id"].as_str())
+        {
+            if let Some(label) = self.labels_by_id.get(bound_id).filter(|s| !s.trim().is_empty()) {
+                obj.insert("chatgptBoundAccountLabel".into(), json!(label));
+            }
+        }
+        let active = self.active_json();
+        if !active.is_null() {
+            obj.insert("chatgptActiveAccount".into(), active);
+        }
+    }
+}
+
+pub(crate) fn chatgpt_account_overview(store: &Store) -> ChatgptAccountOverview {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+    type CacheKey = (Option<SystemTime>, u64);
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (CacheKey, ChatgptAccountOverview)>>> = OnceLock::new();
+
+    let path = Client::Codex.registry(store.dir());
+    let key: CacheKey = match fs::metadata(&path) {
+        Ok(meta) => (meta.modified().ok(), meta.len()),
+        Err(_) => return ChatgptAccountOverview::default(),
+    };
+    let map = CACHE.get_or_init(Default::default);
+    if let Ok(guard) = map.lock() {
+        if let Some((cached_key, overview)) = guard.get(&path) {
+            if *cached_key == key {
+                return overview.clone();
+            }
+        }
+    }
+    let overview = match load(store.dir()) {
+        Ok(state) => {
+            let labels_by_id: HashMap<String, String> = state
+                .accounts
+                .iter()
+                .filter(|p| !p.label.trim().is_empty())
+                .map(|p| (p.id.clone(), p.label.clone()))
+                .collect();
+            let active = state
+                .active_id
+                .as_deref()
+                .and_then(|id| state.accounts.iter().find(|p| p.id == id))
+                .or_else(|| (state.accounts.len() == 1).then(|| &state.accounts[0]));
+            ChatgptAccountOverview {
+                labels_by_id,
+                active_id: active.map(|p| p.id.clone()),
+                active_label: active.map(|p| p.label.clone()),
+            }
+        }
+        Err(_) => ChatgptAccountOverview::default(),
+    };
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(path, (key, overview.clone()));
+    }
+    overview
+}
+
+pub(crate) fn current_chatgpt_profile(store: &Store) -> Result<Option<(String, String, Value)>, String> {
+    if switch::blocks_default_changes(store.dir()) {
+        return Err("正在切换默认账号，请稍候再操作".into());
+    }
+    let state = load(store.dir())?;
+    let desktop = state.desktop_for_routing();
+    let Some(profile) = state.active(desktop.as_ref()) else {
+        if state.active_id.is_some() {
+            return Err("默认账号记录缺失".into());
+        }
+        return Ok(None);
+    };
+    let binding = json!({
+        "id": profile.id,
+        "revision": state.revision,
+        "generation": state.generation,
+        "userId": profile.user_id,
+        "accountId": profile.account_id,
+        "model": "",
+    });
+    Ok(Some((profile.id.clone(), profile.label.clone(), binding)))
+}
+
+pub(crate) fn profile_label_by_id(store: &Store, id: &str) -> Option<String> {
+    profile_label_from_dir(store.dir(), id)
+}
+
+pub(crate) fn profile_label_from_dir(dir: &Path, id: &str) -> Option<String> {
+    load(dir)
+        .ok()?
+        .accounts
+        .into_iter()
+        .find(|p| p.id == id)
+        .map(|p| p.label)
+}
+
+/// Coordinates the new-session default update when BOTH `automatic` and
+/// `taskResumePolicy.enabled` are active, avoiding a second redundant probe.
+/// Never overwrites a newer manual selection (checks active profile + generation).
+pub(crate) fn maybe_update_default_from_recovery(
+    store: &Store,
+    source_binding: &Value,
+    chosen_profile_id: &str,
+) -> Result<bool, String> {
+    let root = store.dir();
+    if switch::blocks_default_changes(root) {
+        return Ok(false);
+    }
+    let mut state = load(root)?;
+    if !state.automatic {
+        return Ok(false);
+    }
+    let desktop = state.desktop_for_routing();
+    let Some(active) = state.active(desktop.as_ref()) else {
+        return Ok(false);
+    };
+    if !matches_binding(active, source_binding)
+        || source_binding["generation"].as_u64() != Some(state.generation)
+    {
+        return Ok(false);
+    }
+    let Some(chosen) = state
+        .accounts
+        .iter()
+        .find(|p| p.id == chosen_profile_id && p.account_id != active.account_id)
+        .cloned()
+    else {
+        return Ok(false);
+    };
+    state.note = format!("额度已用完，后续新静默会话将使用 {}", chosen.label);
+    state.activate(&chosen.id);
+    commit(root, state, &|| Ok(()))?;
+    Ok(true)
+}
+
+fn fallback_single_chatgpt_quota(expected: &Value) -> WorkflowChatGptQuota {
+    use crate::session_autonomy::{evaluate_account_quota, QuotaDecision};
+    let snapshot = match crate::quota::chatgpt_fresh() {
+        Ok(value) => value,
+        Err(reason) => {
+            if reason.contains("未登录") || reason.contains("登录已失效") {
+                return WorkflowChatGptQuota::AccountMismatch { reason };
+            }
+            return WorkflowChatGptQuota::Unavailable { reason };
+        }
+    };
+    if !expected["userId"].as_str().is_some_and(|user| !user.is_empty() && snapshot["userId"] == user) {
+        return WorkflowChatGptQuota::AccountMismatch { reason: "account_identity_changed".into() };
+    }
+    let account = match expected["accountId"].as_str() {
+        Some(id) if !id.is_empty() => id,
+        _ => return WorkflowChatGptQuota::Unavailable { reason: "quota_account_missing".into() },
+    };
+    match evaluate_account_quota(&snapshot, account, crate::store::now_ms()) {
+        QuotaDecision::Allowed => WorkflowChatGptQuota::Recovered,
+        QuotaDecision::Wait { next_at_ms, .. } => WorkflowChatGptQuota::AllExhausted {
+            reset_at_ms: Some(next_at_ms),
+            exhausted_id: None,
+        },
+        QuotaDecision::Unknown(reason) => WorkflowChatGptQuota::Unavailable { reason },
+        QuotaDecision::AccountMismatch => WorkflowChatGptQuota::AccountMismatch {
+            reason: "account_identity_changed".into(),
+        },
+    }
+}
+
 pub(crate) fn exhausted(store: &Store, bound: &Value) -> Result<(), String> {
+    if switch::blocks_default_changes(store.dir()) {
+        return Ok(());
+    }
     let state = load(store.dir())?;
     if !state.automatic {
         return Ok(());
@@ -839,9 +1890,12 @@ pub(crate) fn exhausted(store: &Store, bound: &Value) -> Result<(), String> {
 }
 
 pub(crate) fn binding_for_model(store: &Store, model: &str) -> Result<Option<Value>, String> {
+    if switch::blocks_default_changes(store.dir()) {
+        return Err("正在切换默认账号，请稍候再创建新会话".into());
+    }
     let mut state = load(store.dir())?;
     let desktop = state.desktop_for_routing();
-    if state.automatic {
+    if state.automatic && !crate::workflows::runtime::creating_step_session() {
         if let Some(bound) = state.bound(model, desktop.as_ref())? {
             state = route(
                 store.dir(),
@@ -886,6 +1940,36 @@ pub(crate) fn seed_phone_route_registry(store: &Store) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn account_quota_display_does_not_copy_identity_or_raw_limits() {
+        let usage = json!({"user_id":"private","account_id":"workspace","raw_limits":{"secret":"not shown"},
+            "rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_at":3000},
+                "secondary_window":{"used_percent":100,"limit_window_seconds":604800,"reset_at":4000}}});
+        let view = display_quota(&usage, 1000);
+        assert_eq!(view["primary"]["remainingPercent"], 100.0);
+        assert_eq!(view["secondary"]["remainingPercent"], 0.0);
+        assert_eq!(view["secondary"]["resetsAt"], 4000);
+        assert_eq!(view["checkedAt"], 1000);
+        assert!(view.get("raw_limits").is_none() && view.get("user_id").is_none() && view.get("account_id").is_none());
+        let invalid = display_quota(&json!({"rate_limit":{"primary_window":{"used_percent":101}}}), 1);
+        assert!(invalid["primary"]["remainingPercent"].is_null());
+    }
+
+    #[test]
+    fn account_quota_current_cache_requires_exact_user_and_workspace() {
+        let profile = Profile { id: "test".into(), directory: PathBuf::from("/test"),
+            user_id:"u".into(), account_id:"w".into(), label:"label".into() };
+        let mut value = json!({"authMode":"chatgpt","userId":"u","accountId":"w","updatedAt":123,
+            "primary":{"usedPercent":25,"windowDurationMins":300,"resetsAt":1234}});
+        assert_eq!(cached_current_display(&profile,&value).unwrap()["primary"]["remainingPercent"],75.0);
+        value["accountId"] = json!("different workspace");
+        assert!(cached_current_display(&profile,&value).is_none());
+        value["accountId"] = json!("w"); value["userId"] = json!("another user");
+        assert!(cached_current_display(&profile,&value).is_none());
+        value["userId"] = json!("u"); value["error"] = json!("stale error");
+        assert!(cached_current_display(&profile,&value).is_none());
+    }
+
     use super::*;
 
     fn usage(user: &str, workspace: &str, used: u8) -> Value {
@@ -909,6 +1993,33 @@ mod tests {
         }
         state.activate(&state.accounts[0].id.clone());
         state
+    }
+
+    #[test]
+    fn manual_alignment_checks_exact_identity_and_reports_changed_login_without_claiming_success() {
+        let mut state = Registry::default();
+        let a = usage("person", "work", 0);
+        let b = usage("other", "work", 0);
+        let other_workspace = usage("person", "personal", 0);
+        register(&mut state, "A".into(), &a).unwrap();
+        register(&mut state, "B".into(), &b).unwrap();
+        let a_id = state.accounts[0].id.clone();
+        let b_id = state.accounts[1].id.clone();
+        state.activate(&a_id);
+        let desktop_a = DesktopLogin::from_usage(&a).unwrap();
+        let desktop_b = DesktopLogin::from_usage(&b).unwrap();
+        let desktop_other = DesktopLogin::from_usage(&other_workspace).unwrap();
+        assert!(state.verify_desktop_alignment(&b_id, Some(&desktop_a)).is_err());
+        assert!(state.verify_desktop_alignment(&a_id, Some(&desktop_other)).is_err());
+        assert!(state.verify_desktop_alignment(&b_id, None).is_err());
+        assert_eq!(state.active_id.as_deref(), Some(a_id.as_str()));
+        state.verify_desktop_alignment(&b_id, Some(&desktop_b)).unwrap();
+        assert_eq!(state.alignment_view(&b_id, Some(&desktop_b))["alignmentVerified"], false);
+        state.activate(&b_id);
+        assert_eq!(state.alignment_view(&b_id, Some(&desktop_b))["alignmentVerified"], true);
+        assert_eq!(state.alignment_view(&b_id, Some(&desktop_a))["alignmentVerified"], false);
+        assert_eq!(state.alignment_view(&b_id, None)["alignmentVerified"], false);
+        assert_eq!(state.active_id.as_deref(), Some(b_id.as_str()));
     }
 
     #[test]
@@ -983,7 +2094,7 @@ mod tests {
                 })?;
             }
             Ok(())
-        });
+        }, &|_| false);
         assert!(result.unwrap_err().contains("已有静默会话"));
         assert!(chatgpt_profile_directory(&store, &bound).is_ok());
 
@@ -996,10 +2107,89 @@ mod tests {
         let target = state.accounts[0].clone();
         let bound = json!({"id":target.id,"userId":target.user_id,"accountId":target.account_id});
         let state = commit(store.dir(), state, &|| Ok(())).unwrap();
-        handle_codex(&store, &json!({"action":"remove","revision":state.revision,"id":target.id}), true, &|| Ok(())).unwrap();
+        handle_codex(&store, &json!({"action":"remove","revision":state.revision,"id":target.id}), true, &|| Ok(()), &|_| false).unwrap();
         assert!(with_chatgpt_binding(&store, &bound, || -> Result<(), String> {
             panic!("removed account must not publish a draft")
         }).is_err());
+    }
+
+    #[test]
+    fn codex_remove_unbinds_idle_and_deleted_sessions_when_confirmed_and_blocks_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path().into());
+        let mut state = Registry::default();
+        register(&mut state, dir.path().into(), &usage("user-u", "workspace-u", 0)).unwrap();
+        let target = state.accounts[0].clone();
+        let bound = json!({"id":target.id,"userId":target.user_id,"accountId":target.account_id});
+        let state = commit(store.dir(), state, &|| Ok(())).unwrap();
+        store
+            .op_seed_empty_session("chatgpt-live-bound", |row| {
+                row.extra.insert("chatgptClientAccountBinding".into(), bound.clone());
+                row.extra.insert("chatgptNativeRolloutPath".into(), json!("/private/live/rollout"));
+            })
+            .unwrap();
+        store
+            .op_seed_empty_session("chatgpt-deleted-bound", |row| {
+                row.extra.insert("chatgptClientAccountBinding".into(), bound.clone());
+                row.extra.insert("chatgptNativeRolloutPath".into(), json!("/private/deleted/rollout"));
+            })
+            .unwrap();
+        assert!(store.op_delete_session("chatgpt-deleted-bound").unwrap());
+
+        let listed = handle(&store, json!({"action":"list"}), true).unwrap();
+        assert_eq!(listed["accounts"][0]["boundSessions"], json!({"live":1,"deleted":1}));
+
+        // Unconfirmed removal keeps both live and deleted bindings intact.
+        let unconfirmed = handle_codex(
+            &store,
+            &json!({"action":"remove","revision":state.revision,"id":target.id}),
+            true,
+            &|| Ok(()),
+            &|_| false,
+        );
+        assert!(unconfirmed.unwrap_err().contains("已有静默会话"));
+        assert!(chatgpt_profile_directory(&store, &bound).is_ok());
+
+        // Running session blocks even confirmed unbind.
+        let running = handle_codex(
+            &store,
+            &json!({"action":"remove","revision":state.revision,"id":target.id,"confirmUnbind":true,"expectedLive":1,"expectedDeleted":1}),
+            true,
+            &|| Ok(()),
+            &|id| id == "chatgpt-live-bound",
+        );
+        assert!(running.unwrap_err().contains("正在执行"));
+        assert!(chatgpt_profile_directory(&store, &bound).is_ok());
+
+        // Stale upper bound refuses to unbind newly added sessions.
+        let stale_expected = handle_codex(
+            &store,
+            &json!({"action":"remove","revision":state.revision,"id":target.id,"confirmUnbind":true,"expectedLive":0,"expectedDeleted":1}),
+            true,
+            &|| Ok(()),
+            &|_| false,
+        );
+        assert!(stale_expected.unwrap_err().contains("数量已变化"));
+
+        // Confirmed removal unbinds live + deleted sessions and clears rollout path.
+        let removed = handle_codex(
+            &store,
+            &json!({"action":"remove","revision":state.revision,"id":target.id,"confirmUnbind":true,"expectedLive":1,"expectedDeleted":1}),
+            true,
+            &|| Ok(()),
+            &|_| false,
+        )
+        .unwrap();
+        assert!(removed["accounts"].as_array().unwrap().is_empty());
+        assert!(removed["note"].as_str().unwrap().contains("1 个活跃会话、1 个回收站会话"));
+        store.read(|data| {
+            let live = data.sessions.sessions.iter().find(|s| s.id == "chatgpt-live-bound").unwrap();
+            assert!(!live.extra.contains_key("chatgptClientAccountBinding"));
+            assert!(!live.extra.contains_key("chatgptNativeRolloutPath"));
+            let trashed = data.sessions.deleted_sessions.iter().find(|r| r.session.id == "chatgpt-deleted-bound").unwrap();
+            assert!(!trashed.session.extra.contains_key("chatgptClientAccountBinding"));
+            assert!(!trashed.session.extra.contains_key("chatgptNativeRolloutPath"));
+        });
     }
 
     #[test]
@@ -1015,7 +2205,9 @@ mod tests {
         let wrong_workspace = observe_codex_with(&state, desktop, directory, |_| {
             Ok(usage("person", "personal", 0))
         });
-        assert!(wrong_workspace.err().unwrap().contains("工作区不一致"));
+        assert!(matches!(wrong_workspace, Ok(current::Observed::Visible { message, .. }) if message.contains("工作区不一致")));
+        assert!(matches!(observe_codex_with(&state, desktop, directory, |_| Err("offline".into())),
+            Ok(current::Observed::Visible { message, .. }) if message.contains("无法核验")));
 
         let reads = std::cell::Cell::new(0);
         let switching_desktop = || {
@@ -1185,9 +2377,48 @@ mod tests {
         assert_eq!(removed["automatic"], false);
         assert!(handle(&store, set(removed["revision"].as_u64().unwrap()), false).is_err());
         assert!(!load(&root).unwrap().automatic);
+        let active = removed["activeId"].as_str().unwrap().to_owned();
+        let last = handle(
+            &store,
+            json!({"action":"remove","revision":removed["revision"],"id":active}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(last["activeId"], Value::Null);
+        assert_eq!(last["silentDefaultId"], Value::Null);
+        assert!(last["accounts"].as_array().unwrap().is_empty());
+        assert_eq!(last["automatic"], false);
         fs::remove_file(Client::Codex.registry(&root)).unwrap();
         fs::remove_file(root.join("codex-client-accounts.lock")).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn codex_phone_can_remove_explicit_default_and_clears_quota_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path().into());
+        let mut state = sample_state();
+        let active = state.active_id.clone().unwrap();
+        let old_generation = state.generation;
+        state.exhausted_id = Some(active.clone());
+        state.retry_at = Some(crate::store::now_ms() / 1000 + 3600);
+        state.note = ALL_EXHAUSTED.into();
+        let saved = commit(store.dir(), state, &|| Ok(())).unwrap();
+        let result = handle(
+            &store,
+            json!({"action":"remove","revision":saved.revision,"id":active}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(result["silentDefaultId"], Value::Null);
+        assert_eq!(result["exhausted"], false);
+        assert_eq!(result["retryAt"], Value::Null);
+        assert_eq!(result["automatic"], true);
+        let persisted = load(store.dir()).unwrap();
+        assert_eq!(persisted.active_id, None);
+        assert_eq!(persisted.generation, old_generation + 1);
+        assert_eq!(persisted.accounts.len(), 3);
+        assert_eq!(persisted.ignored_current.len(), 1);
     }
 
     #[test]
@@ -1300,7 +2531,9 @@ mod tests {
             STALE
         );
         let saved = load(&root).unwrap();
-        assert_eq!(saved.view(None), updated);
+        let mut expected = saved.view(None);
+        attach_bound_counts(&mut expected, &store, codex_bound_id);
+        assert_eq!(expected, updated);
         assert_eq!(saved.generation, state.generation);
         fs::remove_file(Client::Codex.registry(&root)).unwrap();
         fs::remove_file(root.join("codex-client-accounts.lock")).unwrap();
@@ -1319,6 +2552,85 @@ mod tests {
         );
         assert!(commit(&root, saved, &|| Err::<(), _>("pairing_changed".into())).is_err());
         assert_eq!(load(&root).unwrap().revision, 1);
+        fs::remove_file(Client::Codex.registry(&root)).unwrap();
+        fs::remove_file(root.join("codex-client-accounts.lock")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn workflow_chatgpt_probe_skips_same_pool_respects_excludes_and_picks_earliest_reset() {
+        let root = std::env::temp_dir().join(crate::store::gen_id("linger-wf-acct-probe-"));
+        let store = Store::load(root.clone());
+        let state = commit(&root, sample_state(), &|| Ok(())).unwrap();
+        let src = &state.accounts[0];
+        let cand = &state.accounts[2];
+        let backup = &state.accounts[3];
+        let now_sec = crate::store::now_ms() / 1000;
+        let bound = json!({
+            "id": src.id, "revision": state.revision, "generation": state.generation,
+            "userId": src.user_id, "accountId": src.account_id, "model": "gpt-5"
+        });
+        let exhausted = |user: &str, workspace: &str, reset: i64| json!({
+            "auth_mode":"chatgpt","user_id":user,"account_id":workspace,
+            "email":"same@example.invalid","modelAvailable":true,
+            "rate_limit":{"primary_window":{"used_percent":100,"reset_at":reset}}
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        // Switches to candidate (w2), skipping same_pool (w1).
+        let mut source_reset = None;
+        let switched = probe_workflow_chatgpt_with(&store, Some(&bound), "gpt-5", &[], deadline, &mut source_reset, &|dir, _, _| {
+            let name = dir.to_string_lossy();
+            Ok(match name.as_ref() {
+                "source" => exhausted("source", "w1", now_sec + 7200),
+                "same_pool" => usage("same_pool", "w1", 0),
+                "candidate" => usage("candidate", "w2", 10),
+                _ => usage("backup", "w3", 0),
+            })
+        });
+        assert_eq!(source_reset, Some((now_sec + 7200) * 1000));
+        match switched {
+            WorkflowChatGptQuota::SwitchTo { profile_id, exhausted_id, .. } => {
+                assert_eq!(profile_id, cand.id);
+                assert_eq!(exhausted_id, src.id);
+            }
+            _ => panic!("expected switch to candidate"),
+        }
+
+        // Excluding candidate picks backup (w3).
+        let switched2 = probe_workflow_chatgpt_with(
+            &store, Some(&bound), "gpt-5", std::slice::from_ref(&cand.id), deadline, &mut source_reset,
+            &|dir, _, _| {
+                Ok(match dir.to_string_lossy().as_ref() {
+                    "source" => exhausted("source", "w1", now_sec + 7200),
+                    "candidate" => usage("candidate", "w2", 10),
+                    "backup" => usage("backup", "w3", 5),
+                    _ => usage("same_pool", "w1", 0),
+                })
+            },
+        );
+        match switched2 {
+            WorkflowChatGptQuota::SwitchTo { profile_id, .. } => assert_eq!(profile_id, backup.id),
+            _ => panic!("expected switch to backup"),
+        }
+
+        // All exhausted returns earliest reset across accounts.
+        let earliest = probe_workflow_chatgpt_with(&store, Some(&bound), "gpt-5", &[], deadline, &mut source_reset, &|dir, _, _| {
+            Ok(match dir.to_string_lossy().as_ref() {
+                "source" => exhausted("source", "w1", now_sec + 7200),
+                "candidate" => exhausted("candidate", "w2", now_sec + 900),
+                "backup" => exhausted("backup", "w3", now_sec + 3600),
+                _ => exhausted("same_pool", "w1", now_sec + 7200),
+            })
+        });
+        match earliest {
+            WorkflowChatGptQuota::AllExhausted { reset_at_ms, exhausted_id } => {
+                assert_eq!(reset_at_ms, Some((now_sec + 900) * 1000));
+                assert_eq!(exhausted_id.as_deref(), Some(src.id.as_str()));
+            }
+            _ => panic!("expected all exhausted"),
+        }
+
         fs::remove_file(Client::Codex.registry(&root)).unwrap();
         fs::remove_file(root.join("codex-client-accounts.lock")).unwrap();
         fs::remove_dir(root).unwrap();

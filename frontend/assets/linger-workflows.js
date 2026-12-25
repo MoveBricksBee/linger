@@ -3,15 +3,185 @@
   'use strict';
   if (window.lingerWorkflows) return;
   const desktop = !!window.__TAURI_INTERNALS__;
-  const names = {running:'运行中',paused:'已暂停',needs_input:'等你处理',needs_reconcile:'待核对',stopping:'停止中',stopped:'已停止',failed:'失败',succeeded:'已完成',queued:'待执行',dispatching:'投递中',cancel_requested:'停止中',cancelled:'已撤销',pending:'未开始',rerun:'待重跑'};
+  const names = {running:'运行中',paused:'已暂停',waiting_quota:'等待额度',needs_input:'等你处理',needs_reconcile:'待核对',stopping:'停止中',stopped:'已停止',failed:'失败',succeeded:'已完成',queued:'待执行',dispatching:'投递中',cancel_requested:'停止中',cancelled:'已撤销',pending:'未开始',rerun:'待重跑'};
   const roles = [['plan','计划'],['execute','执行代码'],['review','Review'],['text','文本处理']];
   const defaultRepairRounds=2;
   const repairRoundsLabel='评审与修复最多几轮';
   const invalidRepairRounds='评审与修复轮数应为 0–10 的整数。';
   const state = {templates:[],runs:[],sessions:[],catalog:null,definition:null,run:null,mode:'edit',requirement:'',taskTitle:'',answer:'',busy:false,loading:false,error:'',ticket:0,open:false,phoneScreen:'list',phoneTab:'templates'};
   let openGeneration=0;
-  let openingRun=null;
+  let openingRun=null,runDetailSeq=0;
   let draftBaseline='';
+  const draftPrefix='linger.workflow.draft.v1';
+  let draftTimer=null,draftHydrated=false,draftRestoredNote=false,lastStartFailed=false,draftOwner=null;
+  function hashDraftKey(input){
+    let h1=0x811c9dc5,h2=0x9e3779b9;
+    for(let i=0;i<input.length;i++){
+      const code=input.charCodeAt(i);
+      h1^=code;h1=Math.imul(h1,0x01000193);
+      h2^=code+i;h2=Math.imul(h2,0x85ebca6b);
+    }
+    return (h1>>>0).toString(16).padStart(8,'0')+(h2>>>0).toString(16).padStart(8,'0');
+  }
+  function draftBinding(){
+    if(desktop)return 'desktop';
+    const scope=window.lingerMobileApi;
+    if(scope)return typeof scope.workflowDraftScope==='function'?scope.workflowDraftScope():null;
+    try{
+      const query=new URLSearchParams(location.search),hash=new URLSearchParams(location.hash.slice(1));
+      const token=hash.get('k')||query.get('k')||localStorage.getItem('linger.mobile.token')||'';
+      const account=hash.get('s')||localStorage.getItem('linger.mobile.accountSession')||'';
+      if(token)return 'legacy:'+hashDraftKey(JSON.stringify([location.origin,'direct',token]));
+      if(account)return 'legacy:'+hashDraftKey(JSON.stringify([location.origin,'account',account]));
+    }catch{}
+    return null;
+  }
+  function draftStorageKey(binding=draftBinding()){
+    if(!binding)return '';
+    if(binding==='desktop')return draftPrefix+':desktop';
+    if(binding.startsWith('legacy:'))return draftPrefix+':'+binding;
+    return 'linger.partition.'+binding+'.'+draftPrefix;
+  }
+  function hasDirtyDefinition(){
+    return Boolean(state.definition&&(JSON.stringify(state.definition)!==draftBaseline||state.invalidVerification!=null));
+  }
+  function hasUnsavedDraft(){
+    return Boolean(state.definition&&(
+      hasDirtyDefinition()||
+      (typeof state.requirement==='string'&&state.requirement.trim())||
+      (typeof state.taskTitle==='string'&&state.taskTitle.trim())
+    ));
+  }
+  function cancelDraftTimer(){
+    if(draftTimer!==null){clearTimeout(draftTimer);draftTimer=null;}
+  }
+  function clearDraft(binding=draftBinding()){
+    cancelDraftTimer();
+    const key=draftStorageKey(binding);
+    if(!key)return;
+    try{localStorage.removeItem(key);}catch{}
+  }
+  function validDraftStep(step){
+    return Boolean(step&&typeof step==='object'&&!Array.isArray(step)&&typeof step.id==='string'&&step.target&&typeof step.target==='object'&&!Array.isArray(step.target)&&typeof step.target.engine==='string');
+  }
+  function readDraft(binding=draftBinding()){
+    const key=draftStorageKey(binding);
+    if(!key)return null;
+    let raw;
+    try{raw=localStorage.getItem(key);}catch{return null;}
+    if(!raw)return null;
+    try{
+      const parsed=JSON.parse(raw);
+      if(!parsed||parsed.version!==1||!parsed.definition||typeof parsed.definition!=='object'||Array.isArray(parsed.definition)||
+        typeof parsed.definition.id!=='string'||!Array.isArray(parsed.definition.steps)||!parsed.definition.steps.every(validDraftStep)||
+        typeof parsed.baseline!=='string'||typeof parsed.requirement!=='string'||typeof parsed.taskTitle!=='string'||
+        !(parsed.invalidVerification===null||typeof parsed.invalidVerification==='string')||
+        !(parsed.selectedEditorStep===null||typeof parsed.selectedEditorStep==='string')){
+        clearDraft(binding);
+        return null;
+      }
+      return parsed;
+    }catch{
+      clearDraft(binding);
+      return null;
+    }
+  }
+  function writeDraft(binding=draftBinding()){
+    const key=draftStorageKey(binding);
+    if(!key)return false;
+    if(!hasUnsavedDraft()){
+      try{localStorage.removeItem(key);}catch{}
+      return true;
+    }
+    const payload={
+      version:1,
+      savedAt:Date.now(),
+      definition:state.definition,
+      baseline:draftBaseline,
+      requirement:typeof state.requirement==='string'?state.requirement:'',
+      taskTitle:typeof state.taskTitle==='string'?state.taskTitle:'',
+      invalidVerification:state.invalidVerification??null,
+      selectedEditorStep:selectedEditorStep??null,
+      lastStartFailed:Boolean(lastStartFailed),
+    };
+    try{localStorage.setItem(key,JSON.stringify(payload));return true;}catch{return false;}
+  }
+  function scheduleDraftSave(){
+    if(!draftHydrated||state.mode!=='edit'||!state.definition)return;
+    const owner=draftBinding();
+    if(!owner)return;
+    draftOwner=owner;
+    cancelDraftTimer();
+    draftTimer=setTimeout(()=>{
+      draftTimer=null;
+      if(draftBinding()===owner)writeDraft(owner);
+    },150);
+  }
+  function flushDraftSave(){
+    const pending=draftTimer!==null;
+    cancelDraftTimer();
+    const binding=draftBinding();
+    if(!binding)return false;
+    if(pending&&draftOwner!==binding)return false;
+    if(!draftHydrated||state.mode!=='edit'||!state.definition)return true;
+    draftOwner=binding;
+    return writeDraft(binding);
+  }
+  function syncDraftNow(){
+    cancelDraftTimer();
+    const binding=draftBinding();
+    if(!binding)return;
+    draftOwner=binding;
+    if(!state.definition||!hasUnsavedDraft()){
+      clearDraft(binding);
+      return;
+    }
+    writeDraft(binding);
+  }
+  function restoreDraft(){
+    if(state.definition||state.mode!=='edit')return false;
+    const binding=draftBinding();
+    const draft=readDraft(binding);
+    if(!draft)return false;
+    draftOwner=binding;
+    state.definition=clone(draft.definition);
+    draftBaseline=draft.baseline;
+    state.requirement=draft.requirement;
+    state.taskTitle=draft.taskTitle;
+    state.invalidVerification=draft.invalidVerification;
+    selectedEditorStep=draft.selectedEditorStep;
+    lastStartFailed=Boolean(draft.lastStartFailed);
+    draftRestoredNote=true;
+    state.mode='edit';
+    const openEditor=hasDirtyDefinition()||lastStartFailed;
+    if(!desktop)state.phoneScreen=openEditor?'detail':'list';
+    return true;
+  }
+  function discardEditorChanges({resetInputs=false}={}){
+    draftRestoredNote=false;
+    lastStartFailed=false;
+    if(resetInputs){state.requirement='';state.taskTitle='';}
+    if(draftBaseline)setDefinition(JSON.parse(draftBaseline));
+    syncDraftNow();
+  }
+  function abandonDraft(){
+    if(!state.definition||state.busy)return;
+    if(!window.confirm('确定放弃这份未保存的草稿吗？'))return;
+    const current=state.definition;
+    draftHydrated=true;
+    draftRestoredNote=false;
+    lastStartFailed=false;
+    state.requirement='';
+    state.taskTitle='';
+    clearDraft();
+    const saved=current.revision>0?state.templates.find(t=>t.id===current.id):null;
+    const fallback=saved||state.templates[0]||null;
+    if(fallback)setDefinition(fallback);
+    else{state.definition=null;state.invalidVerification=null;draftBaseline='';selectedEditorStep=null;}
+    if(!desktop&&!saved)state.phoneScreen='list';
+    clearError();
+    render();
+  }
   let selectedEditorStep=null;
   let validationTarget=null;
   let refreshPending=false;
@@ -23,7 +193,8 @@
     error:{label:'重试',name:'重试刷新工作流'},
   };
   let eventRefreshQueued=false;
-  let runSyncLost=false,runAnnouncement;
+  let runSyncLost=false,runAnnouncement,refreshNotice=false;
+  let retryOverviewAt=0,nextDetailPollAt=0;
   const answerDrafts=new Map();
   const pendingRunExports=new Set();
   const localStartScope={};
@@ -58,6 +229,13 @@
   let repairChoice=null;
   const storedProjectGroups=new WeakMap();
   const modelCatalogs=new Map();
+  const modelCatalogInflight=new Map();
+  const stepModelCompat=new WeakMap();
+  const MODEL_CATALOG_TTL_MS=5*60*1000;
+  const MODEL_CATALOG_RECHECK_MS=30*1000;
+  let modelCatalogEpoch=0;
+  let modelCatalogBinding='desktop';
+  let lastPhoneKeyboardOpen=false;
   let phoneHistoryActive=false,phoneHistoryClosing=false,phoneHistoryReopen=false,phoneAfterClose=null;
   let openedFromConversation=false;
   let root,body,notice,nav,refreshTimer,eventId,launcher,previousFocus;
@@ -145,6 +323,8 @@
   const transportLabel=value=>value==='silent'?'静默后台':'桌面兼容';
   function sessionTransport(session){const value=session&&(session.chatgptTransport||session.transport||session.extra?.chatgptTransport);return ['desktop','silent'].includes(value)?value:null;}
   const supportsSilentTransport=()=>Array.isArray(state.catalog?.chatgptTransports)&&state.catalog.chatgptTransports.includes('silent');
+  const newStepTransport=engine=>engine==='chatgpt'?(supportsSilentTransport()?'silent':'desktop'):null;
+  const unavailableDesktopPort=reason=>/^workflow_chatgpt_debug_port_unavailable:(\d+)(?:[;；]|$)/.exec(reason)?.[1];
   function silentTransportSteps(definition){return (definition?.steps||[]).filter(step=>step.target?.engine==='chatgpt'&&(step.target.transport==='silent'||step.target.sessionId&&sessionTransport(state.sessions.find(s=>s.id===step.target.sessionId))==='silent'));}
   function requireTransportSupport(definition){if(!supportsSilentTransport()&&silentTransportSteps(definition).length)throw Error('电脑端尚未确认支持工作流静默后台，本次操作未提交。草稿已保留，请更新电脑端后重试。');}
   async function checkedDefinition(source,forRun=false){
@@ -194,21 +374,53 @@
     const lost=silentTransportSteps(sent).some(step=>{const target=saved?.steps?.find(s=>s.id===step.id)?.target;return target?.engine!=='chatgpt'||target.transport!=='silent'||(target.sessionId||null)!==(step.target.sessionId||null);});
     if(lost)throw Error('电脑端没有保留静默通道选择，当前草稿已保留。请更新电脑端后重新保存。');
   }
-  function transportPicker(target,changed){
+  function transportPicker(target,changed,workspace){
     const box=node('div','wf-field wf-transport');box.append(node('span','wf-label','运行通道'));
     const choices=node('div','wf-transport-choices');choices.setAttribute('role','group');choices.setAttribute('aria-label','ChatGPT 运行通道');
-    const note=node('p','wf-sub');const paint=()=>{choices.querySelectorAll('button').forEach(b=>{const selected=b.dataset.transport===(target.transport||'desktop');b.classList.toggle('is-selected',selected);b.setAttribute('aria-pressed',String(selected));b.disabled=state.busy;});note.textContent=target.transport==='silent'?'在后台运行，不操作原客户端输入框。':'沿用原客户端的发送方式。';};
+    const note=node('p','wf-sub',target.transport==='silent'
+      ?'在后台运行，无需桌面调试连接。':'使用 ChatGPT 窗口，需要电脑端调试连接。');
     [['desktop','桌面兼容'],['silent','静默后台']].forEach(([id,label])=>{
       const b=button(label,()=>{
         if(state.busy||(target.transport||'desktop')===id)return;
-        setStepTransport(target,id);
+        setStepTransport(target,id,workspace);
+        clearError();
         changed();
       });
+      const selected=(target.transport||'desktop')===id;
+      b.classList.toggle('is-selected',selected);
+      b.setAttribute('aria-pressed',String(selected));
+      b.disabled=state.busy;
       b.dataset.transport=id;b.dataset.wfFocus='transport:'+id;choices.append(b);
-    });box.append(choices,note);paint();return box;
+    });
+    box.append(choices,note);
+    const compat=stepModelCompat.get(target);
+    if(compat&&compat.pending){
+      const pendingNote=node('p','wf-sub','切换通道后，打开「模型」可核对兼容性。');
+      pendingNote.setAttribute('role','status');
+      box.append(pendingNote);
+    }else if(compat&&!compat.compatible&&compat.issues?.length){
+      const warn=node('p','wf-compat-note',compat.issues.join('；')+'。原设置已保留，可重新选择或切回原通道。');
+      warn.setAttribute('role','status');
+      box.append(warn);
+    }
+    return box;
   }
-  function showError(error,action){if(error?.wfRefreshTicket!=null&&error.wfRefreshTicket!==state.ticket)return;const raw=String(error&&error.message||error);const messages={workflow_revision_conflict:action==='retarget'?'步骤已被另一端更新。可先复制当前草稿，关闭后重新打开此步骤。':state.mode==='edit'?'模板已被另一端修改。可先复制保留当前草稿，再重新选择原模板合并修改。':'状态已被另一端更新，已刷新记录，请检查后重新操作。',delivery_still_in_progress:'任务仍在投递中，请等投递完成后再核对停止。',run_timeout:'本次运行已超过总时限，请停止并新建运行。',execution_requires_workspace:'执行代码前，请选择 Git 仓库根目录对应的项目分组。',invalid_workflow_limits:'自定义时限须为正数，两项都填写时总时限应不少于单步时限。'};state.error=messages[raw]||projectError(raw,action);if(notice){notice.textContent=state.error;notice.hidden=false;notice.setAttribute('role','alert');}}
+  function showError(error,action){
+    if(error?.wfRefreshTicket!=null&&error.wfRefreshTicket!==state.ticket)return;
+    refreshNotice=error?.wfRefreshTicket!=null;
+    const raw=String(error&&error.message||error);
+    const messages={
+      workflow_revision_conflict:action==='retarget'?'步骤已被另一端更新。可先复制当前草稿，关闭后重新打开此步骤。':state.mode==='edit'?'模板已被另一端修改。可先复制保留当前草稿，再重新选择原模板合并修改。':'状态已被另一端更新，已刷新记录，请检查后重新操作。',
+      delivery_still_in_progress:'任务仍在投递中，请等投递完成后再核对停止。',
+      run_timeout:'本次运行已超过总时限，请停止并新建运行。',
+      execution_requires_workspace:'执行代码前，请选择 Git 仓库根目录对应的项目分组。',
+      invalid_workflow_limits:'自定义时限须为正数，两项都填写时总时限应不少于单步时限。'
+    };
+    state.error=messages[raw]||projectError(raw,action);
+    if(notice){notice.textContent=state.error;notice.hidden=false;notice.setAttribute('role','alert');}
+  }
   function clearError(){
+    refreshNotice=false;
     state.error='';
     if(notice)notice.hidden=true;
     if(refreshFeedback==='error'){
@@ -220,14 +432,15 @@
     const reason=raw.replace(/^runtime_error:\s*/,'');
     const writerConflicts={
       autonomy_resource_busy:'运行所需资源仍被占用。',
-      'workflow_writer_busy:team':'团队任务仍占用写入资源，请查看原任务的运行记录。会话里的独立开发任务可在「自动执行」的「管理已有独立开发任务」中查看。',
-      'workflow_writer_busy:autonomy':'自动执行任务仍占用写入资源，可在「自动执行」的「按目标执行」中查看任务。'
+      'workflow_writer_busy:team':'团队任务仍占用写入资源，请查看原任务的运行记录。'
     };
     if(Object.hasOwn(writerConflicts,reason)){
       const detail=writerConflicts[reason];
       return action==='start'?'工作流未启动。'+detail+'可先保存模板，待资源释放后再点「开始运行」。':detail;
     }
     if(reason==='workflow_start_request_conflict')return '这次启动编号已用于其他内容，请核对运行记录后再操作。';
+    const port=unavailableDesktopPort(reason);
+    if(port)return 'ChatGPT 桌面未连接（端口 '+port+'）。请在电脑端 Linger 修复「ChatGPT 连接」。';
     if(reason.startsWith('chatgpt_execution_requires_silent'))return 'ChatGPT 执行代码需要使用静默后台会话。';
     if(reason==='review_requires_separate_session')return 'Review 和执行代码需要使用不同的会话，请为其中一步另选会话。';
     if(reason==='review_development_workspace_changed')return '评审期间项目工作区发生了变化。请核对改动后重新执行和评审。';
@@ -236,13 +449,15 @@
     if(reason==='rework_limit_reached')return '这一步的修复轮数已用完。可查看评审意见后停止并接管。';
     if(reason.startsWith('invalid_review_rework_limit:'))return invalidRepairRounds;
     if(reason==='workflow_not_awaiting_repair_target')return '本次运行已经离开返工选择步骤。请刷新查看最新进度。';
-    if(reason==='workflow_not_awaiting_repair_target')return '此评审的返工状态已变化，请刷新运行记录。';
     if(reason==='invalid_repair_target'||reason==='repair_target_output_missing')return '所选步骤已没有可用于返工的执行结果，请刷新后重新选择。';
     if(reason==='settled_review_receipt_mismatch'||reason==='review_snapshot_stale'||reason==='review_artifact_hash_mismatch')return '评审记录与代码快照无法核对。请刷新并查看本次运行的评审产物。';
     if(reason.startsWith('invalid_workflow_model_options:'))return '步骤的模型设置与所选客户端不匹配，请重新选择。';
     if(reason.startsWith('chatgpt_execution_project_unconfirmed'))return 'ChatGPT 原生线程的目录与所选项目不一致，请新建专用静默会话。';
     if(reason.startsWith('antigravity_execution_project_unconfirmed'))return 'Antigravity 会话的项目目录与开发目录未能核对，请确认原生项目和会话后重试。';
     if(reason.startsWith('antigravity_project_not_open_in_native_client'))return '请先在电脑的 Antigravity 中打开所选项目。';
+    if(reason==='workflow_output_unavailable')return '暂时读不到完整回复，原会话可能还在忙。请稍后再恢复，或核对已有结果后重试当前步骤。';
+    if(reason==='workflow_output_changed')return '原会话或当前步骤已变化，无法安全恢复原结果。请刷新运行详情并核对原会话。';
+    if(reason==='workflow_output_expired')return '原步骤已超过单步时限，无法继续验证。请核对已有结果后重试当前步骤。';
     if(reason==='workflow_branch_detached')return '项目当前处于分离 HEAD 状态，请选择一个本地开发分支。';
     if(reason==='select_git_repository_root')return '请选择 Git 仓库根目录对应的项目分组。';
     if(reason.startsWith('workflow_branch_missing:'))return '项目中找不到本地分支 '+reason.slice('workflow_branch_missing:'.length)+'，请重新选择。';
@@ -263,7 +478,7 @@
     if(reason==='verification_changed_snapshot_requires_reconciliation')return '验证期间工作区发生了改动。请核对代码后重试。';
     if(reason==='review_workspace_missing')return '找不到本次运行的评审目录，请检查原项目。';
     if(reason==='selected_session_busy')return '所选会话仍在执行，请等它结束后重试。';
-    if(reason.startsWith('workflow_resource_busy:workspace:'))return '另一个工作流正在此项目中开发，请等它结束后再启动。';
+    if(reason.startsWith('workflow_branch_busy_on_active_run:'))return '项目当前已有其他工作流运行，暂不能切换至分支 '+reason.slice('workflow_branch_busy_on_active_run:'.length)+'。请先切换到该分支或改用不依赖桌面项目的客户端。';
     if(reason.startsWith('workflow_branch_switch_failed:'))return 'Git 无法切换开发分支。'+reason.slice('workflow_branch_switch_failed:'.length).replace(/^git_failed:/,'');
     return raw;
   }
@@ -283,7 +498,16 @@
     run_timeout:'已达到本次运行的总时限。',
     workflow_timeout:'已达到运行或步骤时限，请核对当前进度。',
     manual_review_preparing:'正在准备修复后的评审证据。',
-    manual_review_cancelled:'本次复审准备已停止。'
+    manual_review_cancelled:'本次复审准备已停止。',
+    waiting_quota:'当前客户端额度不足，正在检测备用账号或等待额度刷新后自动继续。',
+    quota_wait_paused:'已暂停额度自动等待。点击「继续」可重新检测额度。',
+    quota_switched_account:'已自动切换到有额度的备用账号并新建会话继续当前步骤。',
+    quota_resume_limit_reached:'本步骤自动额度续跑已达上限，请手动切换账号、模型或稍后重试。',
+    quota_account_changed:'原绑定账号状态已变化或已退出登录，请核对后重试。',
+    quota_bound_account_missing:'找不到原步骤绑定的账号配置，请重新选择账号或修改步骤。',
+    quota_account_probe_unavailable:'当前未登记可自动查询额度的账号配置，请等待恢复后手动重试或修改步骤。',
+    quota_reset_time_unavailable:'客户端未返回额度重置时间，且当前暂不支持主动查询额度，请等待恢复后手动重试或修改步骤。',
+    quota_probe_unsupported:'当前客户端暂不支持自动查询额度，请等待恢复后手动重试或修改步骤。'
   };
   const manualReviewLabels={manual_review_passed:'复审通过',manual_review_changes_requested:'复审要求修改',manual_review_blocked:'复审受阻'};
   function runReasonText(raw){
@@ -294,10 +518,61 @@
     if(Object.hasOwn(runReasonLabels,code))return runReasonLabels[code];
     return /^[a-z][a-z0-9]*(_[a-z0-9]+)+$/.test(code)?'当前步骤返回了技术信息，请查看技术详情。':reason;
   }
-  function runReasonNotice(run){
-    const message=runReasonText(run.reason),notice=node('div','wf-reason');
+  function truncatedAntigravityOutput(run){
+    const step=run.definition.steps[run.currentStep],attempt=run.attempts?.at(-1);
+    // A model may return the same reason as ordinary feedback with an artifact.
+    return run.status==='needs_input'&&run.reason==='client_turn_failed:antigravity_visible_output_truncated'
+      &&step?.target?.engine==='antigravity'&&attempt?.stepIndex===run.currentStep
+      &&attempt.dispatchId&&attempt.turnId===attempt.dispatchId
+      &&attempt.sessionId&&run.sessions?.[step.id]===attempt.sessionId
+      &&attempt.status==='failed'&&attempt.outbox==='accepted'&&attempt.artifactId==null;
+  }
+  function reviewDeliveryState(run){
+    const step=run.definition.steps[run.currentStep],a=run.attempts?.at(-1);
+    if(step?.role!=='review'||step.target?.engine!=='chatgpt'||step.target.transport!=='silent'
+       ||a?.stepIndex!==run.currentStep||a.turnId||a.artifactId)return '';
+    if(run.status==='needs_reconcile'&&a.status==='dispatching'&&a.outbox==='unknown'
+       &&run.reason?.trim().replace(/\s+/g,' ')==='failed to load configuration: invalid transport in `mcp_servers.linger`')return 'check';
+    if(run.status==='needs_input'&&a.status==='failed'&&a.outbox==='rejected'
+       &&run.reason?.startsWith('review_config_not_sent:'))return 'retry';
+    if(run.status==='paused'&&a.status==='queued'&&a.outbox==='pending'
+       &&run.reason==='delivery_confirmed_not_sent')return 'resume';
+    return '';
+  }
+  function currentRunReason(run){
+    switch(reviewDeliveryState(run)){
+      case 'check':return 'ChatGPT 加载评审配置失败。系统会检查评审任务是否已发出；确认从未发送后自动继续原评审，不会重新执行已完成步骤。如仍停留在此状态，可点「核对原客户端」再次查询；核对时不会重发任务。';
+      case 'resume':return '已确认评审任务没有发出。点「继续评审」将沿用原代码快照，保留之前的步骤结果。';
+      case 'retry':return 'ChatGPT 加载评审配置失败，评审任务未发送，之前的步骤结果已保留。请查看技术详情；修正配置后点「重试评审」，不会重新执行前面的步骤。';
+    }
+    if(run.status==='waiting_quota'&&run.reason==='waiting_quota:quota_unknown'){
+      return '客户端已报告额度不足，暂未获取到有效的剩余额度或重置时间。系统会按下方时间自动检测，确认恢复后继续当前步骤，无需人工核对。';
+    }
+    if(run.status==='needs_reconcile'){
+      const client=engineName(run.definition.steps[run.currentStep]?.target?.engine)||'原客户端';
+      const what=run.attempts?.at(-1)?.outbox==='accepted'?'是否已完成当前步骤':'是否已收到当前任务';
+      const cause=run.reason==='client_disconnected_requires_reconciliation'?'客户端已断开。':'';
+      return cause+'暂时无法确认 '+client+' '+what+'。先点「核对原客户端」查询回执。如果仍无结果，请打开关联会话查看任务是否还在运行。';
+    }
+    if(run.status==='stopped'&&/^(waiting_quota|quota_wait_paused)(:|$)/.test(run.reason||'')){
+      return '已停止自动等待，不会再自动投递当前步骤。';
+    }
+    return truncatedAntigravityOutput(run)
+      ?'Antigravity 的回复被截断，工作流还没收到完整结果。'
+      :runReasonText(run.reason);
+  }
+  function runReasonNotice(run,recoveryQuestion=null){
+    const message=currentRunReason(run),notice=node('div','wf-reason');
     notice.append(node('span','',message));
-    if(message!==run.reason){
+    if(recoveryQuestion!==null){
+      const execute=run.definition.steps[run.currentStep].role==='execute';
+      const help='只重读原回复，不会重发任务。核对通过后继续。'
+        +(execute?'将验证当前工作区，请先确认期间没有无关改动。':'');
+      const recover=button('恢复原结果',()=>control('recover_output',recoveryQuestion),'wf-btn wf-primary');
+      recover.dataset.wfFocus='run-recover-output';
+      notice.append(node('p','wf-sub',help),recover);
+    }
+    if(run.reason&&message!==run.reason){
       const detail=node('details','wf-reason-details'),summary=node('summary','','技术详情');
       detail.dataset.wfDisclosure='run-reason';
       summary.dataset.wfFocus='run-reason';
@@ -323,14 +598,40 @@
   }
   function canLeaveDraft(){return !state.busy&&(!state.definition||state.mode!=='edit'||JSON.stringify(state.definition)===draftBaseline&&state.invalidVerification==null||window.confirm('模板有未保存的修改，确定放弃这些修改吗？'));}
   function focusIdentity(element){
-    if(!element?.matches('button,summary[data-wf-focus],li[data-wf-focus],section[data-wf-focus]')||!root?.querySelector('.wf-panel').contains(element))return null;
-    return {key:element.dataset.wfFocus||element.getAttribute('aria-label')||element.textContent,stepId:element.closest('.wf-step')?.dataset.stepId};
+    if(!element?.matches('button,summary[data-wf-focus],li[data-wf-focus],section[data-wf-focus],input,textarea,select')||!root?.querySelector('.wf-panel').contains(element))return null;
+    const isField=element.matches('input,textarea,select');
+    const fieldKey=isField?(element.dataset.wfFocus||element.name||element.closest('.wf-field')?.querySelector('.wf-label')?.textContent||element.getAttribute('aria-label')||''):'';
+    const identity={
+      key:isField?('field:'+fieldKey):(element.dataset.wfFocus||element.getAttribute('aria-label')||element.textContent),
+      isField,
+      stepId:element.closest('.wf-step')?.dataset.stepId,
+    };
+    if(element.matches('input,textarea')&&element.type!=='checkbox'&&element.type!=='number'){
+      try{
+        identity.selectionStart=element.selectionStart;
+        identity.selectionEnd=element.selectionEnd;
+        identity.selectionDirection=element.selectionDirection;
+      }catch{}
+    }
+    return identity;
   }
   function restoreFocus(identity){
     const panel=root?.querySelector('.wf-panel');if(!identity||!panel||panel.inert)return;
     const scope=identity.stepId?[...body.querySelectorAll('.wf-step')].find(n=>n.dataset.stepId===identity.stepId):panel;
-    const target=[...(scope?.querySelectorAll('button:not(:disabled),summary[data-wf-focus],li[data-wf-focus],section[data-wf-focus]')||[])].find(n=>n.offsetParent!==null&&(n.dataset.wfFocus||n.getAttribute('aria-label')||n.textContent)===identity.key);
+    let target;
+    if(identity.isField){
+      target=[...(scope?.querySelectorAll('input:not(:disabled),textarea:not(:disabled),select:not(:disabled)')||[])].find(n=>{
+        if(n.offsetParent===null)return false;
+        const fieldKey=n.dataset.wfFocus||n.name||n.closest('.wf-field')?.querySelector('.wf-label')?.textContent||n.getAttribute('aria-label')||'';
+        return ('field:'+fieldKey)===identity.key;
+      });
+    }else{
+      target=[...(scope?.querySelectorAll('button:not(:disabled),summary[data-wf-focus],li[data-wf-focus],section[data-wf-focus]')||[])].find(n=>n.offsetParent!==null&&(n.dataset.wfFocus||n.getAttribute('aria-label')||n.textContent)===identity.key);
+    }
     target?.focus({preventScroll:true});
+    if(target&&identity.selectionStart!=null&&target.matches('input,textarea')){
+      try{target.setSelectionRange(identity.selectionStart,identity.selectionEnd??identity.selectionStart,identity.selectionDirection||'none');}catch{}
+    }
     return target;
   }
   function present(dialog,initial,sheetHeading,opener=actionOpener||document.activeElement){
@@ -458,20 +759,49 @@
     let payload=null;
     if(name==='control')payload=Object.assign({},args,{action:args.action});
     if(['start','save','delete','sessions','models','preview','branches','rename_run'].includes(name))payload=Object.assign({},args,{action:name});
-    if(name==='get_run')payload={action:'get',runId:args.runId,afterSeq:0};
+    if(name==='get_run')payload={action:'get',runId:args.runId,view:'detail'};
+    if(name==='code_diff')payload={action:'get',runId:args.runId,view:'code-diff',snapshotId:args.snapshotId};
     if(name==='events')payload={action:'events',runId:args.runId,afterSeq:args.afterSeq};
     if(name==='legacy_events')payload={action:'get',runId:args.runId,afterSeq:args.afterSeq};
     if(name==='export')payload={action:'export',runId:args.runId};
     const endpoint=name==='project_groups'
       ? '/api/workflows?'+new URLSearchParams({view:'project-groups',workspace:args.workspace||''})
-      : '/api/workflows';
+      : name==='overview'
+        ? '/api/workflows?view=summary'
+        : name==='runs_summary'
+          ? '/api/workflows?view=runs-summary'
+          : '/api/workflows';
     let value;
     if(window.lingerMobileApi)value=await window.lingerMobileApi(endpoint,payload||undefined,{...options,showNetworkProgress:false});
     else{const response=await fetch(endpoint+(endpoint.includes('?')?'&':'?')+auth,{...(payload?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{}),signal:options?.signal});value=await response.json();if(!response.ok){const error=Error(value?.error||'工作流连接失败');error.status=response.status;throw error;}}
     if(value?.error)throw Error(value.error);
     if(name==='get_run')return value.run;
     if(name==='legacy_events')return value.events;
-    if(name==='list')return value.templates;if(name==='runs')return value.runs;if(name==='catalog')return value.catalog;return value;
+    if(name==='list')return value.templates;if(name==='runs'||name==='runs_summary')return value.runs;if(name==='catalog')return value.catalog;return value;
+  }
+  function positionChoiceMenu(menu,trigger){
+    if(!menu?.isConnected||!trigger?.isConnected)return;
+    const container=trigger.closest('.wf-body,.wf-sheet-scroll,.wf-reader,.wf-picker')||root?.querySelector('.wf-panel');
+    const cRect=container?container.getBoundingClientRect():{top:0,bottom:window.innerHeight};
+    const vBottom=window.visualViewport?window.visualViewport.offsetTop+window.visualViewport.height:window.innerHeight;
+    const vTop=window.visualViewport?window.visualViewport.offsetTop:0;
+    const topBound=Math.max(cRect.top,vTop)+8;
+    const bottomBound=Math.min(cRect.bottom,vBottom)-8;
+    const tRect=trigger.getBoundingClientRect();
+    const boxRect=menu.parentElement?menu.parentElement.getBoundingClientRect():tRect;
+    const spaceBelow=Math.max(0,bottomBound-tRect.bottom-6);
+    const spaceAbove=Math.max(0,tRect.top-topBound-6);
+    const openUp=spaceBelow<180&&spaceAbove>spaceBelow;
+    menu.dataset.side=openUp?'top':'bottom';
+    if(openUp){
+      menu.style.top='auto';
+      menu.style.bottom=Math.max(0,Math.ceil(boxRect.bottom-tRect.top+6))+'px';
+    }else{
+      menu.style.bottom='';
+      menu.style.top='';
+    }
+    const available=Math.floor(openUp?spaceAbove:spaceBelow);
+    menu.style.maxHeight=Math.min(260,Math.max(0,available))+'px';
   }
   function choice(label,value,options,change,loadOptions,loadingText='正在加载会话…',refreshSelection=render){
     const box=node('div','wf-field');box.append(node('span','wf-label',label));
@@ -483,8 +813,13 @@
     }
     const trigger=button('',async()=>{
       const old=box.querySelector('.wf-menu');if(old){dismiss(old);return;}root.querySelectorAll('.wf-menu').forEach(menu=>dismiss(menu,false));
-      const menu=node('div','wf-menu');menu.setAttribute('role','listbox');menu.setAttribute('aria-label',label);menu._wfClose=(restore=true)=>{menu.remove();trigger.setAttribute('aria-expanded','false');if(restore)trigger.focus();};
-      box.append(menu);trigger.setAttribute('aria-expanded','true');
+      if(!desktop&&document.activeElement?.matches?.('input,textarea,select'))document.activeElement.blur();
+      const menu=node('div','wf-menu');menu.setAttribute('role','listbox');menu.setAttribute('aria-label',label);menu._wfTrigger=trigger;
+      const scroller=trigger.closest('.wf-body,.wf-sheet-scroll,.wf-reader,.wf-picker');
+      const onScroll=()=>positionChoiceMenu(menu,trigger);
+      menu._wfClose=(restore=true)=>{scroller?.removeEventListener('scroll',onScroll);menu.remove();trigger.setAttribute('aria-expanded','false');if(restore)trigger.focus({preventScroll:true});};
+      box.append(menu);trigger.setAttribute('aria-expanded','true');positionChoiceMenu(menu,trigger);
+      scroller?.addEventListener('scroll',onScroll,{passive:true});
       let rows=options;
       if(loadOptions){
         try{
@@ -504,8 +839,15 @@
         if(description)item.append(node('small','wf-choice-detail',description));
         item.disabled=!!disabled;item.setAttribute('role','option');item.setAttribute('aria-selected',String(id===value));menu.append(item);
       });
-      (menu.querySelector('[aria-selected="true"]:not(:disabled)')||menu.querySelector('button:not(:disabled)'))?.focus();
-      menu.addEventListener('keydown',e=>{const items=[...menu.querySelectorAll('button:not(:disabled)')],i=items.indexOf(document.activeElement);if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();items[(i+(e.key==='ArrowDown'?1:-1)+items.length)%items.length]?.focus();}if(e.key==='Escape'){e.stopPropagation();dismiss(menu);}});
+      positionChoiceMenu(menu,trigger);
+      const activeOption=menu.querySelector('[aria-selected="true"]:not(:disabled)')||menu.querySelector('button:not(:disabled)');
+      if(activeOption){
+        activeOption.focus({preventScroll:true});
+        const top=activeOption.offsetTop,bottom=top+activeOption.offsetHeight;
+        if(top<menu.scrollTop)menu.scrollTop=top;
+        else if(bottom>menu.scrollTop+menu.clientHeight)menu.scrollTop=bottom-menu.clientHeight;
+      }
+      menu.addEventListener('keydown',e=>{const items=[...menu.querySelectorAll('button:not(:disabled)')],i=items.indexOf(document.activeElement);if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();items[(i+(e.key==='ArrowDown'?1:-1)+items.length)%items.length]?.focus({preventScroll:true});}if(e.key==='Escape'){e.stopPropagation();dismiss(menu);}});
     });
     displaySelection(options);trigger.dataset.wfFocus='choice:'+label;
     trigger.setAttribute('aria-haspopup','listbox');trigger.setAttribute('aria-expanded','false');box.append(trigger);return box;
@@ -582,40 +924,155 @@
     box.classList.add('wf-branch-field');
     return box;
   }
+  function syncModelCatalogAccount(){
+    const binding=draftBinding()||'desktop';
+    if(binding!==modelCatalogBinding){
+      modelCatalogBinding=binding;
+      modelCatalogEpoch++;
+      modelCatalogs.clear();
+      modelCatalogInflight.clear();
+    }
+    return binding;
+  }
+  function evaluateModelCompatibility(target,rows){
+    if(!target?.model)return {compatible:true,issues:[]};
+    const engine=target.engine,transport=target.engine==='chatgpt'?transportLabel(target.transport||'desktop'):'当前客户端';
+    const row=(rows||[]).find(r=>modelId(r)===target.model&&enabledOption(r));
+    if(!row){
+      return {compatible:false,reason:'missing_model',issues:[transport+'不支持模型「'+target.model+'」']};
+    }
+    const groups=modelOptionGroups(row,engine);
+    const issues=[];
+    const validPick=(id,value,isEffort)=>groups.some(group=>group.id===id&&!!group.isEffort===isEffort&&group.values.some(c=>c.value===value));
+    if(target.effort&&!validPick('effort',target.effort,true)){
+      issues.push(transport+'下不支持推理强度「'+target.effort+'」');
+    }
+    for(const param of target.modelParams||[]){
+      if(!validPick(param.id,param.value,false)){
+        const label=param.id==='serviceTier'?({standard:'标准',priority:'快速'}[param.value]||param.value):param.value;
+        issues.push(transport+'下不支持参数「'+label+'」');
+      }
+    }
+    if(engine==='cursor'&&row.variants?.length){
+      const paramValues=new Map((target.modelParams||[]).map(p=>[p.id,p.value]));
+      const ok=row.variants.some(variant=>!!variant.isMax===!!target.maxMode&&(variant.values||[]).length===paramValues.size&&(variant.values||[]).every(v=>paramValues.get(v.id)===v.value));
+      if(!ok)issues.push('当前参数组合与'+modelLabel(row)+'不兼容');
+    }
+    return {compatible:!issues.length,issues,row};
+  }
   function clearModelOptions(target,model=null){
     target.model=model;
     delete target.effort;
     delete target.modelParams;
     delete target.maxMode;
+    stepModelCompat.delete(target);
   }
-  function setStepTransport(target,transport){
-    if((target.transport||'desktop')!==transport)clearModelOptions(target);
+  function setStepTransport(target,transport,workspace){
+    const prev=target.transport||'desktop';
     target.transport=transport;
+    if(prev===transport)return;
+    // Preserve user-selected model, effort, and serviceTier across channel switches.
+    if(!target.model){stepModelCompat.delete(target);return;}
+    const cached=getCachedModelCatalog(target,workspace);
+    if(cached?.rows?.length){
+      const compat=evaluateModelCompatibility(target,cached.rows);
+      if(compat.compatible)stepModelCompat.delete(target);
+      else stepModelCompat.set(target,compat);
+    }else{
+      stepModelCompat.set(target,{compatible:true,pending:true,issues:[]});
+    }
   }
   function stepCatalogArgs(target,workspace){
     return {engine:target.engine,transport:target.transport||null,sessionId:target.sessionId||null,workspace:workspace||null};
+  }
+  function modelCatalogKey(target,workspace){
+    const binding=syncModelCatalogAccount();
+    return JSON.stringify([binding,target.engine,target.engine==='chatgpt'?(target.transport||'desktop'):'',target.sessionId||'',target.engine==='cursor'?(workspace||''):'']);
+  }
+  function getCachedModelCatalog(target,workspace,{allowExpired=false}={}){
+    const key=modelCatalogKey(target,workspace);
+    const entry=modelCatalogs.get(key);
+    if(!entry)return null;
+    if(!allowExpired&&Date.now()-entry.at>=MODEL_CATALOG_TTL_MS)return null;
+    return entry;
+  }
+  function isScopeConfirmed(target,catalog){
+    if(target.engine!=='chatgpt')return true;
+    return typeof catalog?.catalogScope==='string'&&catalog.catalogScope.length>0;
+  }
+  function cacheModelCatalog(key,target,catalog){
+    if(!catalog||catalog.ok===false||catalog.catalogError)return null;
+    const rows=catalogRows(catalog,'models').filter(row=>row&&modelId(row));
+    const modes=catalogRows(catalog,'modes');
+    const scope=typeof catalog.catalogScope==='string'?catalog.catalogScope:'';
+    const scopeConfirmed=isScopeConfirmed(target,catalog);
+    const now=Date.now();
+    const entry={payload:catalog,rows,modes,at:now,checkedAt:now,catalogScope:scope,scopeConfirmed};
+    modelCatalogs.set(key,entry);
+    return entry;
+  }
+  function fetchModelCatalog(target,workspace,{force=false,background=false}={}){
+    const key=modelCatalogKey(target,workspace);
+    const epoch=modelCatalogEpoch;
+    const existing=modelCatalogs.get(key);
+    const age=existing?Date.now()-existing.at:Infinity;
+    const recheckAge=existing?Date.now()-existing.checkedAt:Infinity;
+    const valid=existing&&age<MODEL_CATALOG_TTL_MS;
+    if(!force&&valid&&existing.scopeConfirmed&&recheckAge<MODEL_CATALOG_RECHECK_MS){
+      return Promise.resolve({entry:existing,fromCache:true});
+    }
+    const inflight=modelCatalogInflight.get(key);
+    if(inflight&&(!force||inflight.force)){
+      return inflight.promise;
+    }
+    const request=api('models',stepCatalogArgs(target,workspace),{background}).then(catalog=>{
+      if(epoch!==modelCatalogEpoch)return {stale:true,entry:null,fromCache:false};
+      const entry=cacheModelCatalog(key,target,catalog);
+      if(!entry&&catalog?.catalogError){
+        return {entry:{payload:catalog,rows:catalogRows(catalog,'models').filter(r=>r&&modelId(r)),modes:catalogRows(catalog,'modes'),at:Date.now(),checkedAt:Date.now(),catalogScope:'',scopeConfirmed:false},fromCache:false};
+      }
+      return {entry:entry||{payload:catalog,rows:[],modes:[],at:Date.now(),checkedAt:Date.now(),catalogScope:'',scopeConfirmed:false},fromCache:false};
+    }).catch(error=>{
+      if(epoch!==modelCatalogEpoch)return {stale:true,entry:null,fromCache:false};
+      throw error;
+    }).finally(()=>{
+      if(modelCatalogInflight.get(key)?.promise===request)modelCatalogInflight.delete(key);
+    });
+    modelCatalogInflight.set(key,{promise:request,force});
+    return request;
   }
   function catalogRows(catalog,key){
     const available=key==='models'?'availableModels':'availableModes';
     const rows=catalog[key]||catalog[available];
     return Array.isArray(rows)?rows:Array.isArray(rows?.[available])?rows[available]:[];
   }
-  async function openStepModes(step,changed){
+  async function openStepModes(step,changed,workspace){
     clearError();
     const dialog=node('div','wf-picker');dialog.setAttribute('role','dialog');dialog.setAttribute('aria-label','选择模式');
     const options=node('div','wf-picker-options');let request=0;
     const select=id=>{step.target.mode=id||null;dismiss(dialog);changed();};
     dialog.append(node('h3','','选择模式'),button('沿用客户端默认',()=>select(null)),options,button('取消',()=>dismiss(dialog)));present(dialog);
-    async function load(){
+    function renderModes(rows){
+      options.replaceChildren();rows.map(m=>[m.id||m.modelId||m.name,m.label||m.name||m.id]).filter(m=>m[0]).forEach(([id,label])=>options.append(button(label,()=>select(id))));
+      if(!rows.length)options.append(node('p','wf-sub','客户端暂未返回可选项，可先沿用默认。'));
+    }
+    async function load(force=false){
       const ticket=++request;
+      const cached=getCachedModelCatalog(step.target,workspace);
+      if(!force&&cached&&cached.scopeConfirmed){
+        renderModes(cached.modes||[]);
+        if(Date.now()-cached.checkedAt>=MODEL_CATALOG_RECHECK_MS){
+          fetchModelCatalog(step.target,workspace,{background:true}).catch(()=>{});
+        }
+        return;
+      }
       const finish=popupProgress(dialog,options,'正在加载，可随时取消…');
       options.setAttribute('aria-busy','true');
       try{
-        const catalog=await api('models',stepCatalogArgs(step.target));if(!dialog.isConnected||ticket!==request)return;
-        const rows=catalogRows(catalog,'modes');
-        options.replaceChildren();rows.map(m=>[m.id||m.modelId||m.name,m.label||m.name||m.id]).filter(m=>m[0]).forEach(([id,label])=>options.append(button(label,()=>select(id))));
-        if(!rows.length)options.append(node('p','wf-sub','客户端暂未返回可选项，可先沿用默认。'));
-      }catch(error){if(!dialog.isConnected||ticket!==request)return;const failure=node('p','wf-reason','加载失败：'+String(error?.message||error));failure.setAttribute('role','alert');options.replaceChildren(failure,button('重试',load));}
+        const result=await fetchModelCatalog(step.target,workspace,{force});
+        if(!dialog.isConnected||ticket!==request||result.stale)return;
+        renderModes(result.entry?.modes||[]);
+      }catch(error){if(!dialog.isConnected||ticket!==request)return;const failure=node('p','wf-reason','加载失败：'+String(error?.message||error));failure.setAttribute('role','alert');options.replaceChildren(failure,button('重试',()=>load(true)));}
       finally{finish();if(dialog.isConnected&&ticket===request)options.setAttribute('aria-busy','false');}
     }
     await load();
@@ -639,12 +1096,10 @@
     }
     return groups;
   }
-  function modelCatalogKey(target,workspace){
-    return JSON.stringify([target.engine,target.transport||'desktop',target.engine==='cursor'?(target.sessionId||workspace||''):'']);
-  }
   function stepModelLabel(target,workspace){
     if(!target.model)return '';
-    const row=modelCatalogs.get(modelCatalogKey(target,workspace))?.find(row=>modelId(row)===target.model);
+    const entry=getCachedModelCatalog(target,workspace,{allowExpired:true});
+    const row=entry?.rows?.find(row=>modelId(row)===target.model);
     const groups=row?modelOptionGroups(row,target.engine):[];
     const labels=[row?modelLabel(row):target.model];
     if(target.effort)labels.push(groups.find(group=>group.isEffort)?.values.find(choice=>choice.value===target.effort)?.label||target.effort);
@@ -674,18 +1129,22 @@
   function openStepModels(step,changed,workspace){
     clearError();
     const {target}=step,engine=target.engine;
-    const draft={model:target.model||null,effort:target.effort,modelParams:target.modelParams||[],maxMode:target.maxMode};
+    const draft={model:target.model||null,effort:target.effort,modelParams:clone(target.modelParams||[]),maxMode:target.maxMode};
     const dialog=node('div','wf-picker wf-client-picker wf-model-picker');
     dialog.setAttribute('role','dialog');dialog.setAttribute('aria-label','模型设置');
-    const heading=node('header','wf-sheet-head');
-    heading.append(node('h3','','模型设置'),node('span','wf-sub',engineName(engine)));
+    const heading=node('header','wf-sheet-head'),titleWrap=node('div','wf-model-heading-copy');
+    const channelHint=engine==='chatgpt'?' · '+transportLabel(target.transport||'desktop'):'';
+    titleWrap.append(node('h3','','模型设置'),node('span','wf-sub',engineName(engine)+channelHint));
+    const refreshBtn=button('刷新',()=>load(true),'wf-btn wf-model-refresh');
+    refreshBtn.setAttribute('aria-label','刷新模型目录');
+    heading.append(titleWrap,refreshBtn);
     const options=node('div','wf-picker-options wf-sheet-scroll');
     const list=node('div','wf-model-choices');
     list.setAttribute('role','group');list.setAttribute('aria-label','模型');
     const settings=node('div','wf-model-settings');
     const invalidSettings=node('p','wf-reason','已保存的模型设置不在当前目录中，请重新选择。');
     const status=node('div','wf-model-status');
-    let rows=[],loaded=false;
+    let rows=[],loaded=false,catalogFailed=false,loadSeq=0;
     const footer=node('footer','wf-model-footer');
     const cancel=button('取消',()=>dismiss(dialog));
     const apply=button('完成',()=>{
@@ -693,6 +1152,7 @@
       if(draft.effort)target.effort=draft.effort;
       if(draft.modelParams.length)target.modelParams=draft.modelParams;
       if(draft.maxMode)target.maxMode=true;
+      stepModelCompat.delete(target);
       dismiss(dialog);
       changed();
     },'wf-btn wf-primary');
@@ -730,19 +1190,15 @@
     }
     function paint(){
       for(const item of list.children)item.setAttribute('aria-pressed',String(item.dataset.model===(draft.model||'')));
+      const compat=loaded&&!catalogFailed?evaluateModelCompatibility({engine,transport:target.transport,model:draft.model,effort:draft.effort,modelParams:draft.modelParams,maxMode:draft.maxMode},rows):{compatible:true,issues:[]};
       const row=selectedModel(),groups=row?modelOptionGroups(row,engine):[];
       const paramValues=new Map(draft.modelParams.map(param=>[param.id,param.value]));
-      function validPick(id,value,isEffort){
-        return groups.some(group=>group.id===id&&!!group.isEffort===isEffort
-          &&group.values.some(choice=>choice.value===value));
-      }
-      const incompatibleVariant=engine==='cursor'&&row?.variants?.length&&!row.variants.some(variant=>
-        !!variant.isMax===!!draft.maxMode&&(variant.values||[]).length===paramValues.size
-        &&(variant.values||[]).every(value=>paramValues.get(value.id)===value.value));
-      const invalid=!!draft.model&&(!row||draft.effort&&!validPick('effort',draft.effort,true)
-        ||incompatibleVariant||draft.modelParams.some(param=>!validPick(param.id,param.value,false)));
+      const invalid=!!draft.model&&!compat.compatible;
       apply.disabled=invalid;
       invalidSettings.hidden=!loaded||!invalid;
+      if(invalid&&compat.issues?.length){
+        invalidSettings.textContent=compat.issues.join('；')+'，请重新选择或取消后切回原通道。';
+      }
       settings.replaceChildren();
       if(!row)return;
       for(const group of groups){
@@ -773,35 +1229,82 @@
         settings.append(section);
       }
     }
-    async function load(){
+    function applyCatalogEntry(entry,{fromCache=false,refreshing=false}={}){
+      const catalog=entry?.payload||{};
+      rows=entry?.rows||[];
+      loaded=true;
+      catalogFailed=!rows.length&&(catalog.ok===false||!!catalog.catalogError);
+      if(!catalogFailed&&target.model){
+        const compat=evaluateModelCompatibility(target,rows);
+        if(compat.compatible)stepModelCompat.delete(target);
+        else stepModelCompat.set(target,compat);
+      }
+      list.replaceChildren();
+      modelChoice(null,'沿用客户端默认');
+      for(const row of rows)modelChoice(modelId(row),modelLabel(row),!enabledOption(row));
+      if(draft.model&&!draft.effort&&!draft.modelParams.length&&draft.maxMode==null)setDefaults();
+      paint();
+      status.replaceChildren();
+      if(!rows.length||catalog.catalogError){
+        status.append(node('p','wf-sub',catalog.reason||catalog.catalogError||'客户端暂未返回可用模型。'));
+      }else if(refreshing){
+        const note=node('p','wf-sub wf-model-cache-note','已使用缓存，正在后台核对…');
+        note.setAttribute('role','status');
+        status.append(note);
+      }else if(fromCache){
+        const note=node('p','wf-sub wf-model-cache-note','已从本地缓存秒开');
+        note.setAttribute('role','status');
+        status.append(note);
+      }
+      const selected=list.querySelector('[aria-pressed="true"]');
+      if(selected)list.scrollTop=Math.max(0,selected.offsetTop-(list.clientHeight-selected.offsetHeight)/2);
+    }
+    async function load(force=false){
+      const seq=++loadSeq;
+      const cached=getCachedModelCatalog(target,workspace);
+      const useInstantCache=!force&&cached&&cached.scopeConfirmed;
+      if(useInstantCache){
+        const staleForRecheck=Date.now()-cached.checkedAt>=MODEL_CATALOG_RECHECK_MS;
+        applyCatalogEntry(cached,{fromCache:true,refreshing:staleForRecheck});
+        if(staleForRecheck){
+          refreshBtn.disabled=true;
+          fetchModelCatalog(target,workspace,{background:true}).then(res=>{
+            if(!dialog.isConnected||seq!==loadSeq||res.stale)return;
+            // Background refresh keeps the user's open picker and draft selection stable.
+            const note=status.querySelector('.wf-model-cache-note');
+            if(note)note.textContent=res.entry?.catalogScope&&res.entry.catalogScope!==cached.catalogScope
+              ?'账号目录已更新，可点「刷新」同步':'目录已后台核对';
+          }).catch(()=>{
+            if(!dialog.isConnected||seq!==loadSeq)return;
+            const note=status.querySelector('.wf-model-cache-note');
+            if(note)note.textContent='后台核对失败，当前显示缓存目录';
+          }).finally(()=>{
+            if(dialog.isConnected&&seq===loadSeq)refreshBtn.disabled=false;
+          });
+        }
+        return;
+      }
       rows=[];loaded=false;
       list.replaceChildren();
       modelChoice(null,'沿用客户端默认');
       paint();
       options.setAttribute('aria-busy','true');
+      refreshBtn.disabled=true;
       const finish=popupProgress(dialog,status,'正在读取客户端的模型设置…');
       try{
-        const catalog=await api('models',stepCatalogArgs(target,workspace));
-        if(!dialog.isConnected)return;
-        rows=catalogRows(catalog,'models').filter(row=>row&&modelId(row));
-        loaded=true;
-        modelCatalogs.set(modelCatalogKey(target,workspace),rows);
-        for(const row of rows)modelChoice(modelId(row),modelLabel(row),!enabledOption(row));
-        if(draft.model&&!draft.effort&&!draft.modelParams.length&&draft.maxMode==null)setDefaults();
-        paint();
-        status.replaceChildren();
-        if(!rows.length||catalog.catalogError){
-          status.append(node('p','wf-sub',catalog.reason||catalog.catalogError||'客户端暂未返回可用模型。'));
-        }
-        const selected=list.querySelector('[aria-pressed="true"]');
-        if(selected)list.scrollTop=Math.max(0,selected.offsetTop-(list.clientHeight-selected.offsetHeight)/2);
+        const result=await fetchModelCatalog(target,workspace,{force});
+        if(!dialog.isConnected||seq!==loadSeq||result.stale)return;
+        applyCatalogEntry(result.entry,{fromCache:result.fromCache});
       }catch(error){
-        if(!dialog.isConnected)return;
+        if(!dialog.isConnected||seq!==loadSeq)return;
         const failure=node('p','wf-reason','加载失败：'+String(error?.message||error));
-        failure.setAttribute('role','alert');status.replaceChildren(failure,button('重试',load));
+        failure.setAttribute('role','alert');status.replaceChildren(failure,button('重试',()=>load(true)));
       }finally{
         finish();
-        if(dialog.isConnected)options.setAttribute('aria-busy','false');
+        if(dialog.isConnected&&seq===loadSeq){
+          options.setAttribute('aria-busy','false');
+          refreshBtn.disabled=false;
+        }
       }
     }
     load();
@@ -820,20 +1323,24 @@
     if(state.definition.steps.length>=64){showError('工作流最多支持 64 个步骤');return;}
     const d=state.definition,previous=d.steps.at(-1),id='step-'+newId().slice(9);
     const engine=sessionClientGroup('chatgpt')?.defaultEngine||'chatgpt';
-    d.steps.push({id,name:'新步骤',role:'text',target:{engine,sessionId:null,model:null,mode:null,transport:engine==='chatgpt'?'desktop':null},instruction:'处理传入的内容并返回完整结果',inputs:previous?[previous.id]:[],repairTarget:null,confirmAfter:false});clearError();render();
+    d.steps.push({id,name:'新步骤',role:'text',target:{engine,sessionId:null,model:null,mode:null,transport:newStepTransport(engine)},instruction:'处理传入的内容并返回完整结果',inputs:previous?[previous.id]:[],repairTarget:null,confirmAfter:false});clearError();render();
     const card=[...body.querySelectorAll('.wf-step')].find(n=>n.dataset.stepId===id),fold=card?.closest('details');if(fold)fold.open=true;
     if(card)editStepName(card);
   }
   function newTemplate(preset,dialog){
     if(!canLeaveDraft())return;
     if(dialog)dismiss(dialog,false);
-    const definition=preset||{
+    const definition=preset?clone(preset):{
       schemaVersion:state.catalog.schemaVersion??1, name:'未命名模板', workspace:null,
       runtimeFiles:[], verificationCommands:[], steps:[],
       limits:state.catalog.templates?.[0]?.limits??{maxReworks:defaultRepairRounds}
     };
+    for(const {target} of definition.steps){
+      if(target.engine==='chatgpt'&&!target.sessionId&&target.transport==null)target.transport=newStepTransport(target.engine);
+    }
     setDefinition({...definition,id:newId(),revision:0});
-    state.run=null;state.mode='edit';state.phoneScreen='detail';clearError();render();
+    draftHydrated=true;draftRestoredNote=false;lastStartFailed=false;
+    state.run=null;state.mode='edit';state.phoneScreen='detail';clearError();syncDraftNow();render();
     const field=body.querySelector(preset?'.wf-brief textarea':'[name="workflowName"]');
     const settings=field?.closest('details');
     if(settings)settings.open=true;
@@ -864,10 +1371,10 @@
     const changed=target.engine!==client.engine;
     if(changed){
       clearModelOptions(target);
-      Object.assign(target,{engine:client.engine,mode:null,sessionId:null,transport:client.engine==='chatgpt'?'desktop':null});
+      Object.assign(target,{engine:client.engine,mode:null,sessionId:null,transport:newStepTransport(client.engine)});
     }
     if(role==='execute'&&client.executionTransport&&target.transport!==client.executionTransport){
-      setStepTransport(target,client.executionTransport);target.sessionId=null;
+      setStepTransport(target,client.executionTransport,state.definition?.workspace);target.sessionId=null;
     }
     if(!client.sessionModes||role==='review')target.mode=null;
     if(client.sessionModels===false)clearModelOptions(target);
@@ -1139,25 +1646,43 @@
       state.templates=state.templates.map(template=>template.id===saved.id?saved:template);
     }else state.templates=[...state.templates,saved];
     setDefinition(saved);
+    draftHydrated=true;draftRestoredNote=false;lastStartFailed=false;syncDraftNow();
     // Secondary overview failure does not undo an acknowledged save.
     void refresh(false).catch(()=>{});
   },{success:'模板已保存'});}
+  function explainDesktopStartFailure(definition,port){
+    // Use the checked copy, which also resolves legacy bindings to their actual channel.
+    const blocked=definition.steps.filter(s=>s.target.engine==='chatgpt'&&s.target.transport!=='silent');
+    if(!blocked.length||!supportsSilentTransport())return;
+    const first=blocked[0],numbers=blocked.slice(0,4).map(step=>definition.steps.indexOf(step)+1);
+    const steps='第 '+numbers.join('、')+' 步'+(blocked.length>4?'等 '+blocked.length+' 个步骤':'');
+    const fix=first.target.sessionId?'请选择静默会话或「新建专用会话」':'请将运行通道改为「静默后台」';
+    invalidConfig(steps+'未连接到 ChatGPT 桌面（端口 '+port+'）。'+fix+'，或在电脑端修复连接后重试。',
+      first.target.sessionId?'会话':'运行通道',first.id);
+  }
   async function start(){return busy(async()=>{
     const scope=startScope(), binding=startBinding(scope);
     const stillBound=()=>startScope()===scope&&startBinding(scope)===binding;
-    validConfig();
-    const d=state.definition;
-    if(!d.workspace?.trim()){
-      if(d.steps.some(s=>s.role==='execute'))invalidConfig('execution_requires_workspace','项目分组');
-      if(d.steps.some(s=>s.target.engine==='antigravity'))invalidConfig('请选择已在 Antigravity 打开的项目分组。','项目分组');
-      if(d.steps.some(s=>s.target.engine==='cursor'&&!s.target.sessionId))invalidConfig('请先选择已在 Cursor 打开的项目分组。','项目分组');
+    let d,definition,taskTitle;
+    try{
+      if(stillBound())flushDraftSave();
+      validConfig();
+      d=state.definition;
+      if(!d.workspace?.trim()){
+        if(d.steps.some(s=>s.role==='execute'))invalidConfig('execution_requires_workspace','项目分组');
+        if(d.steps.some(s=>s.target.engine==='antigravity'))invalidConfig('请选择已在 Antigravity 打开的项目分组。','项目分组');
+        if(d.steps.some(s=>s.target.engine==='cursor'&&!s.target.sessionId))invalidConfig('请先选择已在 Cursor 打开的项目分组。','项目分组');
+      }
+      const unbound=d.steps.find(s=>s.target.engine==='grok-bot'&&!s.target.sessionId);
+      if(unbound)invalidConfig('请先选择这个步骤使用的 Grok Bot Agent 会话。','Agent 会话',unbound.id);
+      if(!state.requirement.trim())invalidConfig('先填写这次要完成的任务','这次要完成的任务');
+      taskTitle = compactTitle(state.taskTitle);
+      if (!validTitle(taskTitle)) invalidConfig(titleError, '任务名称');
+      definition = await checkedDefinition(d, true);
+    }catch(error){
+      if(stillBound()){lastStartFailed=true;flushDraftSave();}
+      throw error;
     }
-    const unbound=d.steps.find(s=>s.target.engine==='grok-bot'&&!s.target.sessionId);
-    if(unbound)invalidConfig('请先选择这个步骤使用的 Grok Bot Agent 会话。','Agent 会话',unbound.id);
-    if(!state.requirement.trim())invalidConfig('先填写这次要完成的任务','这次要完成的任务');
-    const taskTitle = compactTitle(state.taskTitle);
-    if (!validTitle(taskTitle)) invalidConfig(titleError, '任务名称');
-    const definition = await checkedDefinition(d, true);
     const listEngine = desktop ? localStorage.getItem('linger:client-engine') || 'cursor'
       : document.getElementById('engine-more')?.dataset.engine;
     if(!stillBound())throw Error('当前连接已变化，未启动工作流。');
@@ -1181,16 +1706,22 @@
     try{
       run=await api('start',{...input,requestId},{signal:controller?.signal});
     }catch(error){
+      if(stillBound()){lastStartFailed=true;flushDraftSave();}
       if(controller?.signal.aborted){
         throw Error('启动回执超时，原运行可能已创建。可用原配置重试核对；修改后启动会成为新请求。');
       }
       const reason=String(error?.message||error).replace(/^runtime_error:\s*/,'');
+      const port=unavailableDesktopPort(reason);
       // A rejection can disprove this attempt, not an earlier delivery
       // whose receipt we haven't seen. Preserve its key across all retries.
       if(!retrying&&((error?.status>=400&&error.status<500&&error.status!==408&&reason!=='workflow_start_request_conflict')
-        ||['workflow_writer_busy:team','workflow_writer_busy:autonomy','autonomy_resource_busy'].includes(reason))){
+        ||port||['workflow_writer_busy:team','autonomy_resource_busy'].includes(reason))){
         pending.delete(key);
         clearStartReceipt(storageKey,requestId);
+      }
+      if(port&&stillBound()&&state.definition===d){
+        if(retrying)throw Error('ChatGPT 桌面未连接，上次启动结果仍未确认。请先核对运行记录，再修改配置。');
+        explainDesktopStartFailure(definition,port);
       }
       throw error;
     }finally{
@@ -1200,6 +1731,9 @@
     pending.delete(key);
     clearStartReceipt(storageKey,requestId);
     if(!stillBound())return;
+    draftRestoredNote=false;
+    lastStartFailed=false;
+    clearDraft();
     state.taskTitle = '';
     state.mode = 'run';
     applyRunReceipt(run,run.id);
@@ -1256,7 +1790,7 @@
         throw error;
       }
       if(action==='reconcile'&&updated?.id===r.id&&updated.revision===r.revision){
-        throw Error('暂未找到可核对的投递回执。请查看原会话，确认状态后再试。');
+        throw Error('暂未找到可核对的投递回执。请打开关联会话，查看当前任务是否已收到、是否还在执行。确认前请勿重复发送。');
       }
       applyRunReceipt(updated,r.id);
       if(action==='answer'&&answerDrafts.get(expectedQuestion)?.text===text)answerDrafts.delete(expectedQuestion);
@@ -1335,10 +1869,10 @@
     row.append(node('span','wf-label',label),trigger);
     return row;
   }
-  function transportField(target,role,cap,changed) {
+  function transportField(target,role,cap,changed,workspace) {
     if(target.engine!=='chatgpt')return null;
     const fixed=role==='execute'?cap?.executionTransport:null;
-    if(!fixed&&!target.sessionId)return transportPicker(target,changed);
+    if(!fixed&&!target.sessionId)return transportPicker(target,changed,workspace);
     const transport=fixed||target.transport||sessionTransport(state.sessions.find(s=>s.id===target.sessionId));
     const row=node('div','wf-fixed-property');
     row.append(node('span','wf-label','运行通道'),node('span','',transport?transportLabel(transport):'沿用所选会话的固定通道'));
@@ -1350,7 +1884,16 @@
     const box=node('div','wf-properties');
     if(editingTemplate)box.append(choice('职责',role,roles,v=>changeStepRole(step,v)));
     box.append(clientField(target,role,changed));
-    if(cap?.sessionModels!==false)box.append(selectionRow('模型',stepModelLabel(target,workspace),()=>openStepModels(step,changed,workspace),'model'));
+    if(cap?.sessionModels!==false){
+      const modelRow=selectionRow('模型',stepModelLabel(target,workspace),()=>openStepModels(step,changed,workspace),'model');
+      const compat=stepModelCompat.get(target);
+      if(compat&&!compat.compatible&&compat.issues?.length&&!(target.engine==='chatgpt'&&!(role==='execute'&&cap?.executionTransport)&&!target.sessionId)){
+        const warn=node('p','wf-compat-note',compat.issues.join('；')+'。原设置已保留，可点模型重新选择。');
+        warn.setAttribute('role','status');
+        modelRow.append(warn);
+      }
+      box.append(modelRow);
+    }
     const needsSession=!!cap?.requiresExistingSession;
     if(editingTemplate||needsSession) {
       const fixed=role==='execute'?cap?.executionTransport:null;
@@ -1374,8 +1917,12 @@
         return [['',hint,true],...rows];
       };
       box.append(choice(needsSession?'Agent 会话':'会话',target.sessionId||'',sessions(),(id,_description,transport)=>{
+        if(target.engine==='chatgpt'){
+          const newChannel=target.sessionId?newStepTransport(target.engine):target.transport;
+          setStepTransport(target,fixed||(id?transport:newChannel)||'desktop',workspace);
+          clearError();
+        }
         target.sessionId=id||null;
-        if(target.engine==='chatgpt')setStepTransport(target,fixed||(id?transport:target.transport)||'desktop');
       },async menu=>{
         const received=await api('sessions',{engine:target.engine});
         if(!menu.isConnected)return [];
@@ -1383,26 +1930,27 @@
         return sessions(true);
       },'正在加载会话…',changed));
     }
-    const transport=transportField(target,role,cap,changed);
+    const transport=transportField(target,role,cap,changed,workspace);
     if(transport)box.append(transport);
     if(role==='review') {
       const row=node('div','wf-fixed-property');row.append(node('span','wf-label','评审方式'),node('span','',cap?.reviewAccess==='snapshot'?'只读快照':'代码差异和验证结果'));box.append(row);
     } else if(cap?.sessionModes) {
-      box.append(selectionRow('模式',target.mode,()=>openStepModes(step,changed),'mode'));
+      box.append(selectionRow('模式',target.mode,()=>openStepModes(step,changed,workspace),'mode'));
     }
     return box;
   }
   function retarget(step){
     const run=state.run,revision=run.revision;
     const draft={...step,target:{...step.target,sessionId:step.target.engine==='grok-bot'?step.target.sessionId:null}};
-    const dialog=node('div','wf-reader wf-retarget');dialog.setAttribute('role','dialog');dialog.setAttribute('aria-label','修改待执行步骤');
+    const title=run.status==='paused'?'修改待执行步骤':'修改当前步骤';
+    const dialog=node('div','wf-reader wf-retarget');dialog.setAttribute('role','dialog');dialog.setAttribute('aria-label',title);
     const properties=node('div');
     function paint(){
       const focus=properties.contains(document.activeElement)?document.activeElement.dataset.wfFocus:null;
       properties.replaceChildren(stepProperties(draft,false,paint));
       if(focus)[...properties.querySelectorAll('button')].find(item=>item.dataset.wfFocus===focus)?.focus({preventScroll:true});
     }
-    paint();dialog.append(node('h3','','修改待执行步骤：'+step.name),properties,
+    paint();dialog.append(node('h3','',title+'：'+step.name),properties,
       field('步骤指令',draft.instruction,v=>draft.instruction=v,true),
       button('保存修改',()=>busy(async()=>{
         if(draft.target.engine==='grok-bot'&&!draft.target.sessionId)throw Error('请选择 Grok Bot Agent 会话。');
@@ -1435,7 +1983,7 @@
     const rename=card.querySelector('.wf-rename');
     if(rename)rename.open=true;
     const input=card.querySelector('.wf-step-top input');
-    input.focus({preventScroll:true});input.select();input.scrollIntoView({block:'nearest'});
+    input.focus({preventScroll:true});input.select();ensureFieldVisible(input);
   }
   function stepActions(d,step,index,card) {
     const dialog=node('div','wf-picker wf-step-actions');dialog.setAttribute('role','dialog');dialog.setAttribute('aria-label','步骤操作');
@@ -1544,6 +2092,19 @@
       const input=control.querySelector('input');input.type='number';input.min=String(1/60000);input.step='any';input.placeholder='不限时';
       rows.append(control);
     }
+    const quotaField=node('label','wf-field');
+    quotaField.append(node('span','wf-label','额度不足时'));
+    const quotaSelect=node('select','wf-repair-select');
+    for(const [val,label] of [['wait_and_resume','自动切号或等待额度刷新后继续'],['needs_input','暂停并交给我处理']]){
+      const opt=node('option','',label);opt.value=val;quotaSelect.append(opt);
+    }
+    quotaSelect.value=limits.quotaPolicy||'wait_and_resume';
+    quotaSelect.addEventListener('change',()=>{
+      if(quotaSelect.value==='needs_input')limits.quotaPolicy='needs_input';
+      else delete limits.quotaPolicy;
+    });
+    quotaField.append(quotaSelect);
+    rows.append(quotaField);
     caption();timing.append(title,rows);return timing;
   }
   function editor(){
@@ -1552,10 +2113,23 @@
     const actions=desktop?heading:node('footer','wf-editor-actions');
     const extras=desktop?heading:node('div');if(!desktop){const more=button('•••',()=>{const sheet=node('div','wf-reader wf-action-sheet');sheet.setAttribute('role','dialog');sheet.setAttribute('aria-label','模板操作');const items=[...extras.children],title=node('h3','','模板操作');sheet.append(title,...items);present(sheet,items[0],title);const originalClose=sheet._wfClose;sheet._wfClose=restore=>{extras.append(...items);originalClose(restore);};},'wf-btn wf-more');more.setAttribute('aria-label','模板操作');heading.append(more);}
     actions.append(button('保存模板',save),button('开始运行',start,'wf-btn wf-primary wf-start'));
-    extras.append(button('复制',()=>{
-      const sheet=root.querySelector('.wf-action-sheet');if(sheet)dismiss(sheet);
-      const copy=clone(d);copy.id=newId();copy.revision=0;copy.name+=' 副本';setDefinition(copy);render();
-    }));
+    const duplicate=button('复制',()=>{
+      const sheet=duplicate.closest('.wf-action-sheet');
+      const copy=clone(d);copy.id=newId();copy.revision=0;copy.name+=' 副本';
+      const openCopy=()=>{
+        if(!state.open||state.definition!==d)return;
+        setDefinition(copy);
+        draftHydrated=true;draftRestoredNote=false;lastStartFailed=false;syncDraftNow();
+        render();
+        const target=body.querySelector(desktop?'[data-wf-focus="duplicate-template"]':'.wf-more');
+        window.lingerInteractions?.receipt?.(target,'已创建','已创建模板副本');
+      };
+      if(sheet)sheet._wfDismiss(openCopy);
+      else openCopy();
+    });
+    duplicate.dataset.wfFocus='duplicate-template';
+    duplicate.setAttribute('aria-label','复制模板');
+    extras.append(duplicate);
     if(d.revision)extras.append(button('删除模板',()=>{
       const sheet=root.querySelector('.wf-action-sheet');
       if(!window.confirm('删除模板「'+d.name+'」？已有运行记录仍会保留。')){
@@ -1587,6 +2161,7 @@
           state.invalidVerification=null;
           draftBaseline='';
         }
+        draftHydrated=true;draftRestoredNote=false;lastStartFailed=false;syncDraftNow();
         if(!desktop)state.phoneScreen='list';
         if(sheet)dismiss(sheet,false);
         // Fence older overview reads, but don't turn a confirmed deletion into
@@ -1595,6 +2170,14 @@
       },{success:'模板已删除'});
     },'wf-btn wf-danger'));
     body.append(heading);
+    if(draftRestoredNote){
+      const restored=node('div','wf-draft-notice');
+      restored.setAttribute('role','status');
+      const noteText=(lastStartFailed?'已恢复上次未成功启动的工作流草稿。':'已恢复上次未保存的工作流草稿。')
+        +(d.revision===0?'尚未保存到模板，可继续编辑或点击「保存模板」。':'');
+      restored.append(node('span','',noteText),button('放弃草稿',abandonDraft,'wf-btn'));
+      body.append(restored);
+    }
     const brief=node('section','wf-brief'),briefHeader=node('div','wf-brief-header');
     briefHeader.append(node('div','wf-brief-caption','这次运行'));
     if(desktop)briefHeader.append(pendingButton('从当前会话导入消息',importMessage,'wf-btn wf-import'));
@@ -1639,7 +2222,8 @@
 
   function runOverview(run,rows,phase,terminal){
     const overview=node('section','wf-run-overview'),head=node('div','wf-run-title');
-    const phaseLabel=(run.reviewFollowupClosed?'已结束跟进':manualReviewLabels[run.reason])||(phase==='queued'
+    const reviewLabel={check:'待核对投递',retry:'评审未启动',resume:'评审未发送'}[reviewDeliveryState(run)];
+    const phaseLabel=reviewLabel||(run.reviewFollowupClosed?'已结束跟进':manualReviewLabels[run.reason])||(phase==='queued'
       ?run.manualReview?.snapshotPending?'准备复审证据':'等待投递'
       :names[phase]||phase);
     const badge=node('span','wf-status'),glyph=node('span','wf-run-glyph');
@@ -1799,7 +2383,7 @@
       const taskTitle = runTaskTitle(state.run);
       if (title && title.textContent !== taskTitle) title.textContent = taskTitle;
       const label=view.querySelector('.wf-run-state');
-      const stale=!view.hasAttribute('data-terminal')&&(runSyncLost||!state.runs.some(run=>run.id===state.run.id));
+      const stale=!view.hasAttribute('data-terminal')&&(runSyncLost||state.catalog&&!state.runs.some(run=>run.id===state.run.id));
       view.toggleAttribute('data-sync-lost',stale);
       const text=stale?'同步中断':label.dataset.label;
       if(label.textContent!==text)label.textContent=text;
@@ -1863,8 +2447,8 @@
         if(run.status==='failed'&&current&&records.some(record=>record.label==='本次反馈'))initialResult=detail;
         if(['succeeded','stopped'].includes(run.status)&&records.some(record=>record.label==='当前结果'))initialResult=detail;
       }else item.append(heading);
-      if(desktop&&!run.manualReview&&run.status==='paused'&&index>=run.currentStep&&!(current&&attempt&&attempt.status!=='queued')){
-        const edit=button('修改待执行步骤',()=>retarget(step),'wf-btn wf-run-retarget');
+      if(desktop&&editableRunStep(run,index)){
+        const edit=button(run.status==='paused'?'修改待执行步骤':'修改当前步骤',()=>retarget(step),'wf-btn wf-run-retarget');
         edit.dataset.wfFocus='run-retarget:'+step.id;
         item.append(edit);
       }
@@ -2166,6 +2750,32 @@
     renderWhenOpened(details,()=>details.append(render()));
     return details;
   }
+  function deferredCodeDiff(run){
+    const content=node('div');
+    const load=async()=>{
+      if(content.contains(document.activeElement))content.closest('details').querySelector('summary').focus({preventScroll:true});
+      content.replaceChildren(loadingStatus('正在加载代码差异…'));
+      try{
+        const diff=await boundedWorkflowRequest(
+          signal=>api('code_diff',{runId:run.id,snapshotId:run.codeSnapshotId},{signal}),
+          30000,'读取代码差异超时。'
+        );
+        if(diff?.runId!==run.id||diff.snapshotId!==run.codeSnapshotId||typeof diff.codeDiff!=='string'){
+          throw Error('workflow_snapshot_changed');
+        }
+        if(content.isConnected)content.replaceChildren(verificationCode(diff.codeDiff,'diff'));
+      }catch(error){
+        if(!content.isConnected)return;
+        if(error.message==='workflow_snapshot_changed'){
+          content.replaceChildren(node('p','wf-sub','评审快照已更新，请关闭后重新查看。'));
+        }else{
+          content.replaceChildren(node('p','wf-sub','暂时无法加载代码差异。'),button('重试',load));
+        }
+      }
+    };
+    void load();
+    return content;
+  }
   function verificationCommand(command,index){
     const args=Array.isArray(command.argv)?command.argv:[];
     const invocation=args.map(arg=>!arg||/[\s"]/.test(arg)?JSON.stringify(arg):arg).join(' ');
@@ -2227,6 +2837,8 @@
       const diff=node('section');
       if(hostStatus==='mismatch'){
         diff.append(node('h4','','代码差异'),node('p','wf-sub','差异未确认属于当前评审快照，暂不展示。'));
+      }else if(run.codeDiffDeferred){
+        diff.append(verificationDetails(node('summary','','代码差异'),()=>deferredCodeDiff(run)));
       }else if(run.codeDiff){
         diff.append(verificationDetails(node('summary','','代码差异'),()=>verificationCode(run.codeDiff,'diff')));
       }else diff.append(node('h4','','代码差异'),node('p','wf-sub','无差异'));
@@ -2462,7 +3074,7 @@
   const chatStageLabels={awaiting_takeover:'自动修复轮数已用完',choose_target:'待选编码步骤',ready:'评审待修复',
     repairing:'正在修复 · 完成后自动复审',reviewing:'正在复审',passed:'复审通过',closed:'已结束跟进',
     changes_requested:'复审仍有待修复问题',blocked:'待补充证据',review_evidence:'待补充证据',
-    needs_input:'需要你补充信息',needs_reconcile:'需要核对投递状态',
+    needs_input:'需要你补充信息',needs_reconcile:'需要核对投递状态',waiting_quota:'额度不足 · 自动检测备用账号或等待刷新',
     paused:'已暂停',stopped:'修复已暂停',stopping:'正在停止',failed:'修复任务已结束'};
   const repairInstructions=new Map(),evidenceDrafts=new Map();
   let chatRequests=0,chatAccount=0;
@@ -2476,11 +3088,29 @@
       30000,'操作回执超时，操作结果尚未确认。请先核对运行状态后再试。'
     );
   }
-  function readWorkflowRun(runId){
+  function readWorkflowRun(runId,options){
     return boundedWorkflowRequest(
-      signal=>api('get_run',{runId},{signal}),
+      signal=>api('get_run',{runId},{...options,signal}),
       15000,'读取运行详情超时，请重新打开运行记录。'
     );
+  }
+  function needsRunDetail(current,incoming){
+    if(!current||!incoming||current.id!==incoming.id)return false;
+    if(current.summary)return true;
+    return (incoming.revision??-1)>(current.revision??-1)
+      ||incoming.status!==current.status
+      ||(incoming.writerCheck??null)!==(current.writerCheck??null)
+      ||answerIdentity(incoming)!==answerIdentity(current);
+  }
+  function applyFetchedDetail(full,listed){
+    const current=state.run;
+    const minRevision=Math.max(current.revision,listed?.revision??0);
+    if(full?.id!==current.id||full.summary||!Number.isSafeInteger(full.revision)||full.revision<minRevision){
+      throw Error('未取得最新运行详情。');
+    }
+    state.run=full;
+    pruneAnsweredDrafts(full);
+    return current.status!==full.status||answerIdentity(current)!==answerIdentity(full);
   }
   async function chatControl(runId,revision,action,text=null){
     chatRequests++;
@@ -2764,8 +3394,9 @@
       }else if(stage==='needs_input'){
         line.append(node('span','wf-chat-repair-title','在下方输入框回复后继续'));
       }else if(stage==='paused')action('继续',()=>submit('resume'));
+      else if(stage==='waiting_quota'){action('立即重试',()=>submit('retry_quota'));action('暂停',()=>submit('pause'));}
       else if(stage==='needs_reconcile')action('核对投递',()=>submit('reconcile'));
-      if(['repairing','reviewing','needs_input','paused'].includes(stage))action('停止并接管',()=>submit('takeover'));
+      if(['repairing','reviewing','needs_input','paused','waiting_quota'].includes(stage))action('停止并接管',()=>submit('takeover'));
       if(canClose)action('结束跟进',()=>submit('finish_review_followup'));
       if(reason){
         const message=node('p','wf-chat-repair-reason',runReasonLabels[reason]||projectError(reason));
@@ -3117,7 +3748,7 @@
 
   const executionEventLabels={
     run_started:'工作流开始', dispatch_claimed:'开始派发', delivery_recorded:'收到投递记录',
-    client_result:'收到客户端事件', repair_target_assigned:'手动安排返工', user_answer:'补充信息并重试',
+    client_result:'收到客户端事件', output_recovered:'已读取原会话结果', repair_target_assigned:'手动安排返工', user_answer:'补充信息并重试',
     paused:'暂停运行', resumed:'继续运行', recovery_required:'重启后等待核对',
     reconciled:'已核对原客户端', timeout:'达到运行时限', runtime_error:'运行遇到问题',
     stop_requested:'请求停止', cancellation_confirmed:'客户端已确认取消',
@@ -3128,6 +3759,8 @@
     repair_resumed:'已自动恢复待执行的返工',
     manual_review_submitted:'提交修复后复审',manual_review_snapshot_prepared:'已冻结新快照并记录验证',
     chat_repair_submitted:'已提交修复并复审',review_evidence_submitted:'已提交补充证据',review_followup_closed:'已结束评审跟进',
+    quota_probe_updated:'已更新额度检测状态',quota_resumed:'额度恢复，已自动续跑',
+    quota_account_switched:'已切换到备用账号继续',quota_retry_requested:'已手动触发重试',quota_wait_exhausted:'额度等待已转为人工处理',
   };
   const verdictLabels={passed:'评审通过',changes_requested:'评审要求修改',blocked:'评审受阻'};
   const receiptLabels={accepted:'客户端已接收',pending:'客户端忙，等待重试',unknown:'投递结果待核对',
@@ -3395,9 +4028,25 @@
     return panel;
   }
 
+  // Keep this predicate aligned with runtime::editable_step.
+  function editableRunStep(run,index){
+    if(run.manualReview)return false;
+    const last=run.attempts?.at(-1);
+    if(run.status==='paused')return index>run.currentStep||
+      (index===run.currentStep&&last?.stepIndex===index&&last.status==='queued'&&last.outbox==='pending');
+    return index===run.currentStep&&['needs_input','waiting_quota'].includes(run.status)
+      &&!['dispatching','running','cancel_requested'].includes(last?.status)
+      &&!['unknown','dispatching'].includes(last?.outbox);
+  }
+
   function runExpired(run){
     const timeout=run.definition.limits?.runTimeoutMs;
-    return timeout>0&&Date.now()-(run.manualReview?.submittedAt??run.createdAt)>=timeout;
+    if(!(timeout>0))return false;
+    const now=Date.now(),start=run.manualReview?.submittedAt??run.createdAt;
+    const previous=run.manualReview?.quotaWaitAtSubmissionMs??0;
+    const completed=Math.max(0,(run.totalQuotaWaitMs??0)-previous);
+    const waiting=run.status==='waiting_quota'?Math.max(0,now-(run.quotaWait?.enteredAtMs??now)):0;
+    return now-start-completed-waiting>=timeout;
   }
 
   function runView(previousView){
@@ -3428,8 +4077,11 @@
     const needsReviewEvidence=run.status==='needs_input'&&rows[run.currentStep]?.step.role==='review'
       && reviewResult(run,rows[run.currentStep].step,rows[run.currentStep].attempt).verdict==='blocked';
     const retryPreparation=run.status==='needs_input'&&run.manualReview?.snapshotPending;
+    const reviewDelivery=reviewDeliveryState(run);
     pruneAnsweredDrafts(run);
-    const question=answerIdentity(run),expired=runExpired(run),canAnswer=run.status==='needs_input'&&!expired&&!manualRepair&&!retryPreparation;state.answer=answerDrafts.get(question)?.text||'';
+    const question=answerIdentity(run),expired=runExpired(run),canAnswer=run.status==='needs_input'&&!expired&&!manualRepair&&!retryPreparation&&reviewDelivery!=='retry';state.answer=answerDrafts.get(question)?.text||'';
+    const truncated=canAnswer&&truncatedAntigravityOutput(run);
+    const canRecover=truncated&&state.catalog?.recoverAntigravityOutput===true;
     const backgroundStopPrompt='请先在电脑上检查本次运行的 AI 会话，以及它启动的终端命令和后台程序。确认它们都已停止，避免其他自动任务同时修改文件。';
     let writerCheck;
     if(terminal&&run.writerCheck==='checking'){
@@ -3471,7 +4123,14 @@
       }else if(stoppedAfterReview){
         if(run.manualReview&&!manualReviewFinished&&run.reason&&run.reason!=='manual_review_preparing')view.append(runReasonNotice(run));
         view.append(reviewHandoff(run,rows,writerCheck));
-      }else if(run.reason&&!manualReviewFinished&&run.reason!=='manual_review_preparing')view.append(runReasonNotice(run));
+      }else if((run.reason||run.status==='needs_reconcile')&&!manualReviewFinished&&run.reason!=='manual_review_preparing')view.append(runReasonNotice(run,canRecover?question:null));
+      if(run.status==='waiting_quota'&&run.quotaWait){
+        const qw=run.quotaWait,parts=[];
+        if(qw.resetAtMs)parts.push('预计重置：'+executionTime.format(new Date(qw.resetAtMs)));
+        if(qw.nextCheckAtMs)parts.push('下次检测：'+executionTime.format(new Date(qw.nextCheckAtMs)));
+        if(qw.autoResumes)parts.push('已自动续跑 '+qw.autoResumes+' 次');
+        if(parts.length)view.append(node('p','wf-sub wf-quota-wait',parts.join(' · ')));
+      }
     }
     if (conversations) view.append(conversations);
     const pauseNote=run.status==='paused'&&['running','dispatching'].includes(currentStatus)
@@ -3481,10 +4140,14 @@
     const actions=node('div',desktop?'wf-row':'wf-run-actions');
     if(run.status==='running'||run.status==='paused'){
       const paused=run.status==='paused';
-      const toggle=button(paused?'继续':'暂停',()=>control(paused?'resume':'pause'),paused?'wf-btn wf-primary':'wf-btn');
+      const toggle=button(reviewDelivery==='resume'?'继续评审':paused?'继续':'暂停',()=>control(paused?'resume':'pause'),paused?'wf-btn wf-primary':'wf-btn');
       if(!desktop)toggle.dataset.wfFocus='run-toggle';
       actions.append(toggle);
+    }else if(run.status==='waiting_quota'){
+      actions.append(button('立即重试',()=>control('retry_quota'),'wf-btn wf-primary'));
+      actions.append(button('暂停自动等待',()=>control('pause'),'wf-btn'));
     }
+    if(reviewDelivery==='retry'&&!expired)actions.append(button('重试评审',()=>control('retry',question),'wf-btn wf-primary'));
     if(!terminal&&!awaitingReviewDecision)actions.append(button('停止并接管',()=>control('takeover'),desktop?'wf-btn':'wf-btn wf-run-stop'));
     if(run.lastReview&&(stoppedAfterReview||manualRepair||awaitingReviewDecision||needsReviewEvidence)){
       actions.append(button('结束跟进',()=>control('finish_review_followup')));
@@ -3509,13 +4172,22 @@
         ?'已超过本次复审时限。停止这次复审后，可在原运行重新提交。'
         :'已超过总运行时限。请停止并接管，然后从模板新建运行。'));
       else if(retryPreparation)view.append(button('重试准备复审',()=>control('retry'),'wf-btn wf-primary'));
-      else{
+      else if(canAnswer){
         const answer=desktop?view:node('section','wf-run-answer');
-        const input=field('补充信息或处理说明',state.answer,v=>{writeAnswer(run,question,v);submit.disabled=!v.trim();},true);
+        const submit=button('',()=>{
+          if(truncated&&!window.confirm('将重新执行当前步骤，可能重复已有操作。请先核对原会话和已有结果。确定重试吗？'))return;
+          const retryWithoutText=truncated&&!answerDrafts.get(question)?.text.trim();
+          return control(retryWithoutText?'retry':'answer',question);
+        },canRecover?'wf-btn':'wf-btn wf-primary');
+        const updateSubmit=text=>{
+          const empty=!text.trim();
+          submit.disabled=!truncated&&empty;
+          submit.textContent=truncated&&empty?'重试当前步骤':'提交并重试当前步骤';
+        };
+        updateSubmit(state.answer);
+        const input=field(truncated?'重试说明（选填）':'补充信息或处理说明',state.answer,v=>{writeAnswer(run,question,v);updateSubmit(v);},true);
         input.querySelector('textarea').dataset.wfAnswer='';
-        const submit=button('提交并重试当前步骤',()=>control('answer',question),'wf-btn wf-primary');
-        submit.disabled=!state.answer.trim();
-        answer.append(input,node('p','wf-sub','提交会重新执行当前步骤，请先查看已有结果和验证日志。'),submit);
+        answer.append(input,node('p','wf-sub',truncated?'重试会重新执行当前步骤，可能重复已有操作。':'提交会重新执行当前步骤，请先查看已有结果和验证日志。'),submit);
         if(!desktop)view.append(answer,actions);
       }
     }
@@ -3549,17 +4221,57 @@
     if(!desktop)view.append(phoneRunInfo(run,exportButton));
   }
   function armPhoneHistory(){if(desktop||phoneHistoryActive)return;const previous={...history.state};if(previous.lingerWorkflow){delete previous.lingerWorkflow;history.replaceState(previous,'',location.href);}history.pushState({...previous,lingerWorkflow:true},'',location.href);phoneHistoryActive=true;}
-  function phoneBack(){if(openedFromConversation||openingRun){close();return;}if(!canLeaveDraft())return;if(state.mode==='edit'&&draftBaseline)setDefinition(JSON.parse(draftBaseline));state.phoneScreen='list';clearError();render();root.querySelector('[data-wf-tab].on')?.focus();}
+  function phoneBack(){if(openedFromConversation||openingRun){close();return;}if(!canLeaveDraft())return;if(state.mode==='edit')discardEditorChanges();state.phoneScreen='list';clearError();render();root.querySelector('[data-wf-tab].on')?.focus();}
+  function ensureFieldVisible(target){
+    if(desktop||!target?.isConnected||!body)return;
+    const scroller=target.closest('.wf-sheet-scroll,.wf-picker-options,.wf-body');
+    if(!scroller)return;
+    const sRect=scroller.getBoundingClientRect(),tRect=target.getBoundingClientRect();
+    const padTop=16,padBottom=24;
+    if(tRect.top<sRect.top+padTop){
+      scroller.scrollTop-=Math.ceil(sRect.top+padTop-tRect.top);
+    }else if(tRect.bottom>sRect.bottom-padBottom){
+      scroller.scrollTop+=Math.ceil(tRect.bottom-(sRect.bottom-padBottom));
+    }
+  }
+  let phoneBaseViewportHeight=0,phoneBaseViewportWidth=0;
   function syncPhoneViewport(){
     if(desktop||!root||root.hidden)return;
     const viewport=window.visualViewport;
-    if(viewport&&viewport.scale===1){root.style.setProperty('--wf-viewport-height',viewport.height+'px');root.style.setProperty('--wf-viewport-top',viewport.offsetTop+'px');}
-    else{root.style.removeProperty('--wf-viewport-height');root.style.removeProperty('--wf-viewport-top');}
+    if(viewport&&viewport.scale===1){
+      root.style.setProperty('--wf-viewport-height',viewport.height+'px');
+      root.style.setProperty('--wf-viewport-top',viewport.offsetTop+'px');
+      const activeText=root.contains(document.activeElement)&&document.activeElement.matches('input,textarea,select');
+      const width=Math.round(viewport.width);
+      const sameWidth=width===phoneBaseViewportWidth;
+      if(!sameWidth){
+        phoneBaseViewportWidth=width;
+        phoneBaseViewportHeight=viewport.height;
+      }else if(!activeText||viewport.height>phoneBaseViewportHeight){
+        phoneBaseViewportHeight=Math.max(phoneBaseViewportHeight,viewport.height);
+      }
+      const drop=Math.max(window.innerHeight,phoneBaseViewportHeight)-viewport.height;
+      const keyboardOpen=drop>120||Boolean(activeText&&drop>80);
+      root.toggleAttribute('data-wf-keyboard',keyboardOpen);
+      if(keyboardOpen){
+        if(!lastPhoneKeyboardOpen&&activeText)requestAnimationFrame(()=>ensureFieldVisible(document.activeElement));
+      }
+      lastPhoneKeyboardOpen=keyboardOpen;
+    }else{
+      root.style.removeProperty('--wf-viewport-height');
+      root.style.removeProperty('--wf-viewport-top');
+      root.removeAttribute('data-wf-keyboard');
+      lastPhoneKeyboardOpen=false;
+    }
+    root.querySelectorAll('.wf-menu').forEach(menu=>positionChoiceMenu(menu,menu._wfTrigger||menu.parentElement?.querySelector('button')));
   }
   function runHistoryItem(run){
     const item=button('',()=>{
       if(!canLeaveDraft())return;
-      state.run=state.runs.find(entry=>entry.id===run.id)||run;
+      if(state.mode==='edit'&&hasDirtyDefinition())discardEditorChanges();
+      const selected=state.runs.find(entry=>entry.id===run.id)||run;
+      if(selected.summary)return openRun(selected.id);
+      state.run=selected;
       state.mode='run';
       state.phoneScreen='detail';
       clearError();
@@ -3575,7 +4287,7 @@
     const step=run.definition.steps[run.currentStep];
     let context='';
     if(run.status==='running'&&step)context='第 '+(run.currentStep+1)+'/'+run.definition.steps.length+' 步 · '+step.name;
-    else if(['needs_input','needs_reconcile','failed','paused'].includes(run.status)&&run.reason)context=runReasonText(run.reason);
+    else if(['needs_input','needs_reconcile','failed','paused'].includes(run.status)&&run.reason)context=currentRunReason(run);
     else if(run.status==='needs_input')context=step?'请查看「'+step.name+'」并补充信息。':'请打开记录处理。';
     if(context)item.append(node('span','wf-history-context',context));
     if(run.createdAt)item.append(node('small','wf-nav-meta','发起时间 '+new Date(run.createdAt).toLocaleString()));
@@ -3587,7 +4299,7 @@
     const focus=history.contains(document.activeElement)?focusIdentity(document.activeElement):null;
     const rows=document.createDocumentFragment();
     if(desktop)rows.append(node('h3','','运行记录'));
-    if(runSyncLost){
+    if(runSyncLost||retryOverviewAt){
       const note=node('p','wf-sub wf-history-stale','同步中断，当前显示上次的运行记录。');
       note.setAttribute('role','status');
       rows.append(note);
@@ -3623,14 +4335,18 @@
     const active=document.activeElement,focus=focusIdentity(active);
     root.querySelector('.wf-editor-actions')?.remove();nav.replaceChildren();if(!keepBody)body.replaceChildren();body.dataset.wfView=key;root.dataset.wfMode=state.mode;
     nav.hidden=!desktop&&state.phoneScreen==='detail';root.dataset.phoneScreen=state.phoneScreen;const back=root.querySelector('[data-wf-back]');if(back){back.hidden=state.phoneScreen!=='detail';root.querySelector('.wf-toolbar h1').textContent=state.phoneScreen==='list'?'工作流':state.mode==='run'?'运行详情':'编辑模板';}
+    const hasRunDetail=state.mode==='run'&&state.run&&!state.run.summary;
     if(openingRun){
       body.append(loadingStatus('正在加载运行详情…','wf-empty'));
-    }else if(!state.catalog){
+    }else if(!state.catalog&&!hasRunDetail){
       nav.append(node('p','wf-sub',state.loading?'正在加载模板与运行记录…':'工作流暂未加载'));
       if(state.loading)body.append(loadingStatus('正在加载工作流…','wf-empty'));
       else body.append(node('p','wf-empty','加载失败，请点击顶部「重试」'));
+    }else if(!state.catalog){
+      nav.append(node('p','wf-sub',state.loading?'正在加载模板与运行记录…':'工作流暂未加载'));
+      if(!keepBody)runView(previousView);
     }else{
-    const templates=node('section');templates.append(node('h3','','工作流模板'));templates.append(button('新建模板',templatePicker,'wf-btn wf-new-template'));for(const d of state.templates){const item=button(d.name,()=>{if(!canLeaveDraft())return;setDefinition(d);state.mode='edit';state.phoneScreen='detail';clearError();render();},'wf-nav-item');item.append(node('small','wf-nav-meta',d.steps.length+' 个步骤'));if(state.mode==='edit'&&d.id===state.definition?.id)item.setAttribute('aria-current','page');templates.append(item);}nav.append(templates);
+    const templates=node('section');templates.append(node('h3','','工作流模板'));templates.append(button('新建模板',templatePicker,'wf-btn wf-new-template'));for(const d of state.templates){const item=button(d.name,()=>{if(!canLeaveDraft())return;const sameTemplate=d.id===state.definition?.id;setDefinition(d);draftHydrated=true;if(!sameTemplate){draftRestoredNote=false;lastStartFailed=false;}state.mode='edit';state.phoneScreen='detail';clearError();syncDraftNow();render();},'wf-nav-item');item.append(node('small','wf-nav-meta',d.steps.length+' 个步骤'));if(state.mode==='edit'&&d.id===state.definition?.id)item.setAttribute('aria-current','page');templates.append(item);}nav.append(templates);
     const history=node('section','wf-history');
     renderRunHistory(history);
     if(!state.templates.length&&desktop)templates.append(node('p','wf-sub','从模板开始，保存你的常用流程。'));
@@ -3653,7 +4369,17 @@
       section.setAttribute('aria-labelledby',heading.id);
       intro.append(heading);
       if(showingTemplates)intro.append(node('p','wf-sub','选择起点，安排交接，填写任务后运行。'));
-      body.append(intro,section);
+      body.append(intro);
+      if(showingTemplates&&draftRestoredNote&&state.definition){
+        const resumed=node('div','wf-draft-notice');
+        resumed.setAttribute('role','status');
+        resumed.append(
+          node('span','','已保留上次填写的任务内容。'),
+          button('继续编辑',()=>{state.mode='edit';state.phoneScreen='detail';clearError();render();},'wf-btn')
+        );
+        body.append(resumed);
+      }
+      body.append(section);
       if(showingTemplates&&!state.templates.length)body.append(node('p','wf-empty','还没有模板，点「新建模板」即可开始'));
     }else if(state.mode==='run'){if(!keepBody)runView(previousView);}else editor();
     }
@@ -3670,7 +4396,7 @@
       }
     }
     window.lingerInteractions?.view?.(body,key,{initial:false,direction:key.startsWith('list:')?-1:1});
-    if(state.error)showError(state.error);
+    if(draftHydrated&&state.mode==='edit'&&state.definition)scheduleDraftSave();
   }
   function updateStatus(){
     const pending=state.busy||state.loading||!!openingRun;
@@ -3692,11 +4418,15 @@
     clearTimeout(refreshSuccessTimer);
     refreshFeedback='idle';
   }
+  function pollingSingleRun(){
+    return !desktop&&state.phoneScreen==='detail'&&state.mode==='run'&&state.run?.id&&!openingRun
+      &&Date.now()<retryOverviewAt;
+  }
   function refreshRun(fromEvent=false){
     if(!state.open)return;
     if(!desktop){
       const visible=state.phoneScreen==='list'?state.phoneTab==='runs':state.mode==='run';
-      if(!visible)return;
+      if(!visible||openingRun||(pollingSingleRun()&&Date.now()<nextDetailPollAt))return;
     }
     if(refreshPending||state.busy){
       if(fromEvent)eventRefreshQueued=true;
@@ -3724,7 +4454,7 @@
   function readWorkflowOverview(runsOnly,background){
     return boundedWorkflowRequest(async signal=>{
       const options={background,signal};
-      if(runsOnly)return {runs:await api('runs',undefined,options)};
+      if(runsOnly)return {runs:await api(desktop?'runs':'runs_summary',undefined,options)};
       if(!desktop)return api('overview',undefined,options);
       const [templates,runs,catalog]=await Promise.all([api('list'),api('runs'),api('catalog')]);
       return {templates,runs,catalog};
@@ -3743,10 +4473,30 @@
       if(!state.catalog)render();
     }
     let refreshed=false,runContextChanged=false,historyChanged=false;
+    // Older hosts ignore the summary view and send all past runs including
+    // their diffs. Give that read a break while keeping the open run live.
+    const singleId=background&&pollingSingleRun()?state.run.id:null;
+    const sequence=runDetailSeq;
+    const leftDetail=()=>singleId&&(sequence!==runDetailSeq||state.run?.id!==singleId||
+      state.phoneScreen!=='detail'||state.mode!=='run');
+    let readingOverview=false;
     try{
+      if(singleId){
+        nextDetailPollAt=Date.now()+6000;
+        const full=await readWorkflowRun(singleId,{background});
+        if(ticket!==state.ticket||leftDetail())return false;
+        const listed=state.runs.find(run=>run.id===singleId);
+        runContextChanged=applyFetchedDetail(full,listed);
+        state.runs=listed?state.runs.map(run=>run===listed?full:run):[full,...state.runs];
+        runSyncLost=false;
+        refreshed=true;
+        return true;
+      }
       const runsOnly=background&&!!state.catalog;
+      readingOverview=true;
       const {templates,runs:incomingRuns,catalog}=await readWorkflowOverview(runsOnly,background);
       if(ticket!==state.ticket)return false;
+      readingOverview=false;
       // A current request can still carry an older persisted snapshot.
       // Preserve known execution revisions without suppressing same-revision metadata.
       const knownRuns=new Map(state.runs.map(run=>[run.id,run]));
@@ -3757,18 +4507,22 @@
         const known=knownRuns.get(run.id);
         return known&&known.revision>run.revision?known:run;
       });
-      historyChanged=runSyncLost||runs.length!==state.runs.length||runs.some((run,i)=>{
+      historyChanged=runSyncLost||!!retryOverviewAt||runs.length!==state.runs.length||runs.some((run,i)=>{
         const previous=state.runs[i];
         return run.id!==previous.id||run.revision==null||run.revision!==previous.revision||
           run.status!==previous.status||run.taskTitle!==previous.taskTitle;
       });
+      retryOverviewAt=0;
       runSyncLost=false;
       state.runs=runs;
       if(answerDrafts.size)for(const run of runs)pruneAnsweredDrafts(run);
-      if(state.run){const latest=runs.find(r=>r.id===state.run.id);if(latest){runContextChanged=state.run.status!==latest.status||answerIdentity(state.run)!==answerIdentity(latest);state.run=latest;}}
       if(!runsOnly){
         state.templates=templates;state.catalog=catalog;
-        const editing=root?.contains(document.activeElement)&&['INPUT','TEXTAREA'].includes(document.activeElement.tagName);
+        if(!draftHydrated&&!openingRun&&state.mode==='edit'){
+          draftHydrated=true;
+          if(!state.definition)restoreDraft();
+        }
+        const editing=root?.contains(document.activeElement)&&['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName);
         if(state.mode==='edit'&&state.definition?.revision&&!editing&&state.invalidVerification==null&&JSON.stringify(state.definition)===draftBaseline){
           const latest=templates.find(d=>d.id===state.definition.id);
           if(latest&&latest.revision!==state.definition.revision)setDefinition(latest);
@@ -3776,10 +4530,40 @@
         }
         if(!state.definition&&templates.length)setDefinition(templates[0]);
       }
+      if(!openingRun&&state.run){
+        const latest=runs.find(r=>r.id===state.run.id);
+        if(latest){
+          if(latest.summary){
+            if(latest.taskTitle!==state.run.taskTitle&&(latest.revision??-1)>=(state.run.revision??-1)){
+              state.run={...state.run,taskTitle:latest.taskTitle};
+            }
+            if(state.mode==='run'&&(desktop||state.phoneScreen==='detail')&&needsRunDetail(state.run,latest)){
+              const detailId=state.run.id;
+              const detailSeq=++runDetailSeq;
+              const detailGen=openGeneration;
+              try{
+                const full=await readWorkflowRun(detailId,{background});
+                if(ticket!==state.ticket||detailSeq!==runDetailSeq||detailGen!==openGeneration||state.run?.id!==detailId)return false;
+                runContextChanged=applyFetchedDetail(full,latest);
+              }catch(error){
+                if(ticket!==state.ticket||detailSeq!==runDetailSeq||detailGen!==openGeneration)return false;
+                if(state.mode==='run')throw error;
+              }
+            }
+          }else{
+            runContextChanged=state.run.status!==latest.status||answerIdentity(state.run)!==answerIdentity(latest);
+            state.run=latest;
+          }
+        }
+      }
       refreshed=true;
       return true;
     }catch(error){
-      if(ticket!==state.ticket)return false;
+      if(ticket!==state.ticket||leftDetail())return false;
+      if(!desktop&&readingOverview&&error?.workflowDeadline){
+        retryOverviewAt=Date.now()+60000;
+        nextDetailPollAt=0;
+      }
       if(!runSyncLost){
         runSyncLost=true;
         renderRunHistory(root.querySelector('.wf-history'));
@@ -3790,6 +4574,7 @@
     }finally{
       if(ticket===state.ticket){
         refreshPending=false;
+        if(refreshed&&refreshNotice)clearError();
         if(state.loading){
           state.loading=false;
           if(foreground&&!refreshed)refreshFeedback='error';
@@ -3803,7 +4588,7 @@
           updateStatus();
         }
         if(draw&&!state.busy&&(refreshed||!background)){
-          const editing=root?.contains(document.activeElement)&&['INPUT','TEXTAREA'].includes(document.activeElement.tagName);
+          const editing=root?.contains(document.activeElement)&&['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName);
           const showingRun=state.mode==='run'&&(desktop||state.phoneScreen==='detail');
           const runChanged=showingRun&&runContextChanged;
           if((background&&!showingRun)||(editing&&!runChanged)){
@@ -3824,6 +4609,8 @@
   async function open({skipTemplatePicker=false}={}){
     if(state.open||state.busy)return;
     if(phoneHistoryClosing){phoneHistoryReopen=true;return;}
+    retryOverviewAt=nextDetailPollAt=0;
+    runSyncLost=false;
     const generation=++openGeneration;
     previousFocus=document.activeElement;state.open=true;state.loading=true;root.hidden=false;armPhoneHistory();syncPhoneViewport();document.body.classList.add('wf-open');clearError();render();root.querySelector('[data-wf-close]').focus();
     window.lingerInteractions?.reveal?.(root.querySelector('.wf-panel'));
@@ -3836,36 +4623,53 @@
   let linkTimer;
   async function openRun(id, { fromConversation = false } = {}) {
     if (!canLeaveDraft()) return;
+    if (state.mode === 'edit' && hasDirtyDefinition()) discardEditorChanges();
     const wasOpen = state.open;
     const request = openingRun = {};
+    const detailSeq = ++runDetailSeq;
     const load = open({skipTemplatePicker:true});
     const generation = openGeneration;
     const current = () => openingRun === request && state.open && generation === openGeneration;
     if(wasOpen){clearError();render();}
     try {
-      await load;
-      if (!current()) return;
-      const listed=()=>state.runs.find(row=>row.id===id);
+      const listed=()=>{
+        const row=state.runs.find(entry=>entry.id===id);
+        return row&&!row.summary?row:null;
+      };
       let run=listed();
       if(!run){
-        try{run=await readWorkflowRun(id);}
-        catch(error){
+        try{
+          run=await readWorkflowRun(id);
+          // Older hosts can return an empty detail receipt while the initial
+          // overview still carries full runs. Wait only for this fallback.
+          if(run?.id!==id)throw Error('未找到这条工作流运行记录。');
+        }catch(error){
+          if(!current())return;
+          await load;
           if(!current())return;
           run=listed();
           if(!run)throw error;
         }
       }
-      if(!current())return;
+      if(!current()||detailSeq!==runDetailSeq)return;
       // An overview read may already contain a newer revision by the time
       // an older exact lookup returns. Do not revive its obsolete controls.
       const latest=listed();
       if(latest&&(run?.id!==id||(latest.revision??-1)>=(run.revision??-1)))run=latest;
+      const summary=state.runs.find(entry=>entry.id===id&&entry.summary);
+      if(summary&&(summary.revision??-1)>(run?.revision??-1)){
+        try{
+          const refreshed=await readWorkflowRun(id);
+          if(!current()||detailSeq!==runDetailSeq)return;
+          if(refreshed?.id===id&&(refreshed.revision??-1)>=(run?.revision??-1))run=refreshed;
+        }catch{}
+      }
       if(run?.id!==id)throw Error('未找到这条工作流运行记录。');
       state.run = run;
       state.mode = 'run';
       state.phoneScreen = 'detail';
       openedFromConversation = fromConversation;
-      clearError();
+      if(state.catalog)clearError();
     } catch (error) {
       if (current()) showError(error);
     } finally {
@@ -3878,7 +4682,7 @@
   function close() {
     if (!state.open) { phoneHistoryReopen = false; return false; }
     if (!canLeaveDraft()) return false;
-    if (state.mode === 'edit' && draftBaseline) setDefinition(JSON.parse(draftBaseline));
+    if (state.mode === 'edit') discardEditorChanges();
     openGeneration++;
     state.ticket++;
     state.loading = false;
@@ -3912,7 +4716,9 @@
   function createRefreshControl(){
     const control=button('',()=>{
       if(state.loading||state.busy)return;
-      return refresh(true,{manual:true});
+      const task=refresh(true,{manual:true});
+      if(task?.catch)task.catch(error=>{if(state.open)showError(error);});
+      return task;
     },'wf-btn wf-refresh');
     control.dataset.wfRefresh='';
     const icon=node('span','wf-refresh-icon');
@@ -3943,7 +4749,11 @@
     runAnnouncement.setAttribute('role','status');
     runAnnouncement.setAttribute('aria-atomic','true');
     panel.append(refreshAnnouncement,runAnnouncement);
-    if(!desktop){const back=button('‹ 返回',phoneBack,'wf-btn wf-back');back.dataset.wfBack='';back.hidden=true;head.prepend(back);}panel.append(head);notice=node('div','wf-notice');notice.hidden=true;panel.append(notice);const columns=node('div','wf-columns');nav=node('nav','wf-nav');nav.setAttribute('aria-label','模板与运行记录');body=node('main','wf-body');columns.append(nav,body);panel.append(columns);root.append(panel);document.body.append(root);if(!desktop){window.visualViewport?.addEventListener('resize',syncPhoneViewport);window.visualViewport?.addEventListener('scroll',syncPhoneViewport);window.addEventListener('resize',syncPhoneViewport);}
+    if(!desktop){const back=button('‹ 返回',phoneBack,'wf-btn wf-back');back.dataset.wfBack='';back.hidden=true;head.prepend(back);}panel.append(head);notice=node('div','wf-notice');notice.hidden=true;panel.append(notice);const columns=node('div','wf-columns');nav=node('nav','wf-nav');nav.setAttribute('aria-label','模板与运行记录');body=node('main','wf-body');columns.append(nav,body);panel.append(columns);root.append(panel);document.body.append(root);if(!desktop){window.visualViewport?.addEventListener('resize',syncPhoneViewport);window.visualViewport?.addEventListener('scroll',syncPhoneViewport);window.addEventListener('resize',syncPhoneViewport);window.addEventListener('orientationchange',()=>setTimeout(syncPhoneViewport,120));root.addEventListener('focusin',event=>{const el=event.target;if(!el?.matches?.('input,textarea,select'))return;requestAnimationFrame(()=>{syncPhoneViewport();ensureFieldVisible(el);});});root.addEventListener('focusout',event=>{if(root.contains(event.relatedTarget)&&event.relatedTarget?.matches?.('input,textarea,select,.wf-option,.wf-menu'))return;setTimeout(syncPhoneViewport,80);});}
+    body.addEventListener('input',()=>{if(state.mode==='edit'&&state.definition)scheduleDraftSave();});
+    body.addEventListener('change',()=>{if(state.mode==='edit'&&state.definition)scheduleDraftSave();});
+    window.addEventListener('pagehide',flushDraftSave);
+    document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')flushDraftSave();});
     if(!desktop){
       window.addEventListener('popstate',event=>{
         if(phoneHistoryClosing){
@@ -3959,7 +4769,7 @@
         if(popup)requestDismiss(popup);else if(state.phoneScreen==='detail')phoneBack();else close();
         if(state.open)armPhoneHistory();
       },true);
-      window.addEventListener('beforeunload',event=>{if([...answerDrafts.values()].some(d=>d.text.trim())||state.open&&state.mode==='edit'&&state.definition&&(JSON.stringify(state.definition)!==draftBaseline||state.invalidVerification!=null)){event.preventDefault();event.returnValue='';}});
+      window.addEventListener('beforeunload',event=>{const persisted=flushDraftSave();if([...answerDrafts.values()].some(d=>d.text.trim())||state.open&&state.mode==='edit'&&hasDirtyDefinition()&&!persisted){event.preventDefault();event.returnValue='';}});
     }
     if(window.ResizeObserver)new ResizeObserver(syncTaskPreview).observe(body);
     document.fonts?.ready.then(syncTaskPreview);
@@ -4013,7 +4823,7 @@
   }
   window.lingerWorkflows={open,openRun,close,closeForNavigation,state,refresh,reviewChecklist,renderChatRepair,submitChatRepair,chatQuestion,answerChatQuestion,chatFeedback,
     prepareAccountSwitch:()=>!chatRequests&&!state.busy&&!state.loading&&canLeaveDraft(),
-    resetAccount(){if(desktop)return;chatAccount++;const chat=document.getElementById('workflow-chat-repair');if(chat)renderChatRepair(chat,null,[]);openGeneration++;openingRun=null;state.ticket++;state.open=false;state.busy=false;state.loading=false;refreshPending=false;resetRefreshFeedback();clearInterval(refreshTimer);phoneHistoryActive=false;phoneHistoryClosing=false;phoneHistoryReopen=false;phoneAfterClose=null;answerDrafts.clear();repairInstructions.clear();evidenceDrafts.clear();modelCatalogs.clear();Object.assign(state,{templates:[],runs:[],sessions:[],catalog:null,definition:null,run:null,error:'',requirement:'',taskTitle:'',answer:''});draftBaseline='';if(root){root.hidden=true;updateStatus();dismissPopups();body?.replaceChildren();nav?.replaceChildren();}document.body.classList.remove('wf-open');},
+    resetAccount(){if(desktop)return;cancelDraftTimer();draftHydrated=false;draftRestoredNote=false;lastStartFailed=false;draftOwner=null;chatAccount++;const chat=document.getElementById('workflow-chat-repair');if(chat)renderChatRepair(chat,null,[]);openGeneration++;openingRun=null;runDetailSeq++;state.ticket++;state.open=false;state.busy=false;state.loading=false;refreshPending=false;resetRefreshFeedback();clearInterval(refreshTimer);phoneHistoryActive=false;phoneHistoryClosing=false;phoneHistoryReopen=false;phoneAfterClose=null;answerDrafts.clear();repairInstructions.clear();evidenceDrafts.clear();modelCatalogEpoch++;modelCatalogBinding='';modelCatalogs.clear();modelCatalogInflight.clear();Object.assign(state,{templates:[],runs:[],sessions:[],catalog:null,definition:null,run:null,error:'',requirement:'',taskTitle:'',answer:'',invalidVerification:null});draftBaseline='';if(root){root.hidden=true;updateStatus();dismissPopups();body?.replaceChildren();nav?.replaceChildren();}document.body.classList.remove('wf-open');},
 get handlesHistory(){return !desktop&&(state.open||phoneHistoryClosing);}};
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',mount,{once:true});else mount();
 })();

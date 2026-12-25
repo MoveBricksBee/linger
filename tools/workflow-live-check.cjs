@@ -42,7 +42,7 @@ async function shutdown(){
  const all=await api('GET'),definition=structuredClone(all.catalog.templates[0]);
  definition.id='live-integration';definition.revision=0;definition.name='真实客户端集成验证';definition.workspace=source;definition.verificationCommands=[['node','test.cjs']];
  definition.limits={maxReworks:2,stepTimeoutMs:900000,runTimeoutMs:2700000};
- if(cliOnly)definition.steps[0].target.engine='grok';
+ if(cliOnly)Object.assign(definition.steps[0].target,{engine:'grok',transport:null});
  if(reviewGrok)definition.steps[2].target.engine='grok';
  definition.steps[0].instruction='Write a concise implementation plan for the requirement. This is a staged integration fixture; preserve existing code until the execute step. Do not edit files.';
  definition.steps[1].instruction=noRework?'Implement the full requirement and run node test.cjs.':

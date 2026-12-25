@@ -428,6 +428,16 @@ mod tests {
         assert_eq!(full[1]["body"],protocol);
     }
     #[test]
+    fn autonomy_transcript_preserves_leading_goal_images() {
+        let protocol="![shot.png](data:image/png;base64,QUJD)\n\n[Linger 主机托管初始化 protocol v1]\n需求：按图修复按钮\n逻辑goalId=auto-img，requirementRevision=1，generation=1。\n当前为验收准备阶段。";
+        let mut row=session(protocol);
+        row.messages[0].extra.insert("autonomyControl".into(), json!(true));
+        let presented=row.display_messages(0).next().unwrap();
+        assert_eq!(presented.body,"![shot.png](data:image/png;base64,QUJD)\n\n自动执行 · 准备验收\n按图修复按钮");
+        assert_eq!(presented.extra["autonomyControl"],true);
+        assert_eq!(row.messages[0].body,protocol);
+    }
+    #[test]
     fn legacy_autonomy_ledger_is_scanned_once_per_session_projection() {
         use crate::store::LEGACY_AUTONOMY_ENTRIES_VISITED;
 

@@ -154,10 +154,54 @@ pub fn cached_json() -> Value {
     let mut value = guard.by_account.get(&guard.selected_key)
         .map(Snapshot::to_json).unwrap_or_else(|| Snapshot::loading().to_json());
     drop(guard);
+    let grok = grok_display_cache().lock().unwrap_or_else(|e| e.into_inner()).to_json();
+    for (key, data) in grok.as_object().into_iter().flatten() {
+        if key.starts_with("grok") { value[key] = data.clone(); }
+    }
+    value["grokUpdatedAt"] = grok["updatedAt"].clone();
+    value["grokBuild"] = grok_build_display();
     value["chatgpt"] = chatgpt::cached_json();
     value["antigravity"] = antigravity_cache().lock().unwrap_or_else(|e| e.into_inner()).clone();
     value["kiro"] = kiro_cache().lock().unwrap_or_else(|e| e.into_inner()).clone();
     value
+}
+
+const GROK_BUILD_USAGE_NOTE: &str = "Grok Build 与旧 Cursor 套餐独立；当前没有可核验的 Grok Build 额度接口，请在客户端原生 Usage 或官方 grok.com/dashboard/usage 查看（旧套餐查看 Billing）。";
+
+fn grok_build_display() -> Value {
+    json!({"status":"unavailable","reason":GROK_BUILD_USAGE_NOTE,"usageUrl":"https://grok.com/dashboard/usage"})
+}
+
+pub(crate) fn grok_build_unavailable_reason() -> String {
+    GROK_BUILD_USAGE_NOTE.to_owned()
+}
+
+fn grok_display_cache() -> &'static Mutex<Snapshot> {
+    static CACHE: OnceLock<Mutex<Snapshot>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Snapshot::loading()))
+}
+
+fn refresh_grok_display(force: bool) {
+    static REFRESH: Mutex<()> = Mutex::new(());
+    let _refresh = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+    let fetched = fetch_grok_billing(&ReqwestTransport, force);
+    let changed = {
+        let mut cached = grok_display_cache().lock().unwrap_or_else(|e| e.into_inner());
+        // No cached number or identity survives an unverified current login.
+        // This cache is independent from the legacy Cursor/Bot cache.
+        let empty = Snapshot::loading();
+        let mut next = Snapshot::loading();
+        merge_grok(&mut next, &empty, fetched);
+        next.updated_at = crate::store::now_ms();
+        let changed = !cached.visible_same(&next) || cached.updated_at != next.updated_at;
+        *cached = next;
+        changed
+    };
+    if changed { crate::bridge::request_state_push(); }
+}
+
+fn refresh_grok_display_now() {
+    refresh_grok_display(true);
 }
 
 fn antigravity_cache() -> &'static Mutex<Value> {
@@ -173,19 +217,13 @@ fn kiro_cache() -> &'static Mutex<Value> {
 pub(crate) fn refresh_antigravity_now() {
     static REFRESH: Mutex<()> = Mutex::new(());
     let _refresh = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
-    let next = crate::platforms::antigravity_desktop::read_account_quota().unwrap_or_else(|error|
+    let next = crate::platforms::antigravity_desktop::read_display_quota().unwrap_or_else(|error|
         json!({"ok":false,"engine":"antigravity","label":"Antigravity 2.0","active":false,"error":error}));
     let changed = {
         let mut cached = antigravity_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let merged = if next["ok"] == true {
-            next
-        } else {
-            let mut prev = cached.clone();
-            prev["ok"] = json!(false);
-            prev["error"] = next["error"].clone();
-            prev["active"] = json!(false);
-            prev
-        };
+        // A failed display read may mean a different login or instance.
+        // Never present the prior instance's numeric quota as the new one.
+        let merged = next;
         let changed = *cached != merged;
         *cached = merged;
         changed
@@ -197,6 +235,10 @@ pub(crate) fn refresh_antigravity_now() {
 
 pub fn spawn_refresh() {
     chatgpt::spawn_refresh();
+    let _ = std::thread::Builder::new().name("grok-display-quota-refresh".into()).spawn(|| loop {
+        refresh_grok_display(false);
+        std::thread::sleep(Duration::from_secs(60));
+    });
     let _ = std::thread::Builder::new().name("kiro-quota-refresh".into()).spawn(|| loop {
         let result=crate::platforms::kiro_cli_data::usage();
         let mut cached=kiro_cache().lock().unwrap_or_else(|e|e.into_inner());
@@ -246,6 +288,8 @@ fn selection_cache_key() -> String {
 }
 
 fn refresh_once(transport: &dyn HttpTransport) -> bool {
+    static REFRESH: Mutex<()> = Mutex::new(());
+    let _refresh = REFRESH.lock().unwrap_or_else(|error| error.into_inner());
     let now = crate::store::now_ms();
     let bot_account_id = crate::platforms::grok_bot::cached_signed_in_account();
     let cursor = auth::resolve_selected_auth();
@@ -288,9 +332,6 @@ fn refresh_once(transport: &dyn HttpTransport) -> bool {
         }
     };
 
-    // Grok CLI 登录和 cursor||bot 不是同一份身份。Cursor 失败也要单独问，且不占缓存锁。
-    let grok_fetched = fetch_with_retry(|| fetch_grok_billing(transport));
-
     let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
     let key_changed = guard.selected_key != selected_key;
     let prev = if key_changed {
@@ -324,7 +365,6 @@ fn refresh_once(transport: &dyn HttpTransport) -> bool {
     };
     next.bot_account_id = bot_account_id;
     next.bot_email = bot_email_opt.or_else(|| prev.bot_email.clone());
-    merge_grok(&mut next, &prev, grok_fetched);
     let changed = key_changed || !prev.visible_same(&next);
     if changed {
         let grok_pct = next
@@ -457,9 +497,36 @@ fn fetch_grok_with(
 
 fn fetch_grok_billing(
     transport: &dyn HttpTransport,
+    force: bool,
 ) -> Result<(parse::GrokQuota, Option<String>), String> {
-    let auth = grok_auth::load(crate::store::now_ms())?;
-    fetch_grok_with(transport, &auth)
+    // Current Grok Build TUI owns its login and returns verified weekly usage
+    // via native status/usage commands; legacy CLI falls back to ACP billing.
+    #[cfg(not(test))]
+    {
+        let _ = transport;
+        let directory = crate::client_accounts::managed::profile_directory(None, "GROK_HOME", ".grok")?;
+        if crate::platforms::grok::is_unified_build_installed(&directory) {
+            let native = crate::platforms::grok::read_native_display_quota(&directory, force)?;
+            let quota = parse::GrokQuota {
+                plan: native.plan,
+                percent: native.percent,
+                period: Some("USAGE_PERIOD_TYPE_WEEKLY".into()),
+                cycle_end: native.cycle_end,
+                ..parse::GrokQuota::default()
+            };
+            return Ok((quota, native.email));
+        }
+        let (billing, identity) = crate::platforms::grok::read_billing_display(&directory, None)?;
+        let parsed = parse::parse_grok_billing(&billing)?;
+        if parsed.percent.is_none() { return Err("Grok CLI 未返回可核验的套餐额度，请在官方 /usage 中查看".into()); }
+        Ok((parsed, Some(identity.label)))
+    }
+    #[cfg(test)]
+    {
+        let _ = force;
+        let auth = grok_auth::load(crate::store::now_ms())?;
+        fetch_grok_with(transport, &auth)
+    }
 }
 
 /// Grok CLI 登录和 `cursor||bot` 键无关，换 Cursor 或 Bot 账号时额度整份带着走。
@@ -622,6 +689,16 @@ fn apply(
     }
 }
 
+pub(crate) fn cursor_account_key() -> Result<String, String> {
+    auth::resolve_selected_auth().map(|(key, _)| key)
+}
+
+pub(crate) fn cursor_quota_fresh() -> Result<(String, ParsedQuota), String> {
+    let (key, auth) = auth::resolve_selected_auth()?;
+    let parsed = fetch_summary(&ReqwestTransport, &auth)?;
+    Ok((key, parsed))
+}
+
 /// Explicit repair bypasses the polling cache and returns the verified result.
 #[tauri::command]
 pub async fn linger_chatgpt_quota_refresh() -> Result<Value, String> {
@@ -637,6 +714,26 @@ pub async fn linger_antigravity_quota_refresh() -> Result<Value, String> {
         refresh_antigravity_now();
         cached_json()
     }).await.map_err(|error| error.to_string())
+}
+
+/// Refresh only the requested provider. The Grok Build compatibility slot
+/// deliberately returns unavailable without inspecting old Cursor credentials.
+fn refresh_provider(engine: &str, antigravity: impl FnOnce(), grok: impl FnOnce()) -> Result<(), String> {
+    match engine {
+        "antigravity" => antigravity(),
+        "grok" => grok(),
+        "cursor" => (),
+        _ => return Err("当前客户端不支持此额度刷新".into()),
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn linger_provider_quota_refresh(engine: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        refresh_provider(&engine, refresh_antigravity_now, refresh_grok_display_now)?;
+        Ok(cached_json())
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -732,6 +829,7 @@ mod tests {
     fn success_clears_error_and_visible_change_is_detected() {
         let prev = Snapshot::loading();
         let parsed = ParsedQuota {
+            plan_percent: Some(73.3),
             plan: Some("pro".into()),
             used: Some(1466),
             limit: Some(2000),
@@ -739,6 +837,9 @@ mod tests {
             auto_percent: Some(41),
             api_percent: Some(100),
             on_demand_used: Some(1),
+            on_demand_enabled: Some(true),
+            on_demand_limit: None,
+            on_demand_remaining: None,
             cycle_start: Some("2026-08-25T00:00:00.000Z".into()),
             cycle_end: Some("2026-09-25T00:00:00.000Z".into()),
         };
@@ -778,6 +879,7 @@ mod tests {
     fn sand_fail_keeps_summary_and_surfaces_when_no_bot() {
         let prev = Snapshot::loading();
         let parsed = ParsedQuota {
+            plan_percent: Some(10.0),
             plan: Some("pro".into()),
             used: Some(10),
             limit: Some(100),
@@ -785,6 +887,9 @@ mod tests {
             auto_percent: None,
             api_percent: None,
             on_demand_used: None,
+            on_demand_enabled: None,
+            on_demand_limit: None,
+            on_demand_remaining: None,
             cycle_start: None,
             cycle_end: None,
         };
@@ -923,6 +1028,25 @@ mod tests {
     }
 
     #[test]
+    fn provider_refresh_dispatch_isolated_and_grok_build_unknown() {
+        use std::cell::Cell;
+        let antigravity = Cell::new(0);
+        let grok = Cell::new(0);
+        let refresh = |engine| refresh_provider(engine, || antigravity.set(antigravity.get()+1), || grok.set(grok.get()+1));
+        refresh("cursor").unwrap();
+        assert_eq!((antigravity.get(),grok.get()),(0,0));
+        refresh("grok").unwrap();
+        assert_eq!((antigravity.get(),grok.get()),(0,1));
+        refresh("antigravity").unwrap();
+        assert_eq!((antigravity.get(),grok.get()),(1,1));
+        assert!(refresh("grok-bot").is_err());
+        let unavailable = grok_build_display();
+        assert_eq!(unavailable["status"],"unavailable");
+        assert!(unavailable.get("percent").is_none());
+        assert_eq!(unavailable["usageUrl"],"https://grok.com/dashboard/usage");
+    }
+
+    #[test]
     fn to_json_includes_grok_percent() {
         let snap = Snapshot {
             grok_percent: Some(8),
@@ -971,4 +1095,8 @@ pub(crate) fn chatgpt_pinned_identity() -> Value {
         return if value.get("currentIdentity").is_some() { Value::Null } else { value };
     }
     chatgpt::pinned_identity().unwrap_or(Value::Null)
+}
+
+pub(crate) fn refresh_chatgpt_after_account_switch(user_id: Option<&str>, account_id: Option<&str>) {
+    chatgpt::invalidate_and_refresh_for_switch(user_id, account_id);
 }

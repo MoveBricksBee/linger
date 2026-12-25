@@ -17,6 +17,26 @@ pub(super) struct StartReceipt<'a> {
 
 const WRITERS_ATTESTED_PREFIX: &str = "writers-attested:";
 
+pub(super) const OUTPUT_CHANGED: &str = "workflow_output_changed";
+
+pub(super) fn truncated_attempt(run: &WorkflowRun) -> Result<&StepAttempt> {
+    let step = run.definition.steps.get(run.current_step).ok_or(OUTPUT_CHANGED)?;
+    let attempt = run.active_attempt().ok_or(OUTPUT_CHANGED)?;
+    // A model can return the same string in a normal failed result. Only a
+    // transport failure has no artifact and still owns this accepted turn.
+    if run.status != RunStatus::NeedsInput
+        || run.reason.as_deref() != Some("client_turn_failed:antigravity_visible_output_truncated")
+        || step.target.engine != "antigravity" || run.manual_review_snapshot_pending()
+        || attempt.step_index != run.current_step || attempt.status != AttemptStatus::Failed
+        || attempt.outbox != OutboxStatus::Accepted || attempt.artifact_id.is_some()
+        || attempt.turn_id.as_ref() != Some(&attempt.dispatch_id)
+        || run.sessions.get(&step.id) != Some(&attempt.session_id)
+    {
+        return Err(OUTPUT_CHANGED.into());
+    }
+    Ok(attempt)
+}
+
 #[derive(Default)]
 struct WorkflowEventBefore {
     status: Option<RunStatus>,
@@ -43,11 +63,13 @@ impl WorkflowEventBefore {
         // A result can queue a different step in this transaction. Its receipt
         // still belongs to the attempt that was active before the update.
         let attempt = match kind {
-            "dispatch_claimed" | "delivery_recorded" | "client_result" | "recovery_required"
+            "dispatch_claimed" | "delivery_recorded" | "client_result" | "recovery_required" | "output_recovered"
             | "repair_target_assigned" | "user_answer" | "reconciled" | "runtime_error"
             | "manual_review_submitted" | "manual_review_snapshot_prepared" | "chat_repair_submitted"
             | "stop_requested" | "cancellation_confirmed" | "user_confirmed_stopped"
-            | "repair_source_changed" | "repair_source_reconciled" | "repair_resumed" | "timeout" => self.attempt_count.checked_sub(1)
+            | "repair_source_changed" | "repair_source_reconciled" | "repair_resumed" | "timeout"
+            | "quota_wait_started" | "quota_probe_updated" | "quota_resumed"
+            | "quota_account_switched" | "quota_retry_requested" | "quota_wait_exhausted" => self.attempt_count.checked_sub(1)
                 .and_then(|index| run.attempts.get(index)),
             _ => None,
         };
@@ -382,6 +404,82 @@ impl Repository {
         }).collect()
     }
 
+    pub fn run_list_views(&self) -> Result<Vec<WorkflowRunSummaryView>> {
+        let db = self.db.lock().map_err(sql)?;
+        let mut query = db.prepare(
+            "SELECT json_object(
+               'id', runs.id,
+               'revision', runs.revision,
+               'definition', json_object(
+                 'name', json_extract(runs.body, '$.definition.name'),
+                 'steps', coalesce((
+                   SELECT json_group_array(json_object(
+                     'id', json_extract(s.value, '$.id'),
+                     'name', json_extract(s.value, '$.name'),
+                     'role', json_extract(s.value, '$.role'),
+                     'target', json_object('engine', json_extract(s.value, '$.target.engine'))
+                   ))
+                   FROM (SELECT key, value FROM json_each(runs.body, '$.definition.steps') ORDER BY CAST(key AS INTEGER)) AS s
+                 ), json('[]'))
+               ),
+               'status', json_extract(runs.body, '$.status'),
+               'currentStep', json_extract(runs.body, '$.currentStep'),
+               'requirement', CASE
+                 WHEN trim(coalesce(json_extract(runs.body, '$.taskTitle'), '')) <> ''
+                 THEN substr(coalesce(json_extract(runs.body, '$.requirement'), ''), 1, 500)
+                 ELSE coalesce(json_extract(runs.body, '$.requirement'), '')
+               END,
+               'taskTitle', json_extract(runs.body, '$.taskTitle'),
+               'listEngine', json_extract(runs.body, '$.listEngine'),
+               'sessions', coalesce(json_extract(runs.body, '$.sessions'), json('{}')),
+               'lastStepAttempt', (
+                 SELECT json_object(
+                   'dispatchId', attempts.dispatch_id,
+                   'stepIndex', json_extract(attempts.body, '$.stepIndex'),
+                   'turnId', json_extract(attempts.body, '$.turnId'),
+                   'sessionId', json_extract(attempts.body, '$.sessionId'),
+                   'status', json_extract(attempts.body, '$.status'),
+                   'outbox', json_extract(attempts.body, '$.outbox'),
+                   'artifactId', json_extract(attempts.body, '$.artifactId')
+                 )
+                 FROM attempts
+                 WHERE attempts.run_id = runs.id
+                   AND json_extract(attempts.body, '$.stepIndex') = json_extract(runs.body, '$.currentStep')
+                 ORDER BY attempts.rowid DESC LIMIT 1
+               ),
+               'lastAttempt', (
+                 SELECT json_object(
+                   'dispatchId', attempts.dispatch_id,
+                   'stepIndex', json_extract(attempts.body, '$.stepIndex'),
+                   'turnId', json_extract(attempts.body, '$.turnId'),
+                   'sessionId', json_extract(attempts.body, '$.sessionId'),
+                   'status', json_extract(attempts.body, '$.status'),
+                   'outbox', json_extract(attempts.body, '$.outbox'),
+                   'artifactId', json_extract(attempts.body, '$.artifactId')
+                 )
+                 FROM attempts
+                 WHERE attempts.run_id = runs.id
+                 ORDER BY attempts.rowid DESC LIMIT 1
+               ),
+               'reviewFollowupClosed', CASE WHEN json_extract(runs.body, '$.reviewFollowupClosed') THEN json('true') ELSE json('false') END,
+               'reason', json_extract(runs.body, '$.reason'),
+               'createdAt', coalesce(json_extract(runs.body, '$.createdAt'), 0),
+               'updatedAt', coalesce(json_extract(runs.body, '$.updatedAt'), json_extract(runs.body, '$.createdAt'), 0)
+             ), CASE runtime_meta.body WHEN 'true' THEN 1 WHEN 'false' THEN 0 END
+             FROM runs
+             LEFT JOIN runtime_meta ON runtime_meta.key = ?1 || runs.id
+             ORDER BY runs.rowid DESC",
+        ).map_err(sql)?;
+        let rows = query.query_map([WRITERS_ATTESTED_PREFIX], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<bool>>(1)?))
+        }).map_err(sql)?;
+        rows.map(|row| {
+            let (body, attested) = row.map_err(sql)?;
+            let parsed: WorkflowRunSummaryRow = serde_json::from_str(&body).map_err(sql)?;
+            Ok(WorkflowRunSummaryView::from_row(parsed, attested.into()))
+        }).collect()
+    }
+
     pub(crate) fn load_project_groups(
         &self,
         groups: &mut super::project_groups::ProjectGroups,
@@ -572,12 +670,6 @@ impl Repository {
         body.map(|body| serde_json::from_str(&body).map_err(sql)).transpose()
     }
 
-    pub fn ensure_workspace_available(&self, workspace: &str) -> Result<()> {
-        let resource = workspace_resource(workspace);
-        if self.resource_owner(&resource)?.is_some() { return Err(format!("workflow_resource_busy:{resource}")); }
-        Ok(())
-    }
-
     fn resource_owner(&self, resource: &str) -> Result<Option<String>> {
         let db = self.db.lock().map_err(sql)?;
         db.query_row(
@@ -662,20 +754,64 @@ impl Repository {
         raw.map(|s| serde_json::from_str(&s).map_err(sql))
             .transpose()
     }
-    pub fn enqueue_native(&self, run: &str, event: &super::adapter::ClientEvent) -> Result<()> {
+    fn insert_native(db: &Connection, run: &str, event: &super::adapter::ClientEvent) -> Result<usize> {
         let key = super::context::hash(&format!(
             "{}:{:?}:{}",
             event.dispatch_id, event.kind, event.body
         ));
-        self.db
-            .lock()
-            .map_err(sql)?
-            .execute(
-                "INSERT OR IGNORE INTO native_inbox(id,run_id,body) SELECT ?1,?2,?3 FROM runs WHERE id=?2 AND json_extract(body,'$.status') NOT IN ('succeeded','stopped','failed')",
-                params![key, run, encode(event)?],
-            )
-            .map_err(sql)?;
+        db.execute(
+            "INSERT OR IGNORE INTO native_inbox(id,run_id,body) SELECT ?1,?2,?3 FROM runs WHERE id=?2 AND json_extract(body,'$.status') NOT IN ('succeeded','stopped','failed')",
+            params![key, run, encode(event)?],
+        ).map_err(sql)
+    }
+
+    pub fn enqueue_native(&self, run: &str, event: &super::adapter::ClientEvent) -> Result<()> {
+        let db = self.db.lock().map_err(sql)?;
+        Self::insert_native(&db, run, event)?;
         Ok(())
+    }
+
+    /// Reopen the accepted attempt and persist its verified reply together.
+    /// Leave the outbox accepted so even a restart cannot resend this step.
+    pub(super) fn recover_native_output(
+        &self, id: &str, revision: u64, event: &super::adapter::ClientEvent, now: i64,
+    ) -> Result<WorkflowRun> {
+        self.update_with_transaction(id, revision, "output_recovered", now, |run, tx| {
+            let attempt = truncated_attempt(run)?;
+            if attempt.dispatch_id != event.dispatch_id || attempt.session_id != event.session_id
+                || attempt.turn_id.as_ref() != Some(&event.turn_id) || !event.kind.completion_candidate()
+            {
+                return Err("workflow_output_changed".into());
+            }
+            if run.remaining_ms(None, now) == Some(0) {
+                return Err("run_timeout".into());
+            }
+            if run.remaining_ms(attempt.started_at, now) == Some(0) {
+                return Err("workflow_output_expired".into());
+            }
+            // Editing a pending instruction can retain both the session and
+            // the old failure. Never complete the new instruction with it.
+            let original_failure: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND seq=?2
+                    AND json_extract(body,'$.kind')='client_result'
+                    AND json_extract(body,'$.details.dispatchId')=?3)",
+                params![id, integer(revision)?, event.dispatch_id], |row| row.get(0),
+            ).map_err(sql)?;
+            if !original_failure {
+                return Err("workflow_output_changed".into());
+            }
+            let pending: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_inbox WHERE run_id=?1 AND json_extract(body,'$.dispatch_id')=?2)",
+                params![id, event.dispatch_id], |row| row.get(0),
+            ).map_err(sql)?;
+            if pending || Self::insert_native(tx, id, event)? != 1 {
+                return Err("workflow_output_unavailable".into());
+            }
+            run.attempts.last_mut().unwrap().status = AttemptStatus::Running;
+            run.status = RunStatus::Running;
+            run.reason = None;
+            Ok(true)
+        })
     }
     pub fn native_events(&self) -> Result<Vec<(String, String, super::adapter::ClientEvent)>> {
         self.read_native_events(false, None)
@@ -831,12 +967,6 @@ fn read_run(db: &Connection, id: &str) -> Result<WorkflowRun> {
     serde_json::from_str(&body).map_err(sql)
 }
 
-fn workspace_resource(workspace: &str) -> String {
-    let normalized = workspace.trim().replace('\\', "/");
-    let path = normalized.trim_end_matches('/');
-    format!("workspace:{}", if cfg!(windows) {path.to_lowercase()} else {path.to_owned()})
-}
-
 fn acquire(tx: &Transaction<'_>, resource: &str, run_id: &str) -> Result<()> {
     let owner: Option<String> = tx
         .query_row(
@@ -865,11 +995,6 @@ fn persist(
     details: WorkflowEventDetails,
 ) -> Result<()> {
     if !run.status.terminal() {
-        if let Some(workspace) = &run.run_workspace {
-            if run.definition.steps.iter().any(|s| s.role == Role::Execute) {
-                acquire(tx, &workspace_resource(workspace), &run.id)?;
-            }
-        }
         for session in run.sessions.values() {
             acquire(tx, &format!("session:{session}"), &run.id)?;
         }

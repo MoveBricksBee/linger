@@ -75,6 +75,19 @@ server {
         proxy_send_timeout 90s;
     }
 
+    location = /api/session-autonomy {
+        client_max_body_size 97m;
+        proxy_pass http://127.0.0.1:__PORT__;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 90s;
+        proxy_send_timeout 90s;
+    }
+
     # 桌面端版本检查：走中继进程读 desktop-version.json（不依赖桌面在线）。
     location = /desktop/version.json {
         access_log off;

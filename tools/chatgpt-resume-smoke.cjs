@@ -2,8 +2,8 @@
 const fs=require('node:fs'),path=require('node:path'),http=require('node:http'),assert=require('node:assert/strict'),vm=require('node:vm');
 const cp=require('node:child_process'),spawn=cp.spawn;
 cp.spawn=(command,args,options)=>spawn(command,args,{...options,windowsHide:true});require('node:module').syncBuiltinESMExports();
-const puppeteer=require(path.join(process.env.TEMP,'linger-mobile-probe/node_modules/puppeteer-core'));
-const out=path.resolve(__dirname,'../output/chatgpt-resume-20261116');fs.mkdirSync(out,{recursive:true});
+const runtime=require('./decision-test-runtime.cjs'),puppeteer=runtime.puppeteer();
+const out=path.resolve(__dirname,'../.linger-recon/chatgpt-resume');fs.mkdirSync(out,{recursive:true});
 const shared=fs.readFileSync(path.resolve(__dirname,'../frontend/assets/linger-chatgpt-resume.js'),'utf8');
 const context=vm.createContext({});vm.runInContext(shared,context);
 const marker={id:'pause-1',threadId:'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',userMessageId:'resume-user',phase:'paused'};
@@ -13,7 +13,21 @@ for(const ctx of [{session:{id:'no-marker'}},{session:session('s'),status:'reply
   {session:session('s'),blocked:true},{session:{...session('s'),messages:[{id:'new-user',role:'user'}]}},
   {session:{...session('s'),chatgptPausedTurn:{...marker,phase:'resumed'}}}])assert.equal(context.lingerChatgptResume.view(ctx),null);
 assert.ok(context.lingerChatgptResume.view({session:session('s')}));
-const source=fs.readFileSync(path.join(__dirname,'chatgpt-scroll-smoke.cjs'),'utf8');
+const quotaSession=id=>{
+  const row=session(id);
+  row.chatgptTransport='silent';
+  row.chatgptPausedTurn={...marker,id:'quota-pause',reason:'usageLimitExceeded',turnId:'original-turn',warningId:'warning'};
+  row.messages.push({role:'assistant',id:'warning',ts:Date.now(),body:'⚠️ 本轮已结束：You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 10:46 PM.。未自动重发。'});
+  return row;
+};
+const paused=quotaSession('s');
+assert.ok(context.lingerChatgptResume.view({session:paused})?.quota);
+for(const row of [{...session('s'),chatgptTransport:'silent'},{...paused,chatgptTransport:'desktop'},
+  {...paused,chatgptThreadId:'different'},{...paused,chatgptPausedTurn:null},
+  {...paused,messages:[...paused.messages,{role:'assistant',id:'done'}]}]){
+  assert.equal(context.lingerChatgptResume.view({session:row}),null);
+}
+const source=fs.readFileSync(path.join(__dirname,'chatgpt-scroll-smoke.cjs'),'utf8').replace(/^const puppeteer = require\([^\n]+\);\r?\n/m,'');
 const {server:desktopServer}=new Function('require','__dirname',source.slice(0,source.indexOf('(async () =>'))+'\nreturn {server};')(require,__dirname);
 let files,browser,phoneRelease,phoneCalls=[],phoneSession=session('chatgpt-resume-phone'),phoneStatus='';const streams=new Set(),errors=[],badAssets=[];
 const phoneFrame=view=>({sessions:[phoneSession],viewSessionId:view,activeSession:view?phoneSession:null,bridgeConnected:true,chatgptPortUp:true,
@@ -40,7 +54,7 @@ const selector='.linger-task-resume__action';
 (async()=>{
   const {phoneSourceFiles}=await import(require('node:url').pathToFileURL(path.resolve(__dirname,'../relay/phone-shell.mjs')).href);files=phoneSourceFiles();
   await Promise.all([new Promise(r=>desktopServer.listen(0,'127.0.0.1',r)),new Promise(r=>phoneServer.listen(0,'127.0.0.1',r))]);
-  browser=await puppeteer.launch({executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',headless:true});
+  browser=await puppeteer.launch({executablePath:runtime.browserPath(),headless:true});
   fs.writeFileSync(path.join(out,'browser-process.json'),JSON.stringify({pid:browser.process().pid,argv:browser.process().spawnargs}));
   const desktop=await browser.newPage();desktop.on('pageerror',e=>errors.push('PC: '+e.message));
   await desktop.evaluateOnNewDocument(()=>{let api;Object.defineProperty(window,'lingerChatgptResume',{get:()=>api,set:value=>{api=value;const create=api.create;api.create=options=>{window.__resumeContext=options.getContext;return create(options);};}});});
@@ -109,6 +123,17 @@ const selector='.linger-task-resume__action';
     const hidden=root.hidden;control.dispose();root.remove();return {stable,canRetry,hidden,calls};
   });assert.deepEqual(staleFrameResult,{stable:true,canRetry:true,hidden:true,calls:[true,false]});
 
+  await desktop.evaluate(s=>{__responses.get_state.sessions=[s];__emitState();},quotaSession('chatgpt-scroll'));
+  await desktop.waitForFunction(()=>document.querySelector('.linger-task-resume strong')?.textContent.includes('额度不足'));
+  assert.equal(await desktop.evaluate(()=>__resumeCalls.length),3,'No automatic resume');
+  assert.match(await desktop.$eval('.linger-task-resume__note',n=>n.textContent),/仍使用原账号.*未自动重发/);
+  await desktop.screenshot({path:path.join(out,'desktop-quota.png')});
+  await desktop.click(selector);await desktop.waitForFunction(()=>__resumeCalls.length===4);
+  assert.deepEqual(await desktop.evaluate(()=>__resumeCalls[3]),{sessionId:'chatgpt-scroll',pauseId:'quota-pause',checkOnly:false});
+  await desktop.evaluate(()=>__resumeRelease({ok:true,resumed:true}));
+  await desktop.waitForFunction(()=>document.querySelector('.linger-task-resume-host').hidden);
+  assert.ok(await desktop.$eval('.linger-ui-composer__editable',n=>n.textContent.includes('电脑端草稿保留')));
+
   const phone=await browser.newPage();phone.on('pageerror',e=>errors.push('phone: '+e.message));
   phone.on('response',r=>{if(r.status()>=400&&/\.(js|css|woff2)$/.test(new URL(r.url()).pathname))badAssets.push(r.url());});
   await phone.setViewport({width:390,height:844,isMobile:true,hasTouch:true});
@@ -121,12 +146,13 @@ const selector='.linger-task-resume__action';
     assert.ok(await phone.$eval(selector,n=>n.getBoundingClientRect().height>=44));
     assert.equal(await phone.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false);
   }
-  const contrast=await phone.$eval(selector,button=>{
+  const buttonContrast=()=>phone.$eval(selector,button=>{
     const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');canvas.width=canvas.height=1;
     const luminance=color=>{ctx.clearRect(0,0,1,1);ctx.fillStyle=color;ctx.fillRect(0,0,1,1);const p=ctx.getImageData(0,0,1,1).data;
       const rgb=Array.from(p).slice(0,3).map(v=>v/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4);return rgb[0]*.2126+rgb[1]*.7152+rgb[2]*.0722;};
     const css=getComputedStyle(button),a=luminance(css.color),b=luminance(css.backgroundColor);return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);
-  });assert.ok(contrast>=4.5,'Button text contrast meets WCAG AA');
+  });
+  const contrast=await buttonContrast();assert.ok(contrast>=4.5,'Button text contrast meets WCAG AA');
   await phone.screenshot({path:path.join(out,'phone-paused.png')});
   await phone.$eval(selector,n=>{n.click();n.click();});await poll(()=>phoneCalls.length===1);
   assert.equal(await phone.$eval(selector,n=>n.disabled),true);
@@ -143,9 +169,32 @@ const selector='.linger-task-resume__action';
   await phone.waitForSelector('#task-resume '+selector,{visible:true});
   assert.equal(await phone.$eval(selector,n=>n.textContent),'核对状态');
   phoneStatus='replying';emitPhone();await phone.waitForFunction(()=>document.getElementById('task-resume').hidden);
+  await phone.evaluate(()=>lingerMobileAppearance.selectPalette('mulberry'));
+  phoneStatus='';phoneSession=quotaSession(phoneSession.id);emitPhone();
+  await phone.waitForSelector('#task-resume '+selector,{visible:true});
+  assert.equal(await phone.$eval(selector,n=>n.textContent),'继续任务');
+  assert.equal(phoneCalls.length,3,'No automatic retry after a quota failure');
+  assert.match(await phone.$eval('#task-resume [role=status]',n=>n.textContent),/仍使用原账号.*未自动重发/);
+  assert.ok(await buttonContrast()>=4.5,'Quota button text has sufficient contrast in the dark mulberry theme');
+  for (const width of [320,390,430]) {
+    await phone.setViewport({width,height:844,isMobile:true,hasTouch:true});
+    assert.ok(await phone.$eval(selector,n=>n.getBoundingClientRect().height>=44 && n.getBoundingClientRect().right<=innerWidth));
+    assert.equal(await phone.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false);
+    await phone.screenshot({path:path.join(out,'phone-quota-'+width+'.png')});
+  }
+  await phone.$eval(selector,n=>{n.click();n.click();});await poll(()=>phoneCalls.length===4);
+  assert.equal(phoneCalls[3].pauseId,'quota-pause');
+  assert.equal(await phone.$eval(selector,n=>n.disabled),true);
+  phoneRelease({ok:false,deliveryRejected:true,error:'当前会话的额度尚未恢复，请在恢复后继续'});
+  await phone.waitForFunction(()=>document.querySelector('#task-resume [role=status]')?.textContent.includes('尚未恢复'));
+  assert.equal(await phone.$eval(selector,n=>n.textContent),'继续任务');
+  await phone.tap(selector);await poll(()=>phoneCalls.length===5);
+  assert.deepEqual(phoneCalls[4],phoneCalls[3]);
+  phoneRelease({ok:true,resumed:true});await phone.waitForFunction(()=>document.getElementById('task-resume').hidden);
+  assert.equal(await phone.$eval('#input',n=>n.value),'手机草稿保留');
   assert.deepEqual(errors,[]);assert.deepEqual(badAssets,[]);
   const report={ok:true,desktopRequests:await desktop.evaluate(()=>__resumeCalls),phoneRequests:phoneCalls,
-    widths:[320,390,430],contrast,checks:['pause-only','keyboard','busy/double-click','unknown/check-only','retry','accepted/hide','drafts-preserved','reload','running/hide','late-session','timeout/check-only','AA-contrast','assets'],promptsSent:0};
+    widths:[320,390,430],contrast,checks:['pause-only','keyboard','busy/double-click','unknown/check-only','retry','accepted/hide','drafts-preserved','reload','running/hide','late-session','timeout/check-only','AA-contrast','assets','quota/desktop','quota/mobile-retry'],promptsSent:0};
   fs.writeFileSync(path.join(out,'ui-result.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report));
 })().catch(e=>{console.error(e.stack);console.error({errors,badAssets});process.exitCode=1;}).finally(async()=>{
   phoneRelease?.({ok:false,deliveryRejected:true,error:'fixture closed'});for(const stream of streams)stream.destroy();

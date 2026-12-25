@@ -1010,13 +1010,36 @@ pub fn archive_file_name(mode: HandoffMode, title: &str, handoff_id: &str) -> St
         HandoffMode::ContextFile => "Linger-导出",
     };
     let short_id: String = handoff_id.chars().rev().take(8).collect::<String>().chars().rev().collect();
-    format!("{prefix}-{}-{short_id}.md", sanitize_file_name(title))
+    // Reserve space for the identifier and extension before truncating the title.
+    let budget = 60 - prefix.chars().count() - short_id.chars().count() - 5;
+    let title: String = sanitize_file_name(title).chars().take(budget).collect();
+    format!("{prefix}-{title}-{short_id}.md")
 }
 
 pub fn write_markdown_file(dir: &Path, file_name: &str, content: &str) -> Result<(String, String)> {
     fs::create_dir_all(dir).map_err(|e| format!("创建导出目录失败 {}: {e}", dir.display()))?;
-    let path = dir.join(sanitize_file_name(file_name));
-    fs::write(&path, content).map_err(|e| format!("写入交接文件失败 {}: {e}", path.display()))?;
+    use std::io::{ErrorKind, Write};
+    let name = sanitize_file_name(file_name);
+    let stem = name.strip_suffix(".md").unwrap_or(&name);
+    let mut path = dir.join(&name);
+    let mut suffix = 1;
+    loop {
+        match fs::File::create_new(&path) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(content.as_bytes()).and_then(|_| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("写入交接文件失败 {}: {e}", path.display()));
+                }
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && suffix < 1000 => {
+                path = dir.join(format!("{stem}-{suffix}.md"));
+                suffix += 1;
+            }
+            Err(e) => return Err(format!("创建交接文件失败 {}: {e}", path.display())),
+        }
+    }
     let sha = sha256_hex(content.as_bytes());
     let normalized = super::capabilities::normalize_path_str(&path.to_string_lossy());
     Ok((normalized, sha))

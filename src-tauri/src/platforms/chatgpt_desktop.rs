@@ -66,6 +66,12 @@ pub fn attach(app: tauri::AppHandle) {
     let _ = APP.set(app);
 }
 
+pub(crate) fn has_queued_phone_replies(session_id: &str) -> bool {
+    let Some(app) = APP.get() else { return false; };
+    let Some(mobile) = app.try_state::<crate::mobile::MobileState>() else { return false; };
+    mobile.has_outbox_for_session(session_id)
+}
+
 pub(crate) fn dispatch_queued_phone_replies() {
     if IN_OUTBOX_DISPATCH.with(|active| active.get()) { return; }
     let Some(app) = APP.get() else { return; };
@@ -200,6 +206,27 @@ fn window_claim_blocks_relaunch() -> bool {
         .expect("chatgpt window")
         .is_some();
     sending || generating_set().lock().expect("chatgpt generating").values().any(|watch| watch.generating)
+}
+
+pub(crate) fn window_busy_for_switch() -> bool {
+    RELAUNCHING.load(Ordering::SeqCst) || window_claim_blocks_relaunch()
+}
+
+pub(crate) fn active_window_claim_count() -> usize {
+    let sending = usize::from(window_claim().lock().expect("chatgpt window").is_some());
+    let generating = generating_set()
+        .lock()
+        .expect("chatgpt generating")
+        .values()
+        .filter(|watch| watch.generating)
+        .count();
+    sending + generating
+}
+
+pub(crate) struct DesktopRelaunchGuard(RelaunchGuard);
+
+pub(crate) fn acquire_relaunch_guard() -> Option<DesktopRelaunchGuard> {
+    try_acquire_relaunch().map(DesktopRelaunchGuard)
 }
 
 fn release_owned_window(session_id: &str) {
@@ -786,9 +813,13 @@ fn start_official_window_if_absent(
 }
 
 /// Read-only: a listening socket alone does not prove it is the ChatGPT window.
+pub(crate) fn debug_window_connected(port: u16) -> bool {
+    super::grok_bot_cdp::list_page_targets(port)
+        .is_ok_and(|targets| pick_chatgpt_page(&targets).is_some())
+}
+
 pub fn environment_status() -> Result<Value, String> {
-    let connected = super::grok_bot_cdp::list_page_targets(cdp_port())
-        .map(|targets| pick_chatgpt_page(&targets).is_some()).unwrap_or(false);
+    let connected = debug_window_connected(cdp_port());
     let running = connected || official_window_running()?;
     let installed = install_exe().is_ok();
     let busy = RELAUNCHING.load(Ordering::SeqCst) || window_claim_blocks_relaunch();
@@ -802,6 +833,78 @@ pub fn environment_status() -> Result<Value, String> {
         else if busy { "ChatGPT 正在处理任务，请完成后再修复" }
         else { "当前环境未连接" }
     }))
+}
+
+pub(crate) fn account_switch_capabilities() -> Value {
+    let platform = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(windows) {
+        "windows"
+    } else {
+        std::env::consts::OS
+    };
+    #[cfg(test)]
+    let (installed, connected, running) = (false, false, false);
+    #[cfg(not(test))]
+    let (installed, connected, running) = {
+        let connected = debug_window_connected(cdp_port());
+        let running = connected || official_window_running().unwrap_or(false);
+        (install_exe().is_ok(), connected, running)
+    };
+    let busy = window_busy_for_switch();
+    let native_direct = !relaunch_disabled();
+    json!({
+        "platform": platform,
+        "installed": installed,
+        "connected": connected,
+        "running": running,
+        "busy": busy,
+        "relaunchDisabled": relaunch_disabled(),
+        "nativeDirectSwitch": native_direct,
+        "assistedSupported": true,
+        "reason": if native_direct {
+            "支持由 Linger 直接切换默认 Codex 登录凭证并重启 ChatGPT 桌面端，切换后独立回读核验。"
+        } else {
+            "当前配置禁止自动重启 ChatGPT，将使用辅助切换。"
+        }
+    })
+}
+
+/// Safely stops the ChatGPT desktop main process for an account switch when running.
+/// Returns `Ok(true)` if a running desktop instance was stopped, `Ok(false)` if it was not running.
+pub(crate) fn quit_for_account_switch() -> Result<bool, String> {
+    if relaunch_disabled() {
+        return Err("当前配置禁止自动重启 ChatGPT".into());
+    }
+    if window_claim_blocks_relaunch() {
+        return Err(WINDOW_BUSY.into());
+    }
+    let running = official_window_running()?;
+    if !running {
+        return Ok(false);
+    }
+    let exe = install_exe()?;
+    request_chatgpt_quit(&exe)?;
+    Ok(true)
+}
+
+/// Launches ChatGPT desktop with the debug port after switching credentials and
+/// waits until the window connects (up to 25s). Returns `Ok(true)` once connected.
+pub(crate) fn relaunch_for_account_switch() -> Result<bool, String> {
+    if relaunch_disabled() {
+        return Err("当前配置禁止自动启动 ChatGPT".into());
+    }
+    let exe = install_exe()?;
+    let port = cdp_port();
+    start_official_window_if_absent(port, official_window_running, || launch_debug_window(&exe, port))?;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        if debug_window_connected(port) {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    Ok(false)
 }
 
 fn launch_debug_window(exe: &Path, port: u16) -> Result<(), String> {
@@ -819,8 +922,7 @@ pub fn repair_environment(confirm_restart: bool) -> Result<Value, String> {
     if status["connected"] == true { return Ok(status); }
     let exe = install_exe()?;
     let _guard = try_acquire_relaunch().ok_or("正在修复，请稍候")?;
-    if super::grok_bot_cdp::list_page_targets(cdp_port())
-        .map(|targets| pick_chatgpt_page(&targets).is_some()).unwrap_or(false) {
+    if debug_window_connected(cdp_port()) {
         drop(_guard);
         return environment_status();
     }
@@ -835,8 +937,7 @@ pub fn repair_environment(confirm_restart: bool) -> Result<Value, String> {
     start_official_window_if_absent(port, official_window_running, || launch_debug_window(&exe, port))?;
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        if super::grok_bot_cdp::list_page_targets(port)
-            .map(|targets| pick_chatgpt_page(&targets).is_some()).unwrap_or(false) {
+        if debug_window_connected(port) {
             // Do not report the guard's own repairing state after success.
             drop(_guard);
             return environment_status();
@@ -1181,6 +1282,19 @@ fn assistant_text_from_snapshot(value: &Value) -> Option<&str> {
         return None;
     }
     value.get("assistantText").and_then(Value::as_str).map(str::trim)
+}
+
+fn workflow_quota_failure(snapshot: &Value, thread: &str) -> Option<crate::workflows::adapter::DeliveryFailure> {
+    let error = &snapshot["quotaFailure"];
+    let user = snapshot["userItemId"].as_str().filter(|id| !id.is_empty())?;
+    if thread.is_empty() || snapshot["threadId"] != thread || snapshot["matched"] != true
+        || snapshot["stop"] != false || snapshot["stopped"] == true || snapshot["reconnecting"] == true
+        || assistant_text_from_snapshot(snapshot) != Some("") || error["userItemId"] != user
+        || !matches!(error["codexErrorInfo"].as_str(), Some("usageLimitExceeded" | "UsageLimitExceeded"))
+    { return None; }
+    Some(crate::workflows::adapter::DeliveryFailure::QuotaExhausted {
+        reason: "usage_limit_exceeded".into(), reset_at_ms: None, account_id: None,
+    })
 }
 
 fn reply_snapshot_replays_history(messages: &[crate::store::Message], snapshot: &Value) -> bool {
@@ -1961,7 +2075,7 @@ fn seed_session(
 pub(super) enum DraftTransport {
     Desktop,
     Silent(Option<Value>),
-    SilentWorkflowReview,
+    SilentWorkflowReview(Option<Value>),
 }
 
 pub(super) fn seed_session_configured(
@@ -1984,7 +2098,7 @@ pub(super) fn seed_session_configured(
             let mut row: crate::store::Session = serde_json::from_value(json!({
                 "id": linger_id, "title": title, "messages": []
             })).expect("ChatGPT draft");
-            if let DraftTransport::Silent(Some(binding)) = &transport {
+            if let DraftTransport::Silent(Some(binding)) | DraftTransport::SilentWorkflowReview(Some(binding)) = &transport {
                 row.extra.insert(super::chatgpt_native::ACCOUNT_BINDING.into(), binding.clone());
             }
             if crate::workflows::runtime::creating_step_session() {
@@ -2010,10 +2124,10 @@ pub(super) fn seed_session_configured(
             session.extra.insert("preferredModel".into(), json!(options.0));
             session.extra.insert("preferredEffort".into(), json!(options.1));
             session.extra.insert("preferredServiceTier".into(), json!(options.2));
-            if matches!(transport, DraftTransport::Silent(_) | DraftTransport::SilentWorkflowReview) {
+            if matches!(transport, DraftTransport::Silent(_) | DraftTransport::SilentWorkflowReview(_)) {
                 session.extra.insert("chatgptTransport".into(), json!("silent"));
                 session.extra.insert("chatgptNativeState".into(), json!("idle"));
-                if matches!(transport, DraftTransport::SilentWorkflowReview) {
+                if matches!(transport, DraftTransport::SilentWorkflowReview(_)) {
                     session.extra.insert("chatgptWorkflowReview".into(), json!(true));
                 }
             } else if !options.0.is_empty() {
@@ -2329,6 +2443,7 @@ fn watch_reply(wait: WaitState, session_id: String, user_text: String, token: u6
     let mut idle_candidate = String::new();
     let mut stopped_by_user = false;
     let mut workflow_unmatched_ticks = 0u32;
+    let mut quota_failure = None;
     let mut idle_evidence = ReplyIdleEvidence::default();
     let mut repaired_idle = false;
     let mut explicit_pause = false;
@@ -2416,6 +2531,10 @@ fn watch_reply(wait: WaitState, session_id: String, user_text: String, token: u6
             idle_candidate.clear();
             quiet_ticks = 0;
             continue;
+        }
+        if wf_dispatch.is_some() && settled.is_empty() {
+            quota_failure = workflow_quota_failure(&value, &thread_id);
+            if quota_failure.is_some() { break; }
         }
         // Repair/reload discards captured DOM pages and the old Stop button.
         // Exact, sustained idle evidence must also settle a watcher that never
@@ -2520,7 +2639,16 @@ fn watch_reply(wait: WaitState, session_id: String, user_text: String, token: u6
     finish_open_steps(&session_id, stopped_by_user);
     wait.end_replying(&session_id);
     dispatch_queued_phone_replies();
-    crate::workflows::runtime::native_turn(&session_id,wf_dispatch.as_deref(),if stopped_by_user{crate::workflows::adapter::EvidenceKind::Disconnected}else{crate::workflows::adapter::EvidenceKind::DesktopTurnSettled},&settled);
+    let kind = if stopped_by_user {
+        crate::workflows::adapter::EvidenceKind::Disconnected
+    } else if quota_failure.is_some() {
+        crate::workflows::adapter::EvidenceKind::TransportFailed
+    } else {
+        crate::workflows::adapter::EvidenceKind::DesktopTurnSettled
+    };
+    crate::workflows::runtime::native_turn_with_failure(
+        &session_id, wf_dispatch.as_deref(), kind, &settled, quota_failure,
+    );
     crate::bridge::request_state_push();
 }
 
@@ -2856,6 +2984,18 @@ pub fn note_window_exit(session_ids: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workflow_quota_desktop_requires_same_user_and_typed_error() {
+        let mut s = json!({"threadId":"thread","matched":true,"stop":false,"assistantText":"",
+            "userItemId":"u","quotaFailure":{"userItemId":"u","codexErrorInfo":"usageLimitExceeded"}});
+        assert!(workflow_quota_failure(&s,"thread").is_some());
+        assert!(workflow_quota_failure(&s,"other").is_none());
+        s["quotaFailure"]["userItemId"] = json!("old");
+        assert!(workflow_quota_failure(&s,"thread").is_none());
+        s["quotaFailure"] = json!({"userItemId":"u","message":"usageLimitExceeded 429"});
+        assert!(workflow_quota_failure(&s,"thread").is_none());
+    }
 
     fn native_reply_history() -> Vec<crate::store::Message> {
         serde_json::from_value(json!([

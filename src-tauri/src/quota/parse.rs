@@ -2,8 +2,7 @@
 //!
 //! 字段名以 `docs/plans/fixtures/usage-summary.json` 为准。缺百分比时不编造 0。
 //! Grok CLI 账户额度来自 `billing?format=credits`：`creditUsagePercent` 已是 0–100，
-//! 不用 `productUsage` 里的百分比顶上。新周期一开始接口会拿掉这个字段，只留周期，
-//! 那种成功响应按 0% 计。
+//! 不用 `productUsage` 里的百分比顶上；周期存在不代表已用额度为 0。
 
 use serde_json::Value;
 
@@ -12,12 +11,45 @@ pub struct ParsedQuota {
     pub plan: Option<String>,
     pub used: Option<i64>,
     pub limit: Option<i64>,
+    /// Exact plan usage for scheduling. percent is only the rounded UI value.
+    pub plan_percent: Option<f64>,
     pub percent: Option<i64>,
     pub auto_percent: Option<i64>,
     pub api_percent: Option<i64>,
     pub on_demand_used: Option<i64>,
+    pub on_demand_enabled: Option<bool>,
+    pub on_demand_limit: Option<i64>,
+    pub on_demand_remaining: Option<i64>,
     pub cycle_start: Option<String>,
     pub cycle_end: Option<String>,
+}
+
+impl ParsedQuota {
+    /// Unknown usage must neither manufacture a refusal nor release a waiting run.
+    pub(crate) fn available(&self) -> Option<bool> {
+        let percent = self.plan_percent?;
+        let enabled = self.on_demand_enabled?;
+        if percent < 100.0 { return Some(true); }
+        if !enabled { return Some(false); }
+        let balance = self.on_demand_remaining.map(|remaining| remaining > 0);
+        let cap = self.on_demand_used.zip(self.on_demand_limit)
+            .filter(|(used, limit)| *used >= 0 && *limit >= 0)
+            .map(|(used, limit)| used < limit);
+        match (balance, cap) {
+            (Some(a), Some(b)) if a != b => None,
+            _ => balance.or(cap),
+        }
+    }
+
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.available() == Some(false)
+    }
+
+    pub(crate) fn reset_at_ms(&self) -> Option<i64> {
+        self.cycle_end
+            .as_deref()
+            .and_then(super::parse_rfc3339_ms)
+    }
 }
 
 /// Grok Bot 每周额度。没有包含额度时百分比留空，界面不画这一行。
@@ -35,17 +67,20 @@ pub fn parse_usage_summary(json: &Value) -> Result<ParsedQuota, String> {
         .ok_or_else(|| "用量接口的响应里没有套餐用量".to_string())?;
     let used = plan_node.get("used").and_then(Value::as_i64);
     let limit = plan_node.get("limit").and_then(Value::as_i64);
-    let percent = plan_node
-        .get("totalPercentUsed")
-        .and_then(Value::as_f64)
-        .map(round_percent)
-        .or_else(|| percent_from_counts(used, limit));
-    let on_demand_used = json
+    let plan_percent = plan_node.get("totalPercentUsed").and_then(number_f64)
+        .filter(|value| *value >= 0.0)
+        .or_else(|| used.zip(limit).filter(|(u, l)| *u >= 0 && *l > 0)
+            .map(|(u, l)| u as f64 / l as f64 * 100.0));
+    let percent = plan_percent.map(round_percent);
+    let on_demand = json
         .get("individualUsage")
-        .and_then(|v| v.get("onDemand"))
-        .and_then(|v| v.get("used"))
-        .and_then(Value::as_i64);
+        .and_then(|v| v.get("onDemand"));
+    let on_demand_used = on_demand.and_then(|v| v.get("used")).and_then(Value::as_i64);
+    let on_demand_enabled = on_demand.and_then(|v| v.get("enabled")).and_then(Value::as_bool);
+    let on_demand_limit = on_demand.and_then(|v| v.get("limit")).and_then(Value::as_i64);
+    let on_demand_remaining = on_demand.and_then(|v| v.get("remaining")).and_then(Value::as_i64);
     Ok(ParsedQuota {
+        plan_percent,
         plan: json
             .get("membershipType")
             .and_then(Value::as_str)
@@ -63,13 +98,16 @@ pub fn parse_usage_summary(json: &Value) -> Result<ParsedQuota, String> {
             .and_then(Value::as_f64)
             .map(round_percent),
         on_demand_used,
+        on_demand_enabled,
+        on_demand_limit,
+        on_demand_remaining,
         cycle_start: iso_field(json, "billingCycleStart"),
         cycle_end: iso_field(json, "billingCycleEnd"),
     })
 }
 
 /// Grok CLI 账户额度。没有周期时 `percent` 留空，不用产品用量顶上。
-/// 有账单周期但没有 `creditUsagePercent` 时是新窗口还没记账，记成 0。
+/// 缺少 `creditUsagePercent` 时仍为未知，周期时间不证明额度为零。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GrokQuota {
     pub plan: Option<String>,
@@ -94,6 +132,7 @@ pub fn parse_grok_billing(json: &Value) -> Result<GrokQuota, String> {
     let percent = root
         .get("creditUsagePercent")
         .and_then(number_f64)
+        .filter(|value| value.is_finite() && (0.0..=100.0).contains(value))
         .map(round_percent);
     let used = first_money(root, &["used", "includedUsed", "totalUsed"]);
     let limit = first_money(root, &["limit", "monthlyLimit", "maxAmountPerMonth"]);
@@ -102,7 +141,7 @@ pub fn parse_grok_billing(json: &Value) -> Result<GrokQuota, String> {
     let period = period_token(root);
     let (cycle_start, cycle_end) = cycle_bounds(root);
     let plan = product_plan(root);
-    let mut quota = GrokQuota {
+    let quota = GrokQuota {
         plan,
         used,
         limit,
@@ -124,24 +163,7 @@ pub fn parse_grok_billing(json: &Value) -> Result<GrokQuota, String> {
             return Err(err);
         }
     }
-    if quota.percent.is_none()
-        && grok_error_text(json).is_none()
-        && grok_error_text(root).is_none()
-        && billing_window_present(root)
-    {
-        quota.percent = Some(0);
-    }
     Ok(quota)
-}
-
-/// 新周期的 credits 响应带 `currentPeriod`（或账单起止），但不带 `creditUsagePercent`。
-fn billing_window_present(root: &Value) -> bool {
-    root.get("currentPeriod").is_some_and(Value::is_object)
-        || root.get("billingCycle").is_some_and(Value::is_object)
-        || iso_field(root, "billingPeriodStart").is_some()
-        || iso_field(root, "billingPeriodEnd").is_some()
-        || iso_field(root, "billingCycleStart").is_some()
-        || iso_field(root, "billingCycleEnd").is_some()
 }
 
 fn grok_usable(quota: &GrokQuota) -> bool {
@@ -274,14 +296,6 @@ fn iso_field(json: &Value, key: &str) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-}
-
-fn percent_from_counts(used: Option<i64>, limit: Option<i64>) -> Option<i64> {
-    let (used, limit) = (used?, limit?);
-    if limit <= 0 {
-        return None;
-    }
-    Some(round_percent(used as f64 / limit as f64 * 100.0))
 }
 
 fn round_percent(value: f64) -> i64 {
@@ -439,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn grok_new_window_without_percent_is_zero() {
+    fn grok_new_window_without_percent_stays_unknown() {
         let parsed = parse_grok_billing(&serde_json::json!({
             "config": {
                 "currentPeriod": {
@@ -456,7 +470,7 @@ mod tests {
             }
         }))
         .unwrap();
-        assert_eq!(parsed.percent, Some(0));
+        assert_eq!(parsed.percent, None);
         assert_eq!(parsed.period.as_deref(), Some("USAGE_PERIOD_TYPE_WEEKLY"));
         assert_eq!(
             parsed.cycle_start.as_deref(),
@@ -543,5 +557,28 @@ mod tests {
     fn grok_non_object_cannot_parse() {
         let err = parse_grok_billing(&serde_json::json!([])).unwrap_err();
         assert!(err.contains("无法解析"));
+    }
+
+    #[test]
+    fn cursor_exhausted_requires_full_plan_and_unusable_on_demand() {
+        let base = |percent, on_demand| {
+            serde_json::json!({
+                "membershipType": "pro",
+                "billingCycleEnd": "2026-12-31T00:00:00.000Z",
+                "individualUsage": {
+                    "plan": { "totalPercentUsed": percent },
+                    "onDemand": on_demand
+                }
+            })
+        };
+        assert!(!parse_usage_summary(&base(99, serde_json::json!({"enabled": false}))).unwrap().is_exhausted());
+        assert!(!parse_usage_summary(&base(100, serde_json::json!({"enabled": true, "used": 100, "limit": null}))).unwrap().is_exhausted());
+        assert!(!parse_usage_summary(&base(100, serde_json::json!({"enabled": true, "used": 100, "limit": 500}))).unwrap().is_exhausted());
+        assert!(!parse_usage_summary(&base(100, serde_json::Value::Null)).unwrap().is_exhausted());
+        let off = parse_usage_summary(&base(100, serde_json::json!({"enabled": false}))).unwrap();
+        assert!(off.is_exhausted());
+        assert!(off.reset_at_ms().is_some());
+        let capped = parse_usage_summary(&base(100, serde_json::json!({"enabled": true, "used": 500, "limit": 500}))).unwrap();
+        assert!(capped.is_exhausted());
     }
 }

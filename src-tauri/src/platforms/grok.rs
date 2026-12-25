@@ -246,7 +246,19 @@ fn managed_runtimes() -> &'static Mutex<HashMap<String, Arc<GrokRuntime>>> {
     RUNTIMES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn account_runtime(profile: managed::Profile) -> Result<Arc<GrokRuntime>, String> {
+pub(crate) fn review_runtime_for_profile(profile: Option<managed::Profile>) -> Result<Arc<GrokRuntime>, String> {
+    let runtime = match profile {
+        Some(profile) => {
+            let directory = accounts::directory(&profile)?.to_owned();
+            Arc::new(GrokRuntime::with_home(directory, Some(profile)))
+        }
+        None => Arc::new(GrokRuntime::new()),
+    };
+    runtime.set_workflow_readonly();
+    Ok(runtime)
+}
+
+pub(crate) fn account_runtime(profile: managed::Profile) -> Result<Arc<GrokRuntime>, String> {
     let directory = accounts::directory(&profile)?.to_owned();
     let mut runtimes = managed_runtimes().lock().expect("grok account runtimes");
     if let Some(runtime) = runtimes.get(&profile.id) {
@@ -350,6 +362,497 @@ pub(crate) fn probe_current_account(directory: &Path) -> Result<managed::Identit
     })();
     runtime.on_agent_exit();
     identity
+}
+
+fn native_status_output(program: &Path, directory: &Path, args: &[&str], deadline: std::time::Instant) -> Result<String, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut output = tempfile::tempfile().map_err(|_| "Grok CLI 状态读取暂不可用")?;
+    let mut command = crate::commands::no_window_command(program);
+    command.args(args).current_dir(directory).stdin(Stdio::null())
+        .stdout(output.try_clone().map_err(|_| "Grok CLI 状态读取暂不可用")?)
+        .stderr(Stdio::null()).env("NO_COLOR", "1");
+    accounts::configure(&mut command, directory);
+    #[cfg(target_os = "macos")]
+    prepend_macos_bins(&mut command);
+    let mut child = crate::client_account_commands::AccountChild::spawn(&mut command)
+        .map_err(|_| "无法启动 Grok CLI，请检查安装")?;
+    let status = child.wait_until(deadline, "Grok CLI 登录状态读取超时");
+    if status.is_err() {
+        crate::host::stop_owned_child(&mut child.0);
+        let _ = child.0.wait();
+    }
+    if !status?.success() { return Err("Grok CLI 未返回登录状态，请检查安装或网络".into()); }
+    output.seek(SeekFrom::Start(0)).map_err(|_| "Grok CLI 状态读取暂不可用")?;
+    let mut bytes = Vec::new();
+    output.take(64 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| "Grok CLI 状态读取暂不可用")?;
+    if bytes.len() > 64 * 1024 { return Err("Grok CLI 登录状态格式无法识别".into()); }
+    String::from_utf8(bytes).map_err(|_| "Grok CLI 登录状态格式无法识别".into())
+}
+
+fn build_help_matches(help: &str) -> bool {
+    help.lines().find(|line| !line.trim().is_empty()).is_some_and(|line| line.trim() == "Grok Build TUI")
+}
+
+fn native_authenticated(value: &Value) -> bool {
+    value["status"] == "authenticated" && value["isAuthenticated"] == true
+}
+
+fn clean_email(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim)
+        .filter(|email| email.len() <= 254 && email.contains('@') &&
+            !email.chars().any(|c| c.is_whitespace() || c.is_control()))
+}
+
+fn native_account_email(about: &Value) -> Option<&str> {
+    clean_email(about["userEmail"].as_str())
+}
+
+fn native_account_email_from_whoami(whoami: &Value) -> Option<&str> {
+    clean_email(
+        whoami["userInfo"]["email"].as_str()
+            .or_else(|| whoami["userEmail"].as_str())
+            .or_else(|| whoami["email"].as_str())
+    )
+}
+
+fn native_account_label(status: &Value, about: &Value, after: &Value) -> Result<String, String> {
+    if !native_authenticated(status) || !native_authenticated(after) {
+        return Err("Grok CLI 尚未确认浏览器登录状态，请在原生客户端检查".into());
+    }
+    Ok(native_account_email_from_whoami(status)
+        .or_else(|| native_account_email(about))
+        .unwrap_or("已登录（邮箱暂不可核验）").to_owned())
+}
+
+pub(crate) struct NativeLoginObservation {
+    pub(crate) label: String,
+    pub(crate) quota: Value,
+}
+
+pub(crate) struct NativeDisplayBilling {
+    pub(crate) plan: Option<String>,
+    pub(crate) percent: Option<i64>,
+    pub(crate) cycle_end: Option<String>,
+    pub(crate) email: Option<String>,
+}
+
+// The unified official CLI returns one weekly included-usage pool. Legacy
+// plans have multiple monthly pools; never interpret a single monthly/other
+// result as a separate Build, five-hour, or paid-credit percentage.
+fn native_usage_snapshot(usage: &Value, now: i64) -> Result<Value, String> {
+    if usage["status"] != "ok" || !usage.get("partialFailure").is_some_and(Value::is_null) {
+        return Err("原生 Usage 未完整返回额度，请稍后重试或查看官方 Usage".into());
+    }
+    let plan = usage["plan"].as_str().unwrap_or("").to_ascii_lowercase();
+    if usage["period"] != "weekly" || !matches!(plan.as_str(), "plus" | "premium" | "super" | "ultra" | "teams") {
+        return Err("当前套餐未提供可核验的统一周额度，请在官方 Usage 或旧套餐 Billing 查看".into());
+    }
+    let reset = usage["resetsAt"].as_str().and_then(crate::quota::parse_rfc3339_ms)
+        .filter(|reset| *reset > now && *reset <= now.saturating_add(8 * 86_400_000))
+        .ok_or("原生 Usage 未返回有效的周额度重置时间")?;
+    let window = managed::quota_window("共享周额度", &usage["usedPercent"], Some(reset / 1000), Some(604800))
+        .ok_or("原生 Usage 未返回有效的使用百分比")?;
+    let mut result = managed::observed_quota(vec![window])?;
+    result["note"] = json!("Grok Build 与 Grok CLI 共用首方模型周额度；只读展示，不参与账号切换。");
+    Ok(result)
+}
+
+fn native_display_billing_from_usage(usage: &Value, quota: &Value, email: &str) -> Option<NativeDisplayBilling> {
+    if quota["status"] != "observed" { return None; }
+    let used = usage["usedPercent"].as_f64()
+        .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))?;
+    let plan = usage["plan"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let cycle_end = usage["resetsAt"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    Some(NativeDisplayBilling {
+        plan,
+        percent: Some((used.round() as i64).clamp(0, 100)),
+        cycle_end,
+        email: clean_email(Some(email)).map(str::to_owned),
+    })
+}
+
+fn native_usage_unavailable(reason: String) -> Value {
+    json!({"status":"unavailable","checkedAt":crate::store::now_ms(),"reason":reason})
+}
+
+#[cfg(test)]
+fn native_same_email(before: &Value, after: &Value) -> bool {
+    native_account_email(before).zip(native_account_email(after))
+        .is_some_and(|(before, after)| before.eq_ignore_ascii_case(after))
+}
+
+fn auth_fingerprint(directory: &Path) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let path = directory.join("auth.json");
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 256 * 1024 { return None; }
+    let bytes = std::fs::read(&path).ok()?;
+    Some(Sha256::digest(&bytes).into())
+}
+
+type BinaryKey = (PathBuf, u64, std::time::SystemTime);
+
+fn binary_key(program: &Path) -> Result<BinaryKey, String> {
+    let executable = dunce::canonicalize(program).map_err(|_| "Grok CLI 程序无法核验")?;
+    let metadata = std::fs::metadata(&executable).map_err(|_| "Grok CLI 程序无法核验")?;
+    Ok((executable, metadata.len(), metadata.modified().map_err(|_| "Grok CLI 程序无法核验")?))
+}
+
+fn is_unified_build(program: &Path, bin_key: &BinaryKey, directory: &Path, deadline: std::time::Instant) -> bool {
+    static HELP_CACHE: parking_lot::Mutex<Option<(BinaryKey, bool)>> = parking_lot::Mutex::new(None);
+    if let Some((cached_key, unified)) = HELP_CACHE.lock().as_ref() {
+        if cached_key == bin_key { return *unified; }
+    }
+    let now = std::time::Instant::now();
+    if deadline <= now { return false; }
+    let unified = native_status_output(program, directory, &["--help"], deadline.min(now + Duration::from_secs(3)))
+        .is_ok_and(|help| build_help_matches(&help));
+    *HELP_CACHE.lock() = Some((bin_key.clone(), unified));
+    unified
+}
+
+pub(crate) fn is_unified_build_installed(directory: &Path) -> bool {
+    #[cfg(test)]
+    {
+        let _ = directory;
+        false
+    }
+    #[cfg(not(test))]
+    {
+        let Some(program) = installed_program() else { return false; };
+        let Ok(bin_key) = binary_key(&program) else { return false; };
+        is_unified_build(&program, &bin_key, directory, std::time::Instant::now() + Duration::from_secs(3))
+    }
+}
+
+// A tiny, display-only cache for the one current native login. Never persist
+// the email, mix it with a route, or reuse an observation across identities.
+// Serializing these native commands coalesces simultaneous CLI/Build checks;
+// auth.json's SHA-256 digest guarantees any login switch invalidates the cache.
+type NativeUsageKey = (PathBuf, BinaryKey, Option<[u8; 32]>);
+struct NativeUsageCache {
+    key: NativeUsageKey,
+    unified: bool,
+    read_at: std::time::Instant,
+    verified_at: std::time::Instant,
+    label: String,
+    quota: Value,
+    display_billing: Option<NativeDisplayBilling>,
+}
+impl NativeUsageCache {
+    fn reusable(&self, key: &NativeUsageKey, unified: bool, now: i64, max_age: Duration) -> bool {
+        if max_age.is_zero() || key.2.is_none() || &self.key != key || self.unified != unified {
+            return false;
+        }
+        if self.quota["status"] == "observed" {
+            self.read_at.elapsed() < max_age &&
+                self.quota["windows"][0]["resetsAt"].as_i64().is_some_and(|reset| reset > now / 1000)
+        } else {
+            self.read_at.elapsed() < Duration::from_secs(15)
+        }
+    }
+}
+
+const NATIVE_USAGE_TTL: Duration = Duration::from_secs(180);
+
+pub(crate) fn native_login_observation(directory: &Path, build: bool, budget: Duration) -> Result<NativeLoginObservation, String> {
+    native_login_observation_inner(directory, build, budget, NATIVE_USAGE_TTL).map(|(obs, _)| obs)
+}
+
+pub(crate) fn read_native_display_quota(directory: &Path, force: bool) -> Result<NativeDisplayBilling, String> {
+    let max_age = if force { Duration::ZERO } else { Duration::from_secs(150) };
+    let (obs, billing) = native_login_observation_inner(directory, false, Duration::from_secs(28), max_age)?;
+    if let Some(billing) = billing {
+        return Ok(billing);
+    }
+    let reason = obs.quota["reason"].as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Grok CLI 未返回可核验的套餐额度，请在官方 /usage 中查看");
+    Err(reason.to_owned())
+}
+
+fn native_login_observation_inner(
+    directory: &Path,
+    build: bool,
+    budget: Duration,
+    max_age: Duration,
+) -> Result<(NativeLoginObservation, Option<NativeDisplayBilling>), String> {
+    static CACHE: parking_lot::Mutex<Option<NativeUsageCache>> = parking_lot::Mutex::new(None);
+    let started = std::time::Instant::now();
+    let deadline = started + budget;
+    let mut cache = CACHE.try_lock_for(budget)
+        .ok_or("正在读取 Grok 原生额度，请稍后重试")?;
+    let result = (|| {
+        let program = installed_program().ok_or("未找到已安装的 Grok CLI")?;
+        if std::time::Instant::now() >= deadline { return Err("Grok CLI 登录状态读取超时".into()); }
+        let bin_key = binary_key(&program)?;
+        let auth_before = auth_fingerprint(directory);
+        let unified = is_unified_build(&program, &bin_key, directory, deadline);
+        if build && !unified {
+            return Err("已安装的 Grok CLI 未确认是 Grok Build，不能将旧 Cursor 或其他账号作为 Build 登录".into());
+        }
+        let key: NativeUsageKey = (directory.to_owned(), bin_key.clone(), auth_before);
+        // Fast path: when local auth.json and the CLI binary are unchanged and
+        // the cached observation is fresh, return immediately without spawning
+        // slow network subprocesses.
+        if let Some(entry) = cache.as_ref() {
+            let allow_coalesce = entry.verified_at >= started && entry.key.0 == key.0 && entry.key.1 == key.1 && entry.unified == unified;
+            if entry.reusable(&key, unified, crate::store::now_ms(), max_age) || (allow_coalesce && entry.reusable(&entry.key, unified, crate::store::now_ms(), NATIVE_USAGE_TTL)) {
+                let billing = entry.display_billing.as_ref().map(|b| NativeDisplayBilling {
+                    plan: b.plan.clone(), percent: b.percent, cycle_end: b.cycle_end.clone(), email: b.email.clone(),
+                });
+                return Ok((NativeLoginObservation { label: entry.label.clone(), quota: entry.quota.clone() }, billing));
+            }
+        }
+        let run = |args: &[&str], max: Duration| {
+            let now = std::time::Instant::now();
+            if deadline <= now { return Err("Grok CLI 登录状态读取超时".to_owned()); }
+            native_status_output(&program, directory, args, deadline.min(now + max))
+        };
+        let read = |args: &[&str], max: Duration| serde_json::from_str::<Value>(&run(args, max)?)
+            .map_err(|_| "Grok CLI 状态格式无法识别".to_owned());
+        let short = Duration::from_secs(8);
+        // Run whoami and usage concurrently in a single phase so cold refresh
+        // latency equals max(whoami, usage) instead of whoami + usage + whoami.
+        let (whoami, usage_raw) = if unified {
+            std::thread::scope(|scope| {
+                let usage_job = scope.spawn(|| read(&["usage", "--json"], Duration::from_secs(19)));
+                let whoami = read(&["whoami", "--format", "json"], short);
+                let usage_raw = usage_job.join().map_err(|_| "原生 Usage 读取失败，请稍后重试".to_owned());
+                (whoami, Some(usage_raw))
+            })
+        } else {
+            (read(&["whoami", "--format", "json"], short), None)
+        };
+        let whoami = whoami?;
+        if !native_authenticated(&whoami) {
+            return Err("Grok CLI 尚未确认浏览器登录状态，请在原生客户端检查".into());
+        }
+        let mut about = Value::Null;
+        let email = match native_account_email_from_whoami(&whoami) {
+            Some(email) => Some(email.to_owned()),
+            None => {
+                about = read(&["about", "--format", "json"], short).unwrap_or(Value::Null);
+                native_account_email(&about).map(str::to_owned)
+            }
+        };
+        // Post-call verification: when auth.json is present, checking its
+        // SHA-256 digest and binary metadata proves identity stability in <1ms.
+        // Without auth.json, fall back to a second whoami read.
+        let bin_after = binary_key(&program)?;
+        if auth_before.is_some() {
+            if auth_fingerprint(directory) != auth_before || bin_after != bin_key {
+                return Err("Grok CLI 当前登录或程序已变化，请重新检测".into());
+            }
+        } else {
+            let after = read(&["whoami", "--format", "json"], short)?;
+            if !native_authenticated(&after) || bin_after != bin_key {
+                return Err("Grok CLI 当前登录或程序已变化，请重新检测".into());
+            }
+            if let Some(ref before_email) = email {
+                if let Some(after_email) = native_account_email_from_whoami(&after) {
+                    if !before_email.eq_ignore_ascii_case(after_email) {
+                        return Err("Grok CLI 当前登录已变化，请重新检测".into());
+                    }
+                }
+            }
+        }
+        let Some(email) = email else {
+            *cache = None;
+            let label = native_account_label(&whoami, &about, &whoami)?;
+            return Ok((NativeLoginObservation {
+                label,
+                quota: native_usage_unavailable("账号邮箱暂不可核验，不读取或匹配额度".into()),
+            }, None));
+        };
+        if !unified {
+            *cache = None;
+            return Ok((NativeLoginObservation {
+                label: email,
+                quota: native_usage_unavailable("当前 Grok CLI 版本未确认统一周额度，请在原生客户端查看".into()),
+            }, None));
+        }
+        let now = crate::store::now_ms();
+        let (quota, display_billing) = match usage_raw {
+            Some(Ok(Ok(usage))) => match native_usage_snapshot(&usage, now) {
+                Ok(snapshot) => {
+                    let billing = native_display_billing_from_usage(&usage, &snapshot, &email);
+                    (snapshot, billing)
+                }
+                Err(reason) => (native_usage_unavailable(reason), None),
+            },
+            _ => (native_usage_unavailable("原生 Usage 读取失败或超时，请稍后重试".into()), None),
+        };
+        let verified_at = std::time::Instant::now();
+        // A reset may occur while the status commands are running. Never show
+        // a previous-cycle value as a fresh observation.
+        let (quota, display_billing) = if quota["status"] == "observed" &&
+            !quota["windows"][0]["resetsAt"].as_i64().is_some_and(|reset| reset > crate::store::now_ms() / 1000) {
+            *cache = None;
+            (native_usage_unavailable("周额度已到重置时间，请重新读取".into()), None)
+        } else {
+            let cached_billing = display_billing.as_ref().map(|b| NativeDisplayBilling {
+                plan: b.plan.clone(), percent: b.percent, cycle_end: b.cycle_end.clone(), email: b.email.clone(),
+            });
+            *cache = Some(NativeUsageCache {
+                key,
+                unified,
+                read_at: verified_at,
+                verified_at,
+                label: email.clone(),
+                quota: quota.clone(),
+                display_billing: cached_billing,
+            });
+            (quota, display_billing)
+        };
+        Ok((NativeLoginObservation { label: email, quota }, display_billing))
+    })();
+    if result.is_err() { *cache = None; }
+    result
+}
+
+#[cfg(test)]
+mod native_login_tests {
+    use super::*;
+
+    #[test]
+    fn official_build_help_is_not_legacy_cursor() {
+        assert!(build_help_matches("Grok Build TUI\n\nUsage: grok [OPTIONS]"));
+        assert!(!build_help_matches("Cursor CLI\nUsage: cursor"));
+        assert!(!build_help_matches("Grok CLI\nGrok Build TUI"));
+    }
+
+    #[test]
+    fn native_login_is_display_only_and_omits_unverified_email() {
+        let status = json!({"status":"authenticated","isAuthenticated":true});
+        let status_with_email = json!({"status":"authenticated","isAuthenticated":true,"userInfo":{"email":" whoami@example.invalid ","userId":123}});
+        let signed_out = json!({"status":"unauthenticated","isAuthenticated":false});
+        let about = json!({"userEmail":" Test@example.invalid "});
+        assert_eq!(native_account_label(&status_with_email, &Value::Null, &status_with_email).unwrap(), "whoami@example.invalid");
+        assert_eq!(native_account_label(&status, &about, &status).unwrap(), "Test@example.invalid");
+        assert_eq!(native_account_label(&status, &Value::Null, &status).unwrap(), "已登录（邮箱暂不可核验）");
+        assert!(native_account_label(&signed_out, &about, &status).is_err());
+        assert!(native_account_label(&status, &about, &signed_out).is_err());
+        assert!(native_account_label(&json!({"isAuthenticated":true}), &about, &status).is_err());
+    }
+
+    fn weekly_usage() -> Value {
+        json!({"status":"ok","plan":"Premium","period":"weekly","usedPercent":28.5,
+            "resetsAt":"2026-12-26T18:40:16Z","partialFailure":null,
+            "payAsYouGo":{"mode":"unlimited","usedCents":987654}})
+    }
+
+    #[test]
+    fn current_native_weekly_usage_only_projects_verified_percentage_and_reset() {
+        let now = crate::quota::parse_rfc3339_ms("2026-12-24T18:00:00Z").unwrap();
+        let quota = native_usage_snapshot(&weekly_usage(), now).unwrap();
+        assert_eq!(quota["status"], "observed");
+        assert_eq!(quota["windows"].as_array().unwrap().len(), 1);
+        assert_eq!(quota["windows"][0]["label"], "共享周额度");
+        assert_eq!(quota["windows"][0]["remainingPercent"], 71.5);
+        assert_eq!(quota["windows"][0]["durationSeconds"], 604800);
+        assert_eq!(quota["windows"][0]["resetsAt"],
+            crate::quota::parse_rfc3339_ms("2026-12-26T18:40:16Z").unwrap()/1000);
+        assert!(quota.get("payAsYouGo").is_none());
+        assert!(quota["note"].as_str().unwrap().contains("不参与账号切换"));
+        let billing = native_display_billing_from_usage(&weekly_usage(), &quota, "native@example.invalid").unwrap();
+        assert_eq!(billing.plan.as_deref(), Some("Premium"));
+        assert_eq!(billing.percent, Some(29));
+        assert_eq!(billing.cycle_end.as_deref(), Some("2026-12-26T18:40:16Z"));
+        assert_eq!(billing.email.as_deref(), Some("native@example.invalid"));
+        let mut empty = weekly_usage();
+        empty["usedPercent"] = json!(0);
+        assert_eq!(native_usage_snapshot(&empty, now).unwrap()["windows"][0]["remainingPercent"], 100.0);
+    }
+
+    #[test]
+    fn current_native_usage_rejects_partial_invalid_or_unverified_pools() {
+        let now = crate::quota::parse_rfc3339_ms("2026-12-24T18:00:00Z").unwrap();
+        for (key, invalid) in [
+            ("status", json!("unavailable")), ("partialFailure", json!({"billing":"failed"})),
+            ("usedPercent", json!(-1)), ("usedPercent", json!(101)),
+            ("usedPercent", json!("28.5")), ("usedPercent", Value::Null),
+            ("period", json!("monthly")), ("plan", json!("Pro")),
+            ("resetsAt", json!("invalid")), ("resetsAt", json!("2026-12-23T18:00:00Z")),
+            ("resetsAt", json!("2027-01-20T18:00:00Z")),
+        ] {
+            let mut data = weekly_usage();
+            data[key] = invalid;
+            assert!(native_usage_snapshot(&data, now).is_err(), "must reject {key}");
+        }
+        let mut missing = weekly_usage();
+        missing.as_object_mut().unwrap().remove("partialFailure");
+        assert!(native_usage_snapshot(&missing, now).is_err());
+    }
+
+    #[test]
+    fn native_usage_identity_and_cache_never_cross_accounts_or_reset() {
+        let email = json!({"userEmail":"native@example.invalid"});
+        assert!(native_same_email(&email, &json!({"userEmail":"NATIVE@example.invalid"})));
+        assert!(!native_same_email(&email, &json!({"userEmail":"other@example.invalid"})));
+        assert!(!native_same_email(&email, &json!({"userEmail":null})));
+        assert!(!native_same_email(&Value::Null, &Value::Null));
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(auth_fingerprint(dir.path()), None);
+        std::fs::write(dir.path().join("auth.json"), b"{\"a\":1}").unwrap();
+        let fp1 = auth_fingerprint(dir.path()).unwrap();
+        std::fs::write(dir.path().join("auth.json"), b"{\"a\":2}").unwrap();
+        let fp2 = auth_fingerprint(dir.path()).unwrap();
+        assert_ne!(fp1, fp2);
+
+        let now = crate::quota::parse_rfc3339_ms("2026-12-24T18:00:00Z").unwrap();
+        let bin: BinaryKey = (PathBuf::from("/fixture/grok"), 123, std::time::UNIX_EPOCH);
+        let key: NativeUsageKey = (dir.path().to_owned(), bin.clone(), Some(fp1));
+        let mut cache = NativeUsageCache {
+            key: key.clone(),
+            unified: true,
+            read_at: std::time::Instant::now(),
+            verified_at: std::time::Instant::now(),
+            label: "native@example.invalid".into(),
+            quota: native_usage_snapshot(&weekly_usage(), now).unwrap(),
+            display_billing: None,
+        };
+        assert!(cache.reusable(&key, true, now, NATIVE_USAGE_TTL));
+        assert!(!cache.reusable(&key, true, now, Duration::ZERO), "forced refresh bypasses cache");
+        assert!(!cache.reusable(&key, false, now, NATIVE_USAGE_TTL));
+        let other_auth: NativeUsageKey = (dir.path().to_owned(), bin.clone(), Some(fp2));
+        assert!(!cache.reusable(&other_auth, true, now, NATIVE_USAGE_TTL), "changed auth.json invalidates cache immediately");
+        let missing_auth: NativeUsageKey = (dir.path().to_owned(), bin, None);
+        assert!(!cache.reusable(&missing_auth, true, now, NATIVE_USAGE_TTL), "missing auth.json never uses fast cache");
+        assert!(!cache.reusable(&key, true, crate::quota::parse_rfc3339_ms("2026-12-26T18:40:16Z").unwrap(), NATIVE_USAGE_TTL));
+        cache.read_at = std::time::Instant::now() - Duration::from_secs(181);
+        assert!(!cache.reusable(&key, true, now, NATIVE_USAGE_TTL));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_status_probe_is_bounded() {
+        let directory = tempfile::tempdir().unwrap();
+        let result = native_status_output(
+            Path::new("/bin/sh"), directory.path(), &["-c", "sleep 30"],
+            std::time::Instant::now() + Duration::from_millis(150),
+        );
+        assert!(result.unwrap_err().contains("超时"));
+    }
+}
+
+pub(crate) fn read_billing_display(directory: &Path, expected: Option<&managed::Profile>) -> Result<(Value, managed::Identity), String> {
+    let runtime = Arc::new(GrokRuntime::with_home(directory.to_owned(), None));
+    let result = (|| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(16);
+        let budget = || deadline.checked_duration_since(std::time::Instant::now()).ok_or("Grok CLI 额度读取超时".to_owned());
+        runtime.ensure_initialized_for(budget()?).map_err(|_| "Grok CLI 未连接，请确认已安装且登录".to_owned())?;
+        let rpc = |method| runtime.rpc_wait(method, json!({}), Some(budget()?), None, None)
+            .map_err(|_| "Grok CLI 未返回只读账单数据，请检查客户端版本和登录状态".to_owned());
+        let before = accounts::identity(&rpc("_x.ai/auth/info")?)?;
+        if let Some(profile) = expected { managed::verify_identity(Client::Grok, profile, before.clone())?; }
+        let billing = rpc("_x.ai/billing")?;
+        let after = accounts::identity(&rpc("_x.ai/auth/info")?)?;
+        if before.key != after.key { return Err("Grok CLI 登录身份已变化，请重新检测".to_owned()); }
+        Ok((billing, after))
+    })();
+    runtime.on_agent_exit();
+    result
 }
 
 pub(crate) fn probe_account_quota(profile: &managed::Profile, query: managed::QuotaQuery<'_>) -> Option<managed::QuotaWindow> {
@@ -470,6 +973,7 @@ struct Inner {
     /// ACP sessionId -> linger id (`grok-…`)
     linger_of: HashMap<String, String>,
     generating: HashSet<String>,
+    prompt_owners: HashMap<String, String>,
     text_buf: HashMap<String, String>,
     /// linger id → 已写进过程的子任务事件签名，避免每 2 秒重复刷同一行。
     pulse_sig: HashMap<String, String>,
@@ -520,6 +1024,7 @@ impl GrokRuntime {
                 pending: HashMap::new(),
                 linger_of: HashMap::new(),
                 generating: HashSet::new(),
+                prompt_owners: HashMap::new(),
                 text_buf: HashMap::new(),
                 pulse_sig: HashMap::new(),
                 process: HashMap::new(),
@@ -1490,8 +1995,18 @@ impl GrokRuntime {
         blocks: Vec<Value>,
         linger_id: &str,
     ) -> Result<Value, String> {
-        self.verify_account()?;
         let mut quota_rejected = false;
+        self.wait_prompt_observing(acp, blocks, linger_id, &mut quota_rejected)
+    }
+
+    fn wait_prompt_observing(
+        self: &Arc<Self>,
+        acp: &str,
+        blocks: Vec<Value>,
+        linger_id: &str,
+        quota_rejected: &mut bool,
+    ) -> Result<Value, String> {
+        self.verify_account()?;
         let result = self.rpc_wait(
             "session/prompt",
             json!({
@@ -1500,13 +2015,15 @@ impl GrokRuntime {
             }),
             None,
             Some(linger_id),
-            Some(&mut quota_rejected),
+            Some(quota_rejected),
         );
-        if let Some(profile) = self.account.as_ref().filter(|_| quota_rejected) {
+        if let Some(profile) = self.account.as_ref().filter(|_| *quota_rejected) {
             self.with_store(|store| {
                 let workspace = store.session_workspace(linger_id).unwrap_or_default();
                 let model = model_choice_for_send(store, self, linger_id).map(|(model, _)| model).unwrap_or_default();
-                let _ = managed::after_quota_rejection(store, Client::Grok, profile, &workspace, &model);
+                if crate::workflows::runtime::user_dispatch(store, linger_id).is_none() {
+                    let _ = managed::after_quota_rejection(store, Client::Grok, profile, &workspace, &model);
+                }
             });
         }
         result
@@ -1737,15 +2254,18 @@ impl GrokRuntime {
     }
 
     /// `session/prompt` 开跑。天花板在它返回前不能把侧栏收成离线。
-    fn begin_prompt(&self, session_id: &str) {
+    fn begin_prompt(&self, session_id: &str) -> String {
+        let owner = crate::store::gen_id("grok-prompt-");
         let wait = {
             let mut inner = self.inner.lock().expect("grok lock");
+            inner.prompt_owners.insert(session_id.to_owned(), owner.clone());
             inner.generating.insert(session_id.to_string());
             inner.wait.clone()
         };
         if let Some(wait) = wait {
             wait.note_prompt_open(session_id);
         }
+        owner
     }
 
     /// prompt 返回、进程退出或用户取消。之后天花板恢复。
@@ -1754,6 +2274,7 @@ impl GrokRuntime {
         let wait = {
             let mut inner = self.inner.lock().expect("grok lock");
             inner.generating.remove(session_id);
+            inner.prompt_owners.remove(session_id);
             inner.wait.clone()
         };
         if let Some(wait) = wait {
@@ -2503,7 +3024,7 @@ pub fn submit_in_place(
     let model_choice = model_choice_for_send(store, runtime, session_id);
     let mode_choice = mode_choice_for_send(store, session_id);
     wait.start_replying_from_user(session_id, session_id);
-    runtime.begin_prompt(session_id);
+    let prompt_owner = runtime.begin_prompt(session_id);
     crate::bridge::request_state_push();
     let linger_id = session_id.to_string();
     let rt = Arc::clone(runtime);
@@ -2521,10 +3042,23 @@ pub fn submit_in_place(
                 if let Some(mode) = mode_choice.clone() {
                     apply_mode_choice(&rt, &acp, &mode);
                 }
-                if let Err(err) = rt.wait_prompt(&acp, blocks, &linger_id) {
+                let mut rejected = false;
+                if let Err(err) = rt.wait_prompt_observing(&acp, blocks, &linger_id, &mut rejected) {
+                    if rejected && rt.inner.lock().expect("grok lock").prompt_owners.get(&linger_id) == Some(&prompt_owner) {
+                        if let Some(dispatch) = rt.with_store(|store| crate::workflows::runtime::user_dispatch(store, &linger_id)).flatten() {
+                            crate::workflows::runtime::native_latest_with_failure(&linger_id, Some(&dispatch),
+                                crate::workflows::adapter::EvidenceKind::TransportFailed,
+                                Some(crate::workflows::adapter::DeliveryFailure::QuotaExhausted {
+                                    reason: "free_usage_exhausted".into(), reset_at_ms: None, account_id: None,
+                                }));
+                        }
+                    }
                     eprintln!("[grok] prompt failed session={linger_id} {err}");
                     rt.append_notice(&linger_id, &format!("（Grok 出错：{err}）"));
                 }
+            }
+            if rt.inner.lock().expect("grok lock").prompt_owners.get(&linger_id) != Some(&prompt_owner) {
+                return;
             }
             rt.settle_process(&linger_id);
             rt.flush_text(&linger_id);
@@ -2878,7 +3412,7 @@ pub fn submit(
     let mode_choice = mode_choice_for_send(store, session_id);
     let wf_dispatch=crate::workflows::runtime::user_dispatch(store,session_id);
     wait.start_replying_from_user(session_id, session_id);
-    runtime.begin_prompt(session_id);
+    let prompt_owner = runtime.begin_prompt(session_id);
     crate::bridge::request_state_push();
     let linger_id = session_id.to_string();
     let rt = Arc::clone(runtime);
@@ -2887,6 +3421,7 @@ pub fn submit(
         .name("linger-grok-prompt".into())
         .spawn(move || {
             let mut workflow_failed = false;
+            let mut quota_rejected = false;
             if let Err(err) = rt.ensure_initialized() {
                 workflow_failed = true;
                 eprintln!("[grok] prompt handshake failed session={linger_id} {err}");
@@ -2898,17 +3433,29 @@ pub fn submit(
                 if let Some(mode) = mode_choice.clone() {
                     apply_mode_choice(&rt, &acp, &mode);
                 }
-                if let Err(err) = rt.wait_prompt(&acp, blocks, &linger_id) {
+                if let Err(err) = rt.wait_prompt_observing(&acp, blocks, &linger_id, &mut quota_rejected) {
                     workflow_failed = true;
                     eprintln!("[grok] prompt failed session={linger_id} {err}");
                     rt.append_notice(&linger_id, &format!("（Grok 出错：{err}）"));
                 }
             }
+            let wf_dispatch = rt.with_store(|store| crate::workflows::runtime::user_dispatch(store, &linger_id))
+                .flatten().or(wf_dispatch);
+            if rt.inner.lock().expect("grok lock").prompt_owners.get(&linger_id) != Some(&prompt_owner) {
+                return;
+            }
             rt.settle_process(&linger_id);
             rt.flush_text(&linger_id);
             rt.end_prompt(&linger_id);
             wait_bg.end_replying(&linger_id);
-            crate::workflows::runtime::native_latest(&linger_id,wf_dispatch.as_deref(),if workflow_failed{crate::workflows::adapter::EvidenceKind::TransportFailed}else{crate::workflows::adapter::EvidenceKind::AcpTurnSettled});
+            let failure = (workflow_failed && quota_rejected && wf_dispatch.is_some()).then(|| {
+                crate::workflows::adapter::DeliveryFailure::QuotaExhausted {
+                    account_id: None,
+                    reason: "free_usage_exhausted".into(),
+                    reset_at_ms: None,
+                }
+            });
+            crate::workflows::runtime::native_latest_with_failure(&linger_id,wf_dispatch.as_deref(),if workflow_failed{crate::workflows::adapter::EvidenceKind::TransportFailed}else{crate::workflows::adapter::EvidenceKind::AcpTurnSettled},failure);
             crate::bridge::request_state_push();
         })
         .map_err(|e| e.to_string())?;

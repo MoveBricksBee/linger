@@ -510,9 +510,16 @@ pub(crate) fn latest_turn(path: &Path) -> io::Result<Arc<Turn>> {
             fields.retain(|name, _| {
                 matches!(name.as_str(), "type" | "status")
                     || (is_input || is_planner)
-                        && matches!(name.as_str(), "content" | "truncated_fields" | "oversized")
+                        && matches!(
+                            name.as_str(),
+                            "content"
+                                | "truncated_fields"
+                                | "oversized"
+                                | "step_index"
+                                | "created_at"
+                                | "source_trajectory_step_info"
+                        )
                     || is_planner && name == "tool_calls"
-                    || is_input && matches!(name.as_str(), "step_index" | "created_at" | "source_trajectory_step_info")
             });
         }
         let record = Arc::new(record);
@@ -529,7 +536,16 @@ pub(crate) fn latest_turn(path: &Path) -> io::Result<Arc<Turn>> {
             {
                 failed_at = Some(end);
             }
-            if planner_completed(&record) || is_planner && record["oversized"] == true {
+            if planner_completed(&record)
+                || is_planner
+                    && (record["oversized"] == true
+                        || (record["truncated_fields"]
+                            .as_array()
+                            .is_some_and(|fields| fields.iter().any(|field| field == "content"))
+                            && matches!(record["status"].as_str(), Some("DONE" | "COMPLETE"))
+                            && (record["tool_calls"].is_null()
+                                || record["tool_calls"].as_array().is_some_and(Vec::is_empty))))
+            {
                 output = Some((end, record));
             }
         }
@@ -591,6 +607,151 @@ pub(crate) fn latest_turn(path: &Path) -> io::Result<Arc<Turn>> {
         );
     }
     Ok(turn)
+}
+
+pub(crate) fn full_record_for(compact_path: &Path, expected: &Value) -> io::Result<Option<Value>> {
+    if compact_path.file_name().and_then(|name| name.to_str()) != Some("transcript.jsonl") {
+        return Ok(None);
+    }
+    let Some(expected_type) = expected["type"].as_str() else {
+        return Ok(None);
+    };
+    let Some(expected_step) = expected["step_index"].as_u64() else {
+        return Ok(None);
+    };
+    let Some(expected_created_at) = expected["created_at"].as_str().filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let expected_status = expected["status"].as_str();
+    let expected_source = expected
+        .get("source_trajectory_step_info")
+        .filter(|value| !value.is_null());
+    let full_path = compact_path.with_file_name("transcript_full.jsonl");
+    let mut file = match File::open(&full_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    let upper = metadata.len();
+    if upper == 0 {
+        return Ok(None);
+    }
+    let fid = file_id(&metadata)?;
+    let modified = metadata.modified().ok();
+    let lookup_key = (
+        expected_type.to_owned(),
+        expected_step,
+        expected_created_at.to_owned(),
+        expected_status.map(str::to_owned),
+        expected_source.map(Value::to_string),
+    );
+    #[derive(Clone)]
+    struct FullCacheEntry {
+        file: String,
+        len: u64,
+        modified: Option<SystemTime>,
+        lookup: (String, u64, String, Option<String>, Option<String>),
+        result: Option<Value>,
+    }
+    static FULL_CACHE: OnceLock<Mutex<HashMap<PathBuf, FullCacheEntry>>> = OnceLock::new();
+    let cache = FULL_CACHE.get_or_init(Mutex::default);
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|lock| lock.into_inner())
+        .get(&full_path)
+    {
+        if cached.file == fid
+            && cached.len == upper
+            && modified.is_some()
+            && cached.modified == modified
+            && cached.lookup == lookup_key
+        {
+            return Ok(cached.result.clone());
+        }
+    }
+    // Skip an incomplete trailing line while the client is still appending.
+    let mut scan_upper = upper;
+    let mut last_byte = [0u8; 1];
+    file.seek(SeekFrom::Start(upper - 1))?;
+    file.read_exact(&mut last_byte)?;
+    if last_byte[0] != b'\n' {
+        let mut back = upper;
+        let mut buf = vec![0u8; BLOCK_BYTES.min(upper) as usize];
+        scan_upper = 0;
+        while back > 0 {
+            let start = back.saturating_sub(buf.len() as u64);
+            let slice = &mut buf[..(back - start) as usize];
+            file.seek(SeekFrom::Start(start))?;
+            file.read_exact(slice)?;
+            if let Some(pos) = slice.iter().rposition(|b| *b == b'\n') {
+                scan_upper = start + pos as u64 + 1;
+                break;
+            }
+            back = start;
+        }
+    }
+    let mut found = None;
+    if scan_upper > 0 {
+        scan_back(&mut file, 0, scan_upper, |_, _, mut record| {
+            let actual_source = record
+                .get("source_trajectory_step_info")
+                .filter(|value| !value.is_null());
+            if record["type"].as_str() != Some(expected_type)
+                || record["step_index"].as_u64() != Some(expected_step)
+                || record["created_at"].as_str() != Some(expected_created_at)
+                || expected_status.is_some_and(|status| record["status"].as_str() != Some(status))
+                || actual_source != expected_source
+            {
+                return Ok(false);
+            }
+            if let Some(fields) = record.as_object_mut() {
+                fields.retain(|name, _| {
+                    matches!(
+                        name.as_str(),
+                        "type"
+                            | "status"
+                            | "step_index"
+                            | "created_at"
+                            | "source_trajectory_step_info"
+                            | "content"
+                            | "tool_calls"
+                            | "truncated_fields"
+                            | "oversized"
+                    )
+                });
+            }
+            let still_truncated = record["oversized"] == true
+                || record["truncated_fields"]
+                    .as_array()
+                    .is_some_and(|fields| {
+                        fields
+                            .iter()
+                            .any(|field| field == "content" || field == "tool_calls")
+                    });
+            if !still_truncated {
+                found = Some(record);
+            }
+            Ok(true)
+        })?;
+    }
+    let mut guard = cache.lock().unwrap_or_else(|lock| lock.into_inner());
+    if guard.len() >= 64 && !guard.contains_key(&full_path) {
+        if let Some(oldest) = guard.keys().next().cloned() {
+            guard.remove(&oldest);
+        }
+    }
+    guard.insert(
+        full_path,
+        FullCacheEntry {
+            file: fid,
+            len: upper,
+            modified,
+            lookup: lookup_key,
+            result: found.clone(),
+        },
+    );
+    Ok(found)
 }
 
 #[cfg(test)]

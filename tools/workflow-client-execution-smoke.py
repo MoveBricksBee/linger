@@ -67,10 +67,10 @@ def install_review_sdk(directory):
     # at Node's script path inside the new review session's working directory.
     reviewer = SDK.replace('sandbox:{type:"dangerFullAccess"}', 'sandbox:{type:"readOnly",networkAccess:false}')
     reviewer = reviewer.replace('case "project/list":', '''
-      case "config/read":reply(r,{config:{mcp_servers:{linger:{enabled:true}}}});break;
+      case "config/read":reply(r,{config:{mcp_servers:{linger:{command:"node",args:["/tmp/linger.js"],tool_timeout_sec:null,enabled:true},remote:{url:"https://example.invalid/mcp",required:true,tool_timeout_sec:null,enabled:true}}}});break;
       case "project/list":''')
     reviewer = reviewer.replace('case "thread/resume":reply(r,threadResult());',
-        'case "thread/resume":if(p.permissions!==":read-only"||p.approvalPolicy!=="never"||p.config.mcp_servers.linger.enabled!==false)throw Error("Expected read-only review");reply(r,threadResult());')
+        'case "thread/resume":if(process.argv.some(x=>x.startsWith("mcp_servers.linger."))||p.permissions!==":read-only"||p.approvalPolicy!=="never"||p.config.mcp_servers.linger.enabled!==false||p.config.mcp_servers.linger.command!=="node"||p.config.mcp_servers.remote.enabled!==false||p.config.mcp_servers.remote.url!=="https://example.invalid/mcp"||p.config.mcp_servers.remote.required!==false)throw Error("Expected read-only review");reply(r,threadResult());')
     reviewer = reviewer.replace('else reply(r,{data:[{name:"linger",tools:{wait_for_user_input:{name:"wait_for_user_input"}}}],nextCursor:null});',
         'else reply(r,{data:[{name:"linger",runtimeStatus:"disabled"}],nextCursor:null});')
     reviewer = reviewer.replace('case "turn/start":{', 'case "turn/start":{if(p.permissions!==":read-only")throw Error("Review turn requires read-only permissions");')

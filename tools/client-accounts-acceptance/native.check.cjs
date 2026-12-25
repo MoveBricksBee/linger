@@ -54,9 +54,11 @@ before(() => {
 function inspectBoundary(id) {
   const response = routes[id];
   assert.equal(response.unpairedPhone.status, 401, `${id} list requires pairing`);
-  for (const op of ['phoneLogin', 'phoneRegister', 'phoneSelectWithPath', 'phoneRemove']) {
+  assert.equal(response.phoneRemoveUnpaired.status, 401, `${id} remove requires pairing`);
+  for (const op of ['phoneLogin', 'phoneRegister', 'phoneSelectWithPath', 'phoneRemoveWithPath']) {
     assert.equal(response[op].status, 400, `${id} ${op} is desktop-only`);
   }
+  assert.equal(response.phoneRemoveUnknown.status, 409, `${id} paired phone remove reaches registry`);
 }
 
 function inspectRegistry(id) {

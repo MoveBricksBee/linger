@@ -17,6 +17,7 @@ const context = {
   document: { createElement: node, createElementNS: node },
   localStorage: { getItem() { return 'chatgpt'; } },
 };
+vm.runInNewContext(read('frontend/assets/linger-chatgpt-reset.js'), context);
 vm.runInNewContext(read('frontend/assets/linger-quota.js'), context);
 const view = q => context.window.__lingerQuotaView('chatgpt', q);
 const usage = { primary: { usedPercent: 79, windowDurationMins: 300, resetsAt: 1792588559 },
@@ -35,7 +36,26 @@ assert.equal(view({ percent: 99 }).percent, null, 'never borrow Cursor numbers')
 assert.equal(view({ chatgpt: { primary: { usedPercent: null } } }).percent, null);
 assert.equal(view({ chatgpt: { ...usage, secondary: { usedPercent: 100 } } }).tone, 'linger-quota--full');
 assert.equal(view({ chatgpt: { ...usage, error: 'timeout' } }).notes.length, 1, 'stale data marked');
-assert.equal(context.window.__lingerQuotaView('cursor', { percent: 42 }).percent, 42);
+const exhausted = { ...usage, primary: { ...usage.primary, usedPercent: 0 },
+  secondary: { ...usage.secondary, usedPercent: 100 } };
+const warning = view({ chatgpt: exhausted });
+assert.equal(warning.percent, 0, 'preserve true short window used percentage');
+assert.equal(warning.summary, '额度受限');
+assert.equal(warning.notice.detail, '每周额度已耗尽');
+assert.equal(warning.notice.blocked, true);
+assert.equal(warning.tone, 'linger-quota--full');
+assert.equal(warning.notice.resetAt, exhausted.secondary.resetsAt);
+assert.equal(view({ chatgpt: { ...exhausted, error: 'timeout' } }).summary, '额度待刷新');
+assert.equal(view({ chatgpt: { ...exhausted, rawLimits: { codex: { credits: { hasCredits: true } } } } }).notice.blocked, false);
+assert.equal(view({ chatgpt: { ...exhausted, rateLimitResetCredits: { availableCount: 3 } } }).notice.blocked, true,
+  'reset cards must not be represented as already available subscription quota');
+assert.equal(view({ chatgpt: { ...exhausted, authMode: 'apiKey' } }).notice, undefined);
+assert.equal(view({ chatgpt: { ...usage, secondary: { ...usage.secondary, usedPercent: 99.99 } } }).notice, null);
+assert.equal(view({ chatgpt: { ...exhausted, primary: { ...exhausted.primary, usedPercent: 100 } } }).notice.resetAt,
+  Math.max(exhausted.primary.resetsAt, exhausted.secondary.resetsAt));
+assert.match(view({ chatgpt: { ...usage, limitReason: 'workspaceMemberUsageLimitReached' } }).summary, /额度受限/);
+
+assert.equal(context.window.__lingerQuotaView('cursor', { percent: 42 }).percent, null, 'legacy Cursor numbers are not Grok Build quota');
 rendered = view({ chatgpt: { ...usage, authMode: 'apiKey', quotaNote: 'API Key 按量计费' } });
 assert.equal(rendered.summary, 'API Key');
 assert.equal(rendered.percent, null, 'API keys never show stale subscription usage');

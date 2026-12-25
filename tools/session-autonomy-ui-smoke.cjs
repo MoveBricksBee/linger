@@ -270,7 +270,7 @@ async function contrast(page) {
     assert.equal(Buffer.byteLength(decodeRequest([multibyteBody.subarray(0, split), multibyteBody.subarray(split)]).requirement), requirementLimit);
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     browser = await puppeteer.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-      headless: true, args: ['--no-first-run', '--disable-gpu'] });
+      windowsHide: true, headless: true, args: ['--no-first-run', '--disable-gpu'] });
     const errors = [];
     async function client(mode, width) {
       const context = await browser.createBrowserContext();
@@ -333,7 +333,51 @@ async function contrast(page) {
     }
     const v = goals.get('search');
     v.goal.requirement = '修复手机端搜索';
-    v.goal.phase = 'running'; v.goal.rounds_used = 1;
+    // One preparation report remains the latest report while the host checks
+    // the baseline, activates the plan and dispatches the implementation turn.
+    const progress = async (phase, status, note) => {
+      v.goal.phase = phase; v.revision++;
+      await Promise.all([desktop, phone, web].map(async page => {
+        await page.evaluate(() => lingerSessionAutonomy.refresh());
+        await check(page, '.lsa-state', status);
+        await check(page, '.lsa-brief', note);
+        assert.doesNotMatch(await page.$eval('.lsa-summary', el => el.textContent), /待主机核对/);
+      }));
+    };
+    v.desktopConnectionPending = true;
+    v.runtime.message = '连接或投递暂不可确认，保留原意图自动核对：请在 ChatGPT 桌面客户端打开原会话，连接后核对并继续';
+    v.runtime.nextWakeAtMs = Date.now() + 300000;
+    await progress('reconciling', '等待 ChatGPT 连接', '自动重试');
+    await check(phone, '.lsa-summary', '按提示修复后打开原会话');
+    v.runtime.message = '';
+    v.runtime.nextWakeAtMs = 0;
+    v.desktopConnectionPending = false;
+    v.preparingAcceptance = true;
+    v.goal.rounds_used = 1;
+    v.report = { sequence: 8, reportId: 'plan', requirementRevision: 1, summary: '已完成准备，待主机核对' };
+    v.runtime.finalizeSent = true;
+    await progress('quiescing', '准备核对基线', '本轮结束后');
+    await progress('verifying', '正在核对基线', '自动继续');
+    assert.equal(await phone.$eval('.lsa-brief', el => el.scrollWidth <= el.clientWidth), true);
+    await phone.screenshot({ path: path.join(output, 'phone-baseline.png') });
+    await phone.evaluate(() => lingerSessionAutonomy.setConnected(false));
+    await check(phone, '.lsa-state', '连接中断');
+    await check(phone, '.lsa-summary', '等待同步最新进度');
+    await phone.evaluate(() => lingerSessionAutonomy.setConnected(true));
+    await check(phone, '.lsa-brief', '通过后自动继续');
+    v.runtime.message = '检查环境需要处理';
+    await progress('needs_input', '需要你处理', '检查环境需要处理');
+    v.runtime.finalizeSent = false;
+    await progress('repair', '重新准备验收', '修复检查器');
+    v.preparingAcceptance = false;
+    v.acceptanceReportId = 'plan';
+    await progress('repair', '基线已核对', '自动启动下一轮');
+    v.goal.rounds_used = 2; v.runtime.bootstrapSent = true;
+    await progress('running', '执行中', '已自动进入下一轮');
+    v.runtime.message = '主机正在检查交付结果';
+    await progress('verifying', '正在检查结果', '主机正在检查交付结果');
+    v.runtime = {};
+    v.goal.phase = 'running';
     v.report = { sequence: 10, reportId: 'report-new', stepId: 'search', requirementRevision: 1, summary: '已修复并复测手机键盘遮挡' };
     v.stepTitle = '检查手机搜索';
     v.revision++;

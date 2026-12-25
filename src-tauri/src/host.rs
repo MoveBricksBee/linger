@@ -419,10 +419,9 @@ pub struct MacCursorHit {
 }
 
 pub fn mac_cursor_hit(bundle: &Path, exists: impl Fn(&Path) -> bool) -> Option<MacCursorHit> {
-    let exe = bundle.join("Contents").join("MacOS").join("Cursor");
-    if !exists(&exe) {
-        return None;
-    }
+    let exe = ["Grok Build", "Cursor"].iter()
+        .map(|name| bundle.join("Contents").join("MacOS").join(name))
+        .find(|exe| exists(exe))?;
     let mut desktop = None;
     let mut glass = None;
     for rel in [

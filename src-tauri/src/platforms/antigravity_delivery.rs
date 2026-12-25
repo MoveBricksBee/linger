@@ -178,6 +178,8 @@ pub(super) enum Stage {
     Unsent,
     Rejected {
         error: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        quota_rejected: bool,
     },
     Mcp {
         request: String,
@@ -1044,8 +1046,8 @@ pub(super) fn status(store: &Store, wait: &WaitState, session: &str, id: &str) -
             "error":"原提交尚未发出，内容已保留，可重试发送"})
         }
         Stage::Unsent => unsent_receipt(id),
-        Stage::Rejected { error } => {
-            json!({"ok":false,"deliveryRejected":true,"retryable":true,"requestId":id,"error":error})
+        Stage::Rejected { error, quota_rejected } => {
+            json!({"ok":false,"deliveryRejected":true,"quotaRejected":quota_rejected,"retryable":true,"requestId":id,"error":error})
         }
         _ => unknown(),
     })

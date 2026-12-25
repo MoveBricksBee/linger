@@ -5,6 +5,8 @@ mod review_evidence;
 #[cfg(any(windows, target_os = "macos"))]
 mod durable;
 mod writer_handoff;
+mod quota_resume;
+pub(crate) mod task_recovery;
 #[cfg(test)]
 mod tests;
 
@@ -146,6 +148,7 @@ pub fn attach(app: AppHandle) {
             if !live { wait.drop_parked_waits(&id); }
             if recover || wait.is_replying(&id) || (live && bound) {if let Ok(owner)=owner(&store,&wait,&id){schedule_recovery(&owner);}}
         }
+        task_recovery::recover_on_startup(app.clone());
     });
 }
 
@@ -164,6 +167,7 @@ fn restore_interruption_notices(store: &Store) -> Result<bool, String> {
             if session.extra.get("chatgptNativeState").and_then(Value::as_str) == Some("interrupted") {
                 changed |= append_interruption_notice(session, limit);
             }
+            changed |= quota_resume::mark(session);
         }
         (changed, changed)
     })
@@ -218,6 +222,51 @@ pub fn create_session(store: &Store, cwd: &str, model: &str, effort: &str, param
     create_draft(store, cwd, model, effort, params, super::chatgpt_desktop::DraftTransport::Silent(binding))
 }
 
+/// Creates an ordinary silent draft bound explicitly to `binding`, reusing
+/// `with_chatgpt_binding` and `validate_options`. Preserves foreground focus
+/// unless the user is currently viewing `follow_source_session`.
+pub(crate) fn create_session_with_binding(
+    store: &Store,
+    cwd: &str,
+    model: &str,
+    effort: &str,
+    params: Option<&Value>,
+    binding: Value,
+    follow_source_session: Option<&str>,
+    extra_seed: Option<Value>,
+) -> Result<Value, String> {
+    let previous_active = store.read(|d| d.sessions.active_session_id.clone());
+    let created = create_draft(
+        store,
+        cwd,
+        model,
+        effort,
+        params,
+        super::chatgpt_desktop::DraftTransport::Silent(Some(binding)),
+    )?;
+    let new_id = created["sessionId"].as_str().unwrap_or("");
+    if !new_id.is_empty() {
+        let should_follow = match follow_source_session {
+            Some(source) => previous_active.as_deref() == Some(source),
+            None => true,
+        };
+        let _ = store.mutate_sessions(|data| {
+            if !should_follow {
+                data.active_session_id = previous_active.clone();
+            }
+            if let Some(extra) = extra_seed.as_ref().and_then(Value::as_object) {
+                if let Some(row) = data.sessions.iter_mut().find(|s| s.id == new_id) {
+                    for (k, v) in extra {
+                        row.extra.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        });
+        crate::bridge::request_state_push();
+    }
+    Ok(created)
+}
+
 pub(crate) const ACCOUNT_BINDING: &str = "chatgptClientAccountBinding";
 
 pub(crate) fn session_binding(store: &Store, session: &str) -> Option<Value> {
@@ -248,11 +297,34 @@ fn bound_quota_event(session: &crate::store::Session, turn: &str) -> Option<Valu
 }
 
 pub(crate) fn create_workflow_session(store: &Store, cwd: &str) -> Result<Value, String> {
-    create_draft(store, cwd, "", "", None, super::chatgpt_desktop::DraftTransport::Silent(None))
+    create_workflow_session_with_binding(store, cwd, None)
+}
+
+pub(crate) fn create_workflow_session_with_binding(
+    store: &Store,
+    cwd: &str,
+    binding: Option<Value>,
+) -> Result<Value, String> {
+    create_draft(store, cwd, "", "", None, super::chatgpt_desktop::DraftTransport::Silent(binding))
 }
 
 pub(crate) fn create_workflow_review_session(store: &Store, cwd: &str) -> Result<Value, String> {
-    create_draft(store, cwd, "", "", None, super::chatgpt_desktop::DraftTransport::SilentWorkflowReview)
+    create_workflow_review_session_with_binding(store, cwd, None)
+}
+
+pub(crate) fn create_workflow_review_session_with_binding(
+    store: &Store,
+    cwd: &str,
+    binding: Option<Value>,
+) -> Result<Value, String> {
+    create_draft(
+        store,
+        cwd,
+        "",
+        "",
+        None,
+        super::chatgpt_desktop::DraftTransport::SilentWorkflowReview(binding),
+    )
 }
 
 fn is_workflow_review_session(store: &Store, id: &str) -> bool {
@@ -285,7 +357,8 @@ fn create_draft(store: &Store, cwd: &str, model: &str, effort: &str, params: Opt
                 transport: super::chatgpt_desktop::DraftTransport) -> Result<Value, String> {
     if cwd.trim().is_empty() { return Err("缺少工作区路径".into()); }
     let profile = match &transport {
-        super::chatgpt_desktop::DraftTransport::Silent(binding) => binding.as_ref(),
+        super::chatgpt_desktop::DraftTransport::Silent(binding)
+        | super::chatgpt_desktop::DraftTransport::SilentWorkflowReview(binding) => binding.as_ref(),
         _ => None,
     };
     let options = validate_options(store, profile, model, effort, params)?;
@@ -361,6 +434,12 @@ struct WarmedFirstReply {
     _permit: WarmupPermit,
 }
 
+enum SubmitIntent {
+    Reply,
+    AfterCancel(String),
+    ResumeQuota(String),
+}
+
 enum Control {
     WarmFirstReply { account: super::chatgpt_models::AccountRevision, permit: WarmupPermit },
     Submit {
@@ -368,7 +447,7 @@ enum Control {
         images: Vec<Value>,
         dispatch: Option<WorkflowDispatch>,
         delivery: String,
-        after_user_message_id: Option<String>,
+        intent: SubmitIntent,
         lifecycle_revision: u64,
         reply: Sender<Result<Value, String>>,
     },
@@ -497,28 +576,42 @@ pub fn submit(store:&Store,wait:&WaitState,session:&str,text:String,images:Vec<V
     submit_with_delivery(store,wait,session,text,images,None)
 }
 pub fn submit_with_delivery(store:&Store,wait:&WaitState,session:&str,text:String,images:Vec<Value>,delivery:Option<&str>)->Result<Value,String>{
-    submit_intent(store, wait, session, text, images, delivery, None)
+    submit_intent(store, wait, session, text, images, delivery, SubmitIntent::Reply)
 }
 pub(crate) fn submit_after_cancel(
     store: &Store, wait: &WaitState, session: &str, text: String, images: Vec<Value>,
     delivery: &str, after_user_message_id: &str,
 ) -> Result<Value, String> {
-    submit_intent(store, wait, session, text, images, Some(delivery), Some(after_user_message_id))
+    submit_intent(store, wait, session, text, images, Some(delivery), SubmitIntent::AfterCancel(after_user_message_id.into()))
+}
+pub(super) fn submit_quota_resume(
+    store: &Store, wait: &WaitState, session: &str, text: &str, delivery: &str, pause_id: &str,
+) -> Result<Value, String> {
+    submit_intent(store, wait, session, text.into(), Vec::new(), Some(delivery), SubmitIntent::ResumeQuota(pause_id.into()))
 }
 fn submit_intent(
     store: &Store, wait: &WaitState, session: &str, text: String, images: Vec<Value>,
-    delivery: Option<&str>, after_user_message_id: Option<&str>,
+    delivery: Option<&str>, intent: SubmitIntent,
 ) -> Result<Value, String> {
     crate::workflows::runtime::guard_send(session)?;
     image_input(&images)?;
     if delivery.is_some_and(|id|id.is_empty()||id.len()>256||id.chars().any(char::is_control)){return Err("无效的投递标识".into());}
     let dispatch=crate::workflows::runtime::outgoing_dispatch();
+    let is_recovery_send = delivery.is_some_and(|id| id.starts_with("task-recovery-"));
+    if matches!(intent, SubmitIntent::Reply) && !is_recovery_send {
+        task_recovery::invalidate_timers(session);
+        let _ = store.mutate_sessions(|d| {
+            if let Some(row) = d.sessions.iter_mut().find(|s| s.id == session) {
+                task_recovery::on_new_user_message(row);
+            }
+        });
+    }
     let delivery=delivery.map(str::to_owned).or_else(||dispatch.as_ref().map(|stamp|format!("workflow:{}",stamp.id))).unwrap_or_else(||crate::store::gen_id(if crate::busy_auto::stamp_wanted(){"auto-native-"}else{"native-delivery-"}));
     let h=owner(store,wait,session)?;
     let lifecycle_revision = super::chatgpt_lifecycle::SendRevision::current()
         .unwrap_or_else(|| super::chatgpt_lifecycle::revision(store, session));
     call(&h, |reply| Control::Submit {
-        text, images, dispatch, delivery, after_user_message_id: after_user_message_id.map(str::to_owned),
+        text, images, dispatch, delivery, intent,
         lifecycle_revision, reply,
     })
 }
@@ -563,7 +656,9 @@ pub(super) fn stop_desktop_thread(thread:&str)->Result<Value,String>{
 }
 
 
-pub fn inspect_session_permissions(store:&Store,wait:&WaitState,session:&str)->Result<Value,String>{
+pub(crate) const DESKTOP_DISCONNECTED: &str = "请在 ChatGPT 桌面客户端打开原会话，连接后核对并继续";
+
+pub fn inspect_session_permissions(store:&Store,session:&str,goal_owner:Option<GoalOwner<'_>>)->Result<Value,String>{
     if let Some(h)=existing_owner(session)?{
         match call(&h,Control::ReadPermissions){
             Err(error) if error=="原生连接尚不可检查"=>{},
@@ -573,14 +668,36 @@ pub fn inspect_session_permissions(store:&Store,wait:&WaitState,session:&str)->R
     let row=store.read(|d|d.sessions.sessions.iter().find(|s|s.id==session).cloned()).ok_or("会话不存在")?;
     let thread=row.extra.get("chatgptThreadId").and_then(Value::as_str).ok_or("已有会话尚无确切线程ID")?;
     let binding = row.extra.get(ACCOUNT_BINDING);
-    if let Some(proof) = binding.is_none().then(|| inspect_desktop_thread(thread).ok()).flatten() {
+    let silent = is_silent(store, session);
+    let desktop = if binding.is_none() {
+        match inspect_desktop_thread(thread) {
+            Ok(proof) => Some(proof),
+            Err(_) if silent => None,
+            Err(error) if error.starts_with(writer_handoff::ENDPOINT_MISSING) => {
+                let cwd = row.workspace.as_deref().filter(|_| row.workspace_is_authoritative())
+                    .ok_or("请先确认原桌面会话的项目目录")?;
+                let command = desktop_owner_command(&native_node()?)
+                    .map_err(|_| DESKTOP_DISCONNECTED)?;
+                Some(inspect_owner(command, thread, json!({
+                    "threadId":thread, "cwd":cwd, "readOnly":true,
+                    "resumeOwner":goal_owner.and_then(|owner| owner.user_id.map(|user| json!({
+                        "userDigest":format!("{:x}", Sha256::digest(user.as_bytes())),
+                        "workspaceDigest":format!("{:x}", Sha256::digest(owner.account_id.as_bytes())),
+                    }))),
+                    "rolloutPath":row.extra.get("chatgptNativeRolloutPath"),
+                }))?)
+            }
+            Err(error) => return Err(format!("原桌面会话权限核对失败：{error}")),
+        }
+    } else { None };
+    if let Some(proof) = desktop {
         let settings=&proof["threadSettings"];
         return Ok(json!({"threadId":thread,"cwd":proof["cwd"],"active":proof["active"],"turnId":proof["turnId"],
             "modelOptions":{"model":settings["model"],"effort":settings["effort"],"serviceTier":settings["serviceTier"]},
             "permissions":{"activePermissionProfile":settings["activePermissionProfile"],
                 "sandbox":settings["sandboxPolicy"],"approvalPolicy":settings["approvalPolicy"]}}));
     }
-    if !is_silent(store,session){return Err("无法只读确认原桌面会话权限，请先确保客户端已连接".into());}
+    if !silent{return Err("请使用原绑定账号的静默连接核对会话权限".into());}
     let mut rpc = readonly_session_rpc(row.workspace.as_deref(), binding.map(|b|(store,b)))?;
     let account=super::chatgpt_errors::read_account(||readonly_request(&mut rpc,"account/read",json!({"refreshToken":false})))?;
     if super::chatgpt_auth::local_auth(&account).is_none(){return Err("ChatGPT未登录，请在官方客户端登录".into());}
@@ -662,8 +779,20 @@ pub fn inspect_desktop_thread(thread:&str)->Result<Value,String>{
     if super::chatgpt_desktop::thread_uuid(thread).as_deref()!=Some(thread){return Err("会话缺少确切线程标识".into());}
     let mut command=Command::new(super::chatgpt_desktop::native_node_exe()?);
     command.arg("-e").arg(include_str!("shared_owner.cjs"));
+    inspect_owner(command, thread, json!({"threadId":thread,"readOnly":true}))
+}
+
+fn desktop_owner_command(node: &Path) -> Result<Command, String> {
+    let endpoint = super::chatgpt_desktop::app_server_page_endpoint()?;
+    let mut command = Command::new(node);
+    command.arg("-e").arg(include_str!("desktop_owner.cjs")).arg(endpoint)
+        .arg(include_str!("../chatgpt_lifecycle_ui.js"));
+    Ok(command)
+}
+
+fn inspect_owner(mut command: Command, thread: &str, params: Value) -> Result<Value, String> {
     let mut rpc=Rpc::start(&mut command,Arc::new(AtomicBool::new(false)))?;
-    rpc.write(&json!({"id":1,"method":"linger/attach","params":{"threadId":thread,"readOnly":true}}))?;
+    rpc.write(&json!({"id":1,"method":"linger/attach","params":params}))?;
     let deadline=Instant::now()+RPC_TIMEOUT;
     loop{
         let remaining=deadline.checked_duration_since(Instant::now()).ok_or("原线程检查超时")?;
@@ -700,6 +829,16 @@ pub fn model_snapshot(store:&Store,session:&str)->Result<Value,String>{
     let catalog = catalog_for_binding(store, data.get(ACCOUNT_BINDING))?;
     Ok(model_snapshot_from(catalog,&data))
 }
+// Managed deliveries use the model frozen during inspection. Leave unapplied
+// picker preferences for the next user send, even after reconnecting.
+fn pending_model_options(fields: &serde_json::Map<String, Value>, managed: bool) -> Option<(String, String, String)> {
+    if managed || fields.get("chatgptPendingModelOptions") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let read = |key: &str| fields.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+    Some((read("preferredModel"), read("preferredEffort"), read("preferredServiceTier")))
+}
+
 fn resume_model_params(params: &mut Value, fields: &serde_json::Map<String, Value>, managed: bool) {
     let bound = fields.get("chatgptAutonomyModelOptions").filter(|v| managed && v.is_object());
     let option = |key: &str, preference: &str| {
@@ -930,6 +1069,9 @@ fn persist_pending_send(store: &Store, session_id: &str, delivery_id: &str, rece
     let mut previous = Vec::new();
     let saved = store.mutate_sessions(|data| -> Result<(), String> {
         let session = data.sessions.iter_mut().find(|row| row.id == session_id).ok_or("会话不存在")?;
+        if let Some(pause) = receipt["resumePauseId"].as_str() {
+            quota_resume::validate(session, pause)?;
+        }
         let mut ledger = session.extra.get("chatgptNativeDeliveries").filter(|value| !value.is_null())
             .cloned().unwrap_or_else(|| json!({}));
         ledger.as_object_mut().ok_or("静默投递记录格式异常")?.insert(delivery_id.into(), json!({
@@ -1033,9 +1175,9 @@ impl Actor {
                 self.last_used=Instant::now();
                 match control{
                     Control::WarmFirstReply { account, permit } => self.prepare_first_reply(account, permit),
-                    Control::Submit{text,images,dispatch,delivery,after_user_message_id,lifecycle_revision,reply}=>{
+                    Control::Submit{text,images,dispatch,delivery,intent,lifecycle_revision,reply}=>{
                         let _revision = super::chatgpt_lifecycle::SendRevision::enter(lifecycle_revision);
-                        let r=self.send_delivery(text,images,dispatch,delivery.clone(),after_user_message_id.as_deref());
+                        let r=self.send_delivery(text,images,dispatch,delivery.clone(),intent);
                         let accepted=r.as_ref().is_ok_and(|value|value==true);
                         if reply.send(r).is_ok() && accepted { let _=self.app.state::<Store>().mutate_sessions(|d|if let Some(s)=d.sessions.iter_mut().find(|s|s.id==self.session){
                             if let Some(entry)=s.extra.get_mut("chatgptNativeDeliveries").and_then(|v|v.get_mut(&delivery)){entry["callerAcknowledged"]=json!(true);}
@@ -1289,13 +1431,14 @@ impl Actor {
         self.shared_rpc=Some(rpc);
         let expected=store.read(|d|d.sessions.sessions.iter().find(|s|s.id==self.session).and_then(|s|s.extra.get("chatgptAutonomyPermissions")).cloned());
         let attached = match self.request("linger/attach",json!({"threadId":self.thread,"expectedPermissions":expected,"readOnly":read_only})) {
-            Err(error) if error.starts_with(writer_handoff::ENDPOINT_MISSING) && expected.is_none() => {
+            Err(error) if error.starts_with(writer_handoff::ENDPOINT_MISSING) => {
                 self.shared_rpc = None;
                 let (row, cwd) = self.session_workspace(store)?;
                 // Preserve the separate account-switch continuation when a settled quota
                 // receipt exists. The desktop can still be signed in to the old account.
                 if writer_handoff::quota_receipt(&row.extra).is_some()
-                    || row.extra.get("sessionAutonomyMode").and_then(Value::as_str) == Some("unattended") {
+                    || expected.as_ref() != row.extra.get("chatgptAutonomyPermissions")
+                    || (expected.is_none() && row.extra.get("sessionAutonomyMode").and_then(Value::as_str) == Some("unattended")) {
                     return Err(error);
                 }
                 self.connect_desktop_owner(node, &cwd, &row, read_only)?
@@ -1308,16 +1451,23 @@ impl Actor {
     }
 
     fn connect_desktop_owner(&mut self, node: &Path, cwd: &Path, row: &Session, read_only: bool) -> Result<Value, String> {
-        let endpoint = super::chatgpt_desktop::app_server_page_endpoint()?;
-        let mut command = Command::new(node);
-        command.arg("-e").arg(include_str!("desktop_owner.cjs")).arg(endpoint)
-            .arg(include_str!("../chatgpt_lifecycle_ui.js"));
+        let expected = row.extra.get("chatgptAutonomyPermissions");
+        let account = self.rpc.as_ref().and_then(|rpc| rpc.account.clone());
+        if let Some(permissions) = expected {
+            if account.is_none() || !permissions["sandbox"].is_object() || permissions["approvalPolicy"].is_null()
+                || !row.extra.get("chatgptAutonomyModelOptions").is_some_and(|v| v["model"].is_string())
+            {
+                return Err("无法确认托管账号、权限或模型，未连接桌面线程".into());
+            }
+        }
+        let mut command = desktop_owner_command(node)?;
         let mut rpc = Rpc::start(&mut command, self.cancel.clone())?;
         rpc.sequence = 1_000_000_000;
         self.shared_rpc = Some(rpc);
-        let account = self.rpc.as_ref().and_then(|rpc| rpc.account.as_ref());
+
         self.request("linger/attach", json!({
             "threadId": self.thread, "cwd": cwd, "account": account, "readOnly": read_only,
+            "expectedPermissions": expected, "expectedModel": row.extra.get("chatgptAutonomyModelOptions"),
             "rolloutPath": row.extra.get("chatgptNativeRolloutPath"),
         }))
     }
@@ -1441,6 +1591,8 @@ impl Actor {
         let durable = crate::session_autonomy::macos_writer::available() || _row.extra.contains_key("chatgptAutonomyPermissions");
         #[cfg(windows)]
         let durable = true;
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let durable = false;
         #[cfg(target_os="macos")]
         if let Some(scope)=_row.extra.get("chatgptNativeOwnedJobName").and_then(Value::as_str){
             // Legacy owners have no reconnectable descriptor. Do not start a
@@ -1450,32 +1602,26 @@ impl Actor {
             }
         }
         fs::create_dir_all(runtime_dir).map_err(|e|e.to_string())?;
-        let bundled=include_str!("../../../resources/mcp/linger_mcp_bridge.js");
-        let script=runtime_dir.join(format!("linger-{:x}.js",Sha256::digest(bundled.as_bytes())));
-        immutable_script(&script,bundled.as_bytes())?;
-        let portfile = crate::bridge::private_port_file(self.app.state::<Store>().dir());
-        if crate::bridge::read_port_file(&portfile) != Some(port) {
-            return Err("当前 Linger 实例的 MCP 端口文件不可用".into());
-        }
         let mut command=Command::new(exe);command.args(["app-server","--listen","stdio://"]).current_dir(cwd);
         for (key,_) in std::env::vars_os(){let upper=key.to_string_lossy().to_ascii_uppercase();if (upper.starts_with("CODEX_") && upper!="CODEX_HOME") || upper.starts_with("OPENAI_") || upper.starts_with("CHATGPT_"){command.env_remove(key);}}
         command.env_remove("CODEX_API_KEY").env_remove("INTERNAL_ORIGINATOR_OVERRIDE").env("LINGER_BIND_ID",&self.session).env("LINGER_CLIENT_ENGINE","chatgpt");
         if let Some(binding) = self.account_binding.as_ref() {
             crate::client_accounts::configure_command(&self.app.state::<Store>(), binding, &mut command)?;
         }
-        let overrides=[
-            format!("mcp_servers.linger.enabled={}", !self.workflow_review),
-            format!("mcp_servers.linger.command={}",toml_string(&node.to_string_lossy())),
-            format!("mcp_servers.linger.args=[{}]",toml_string(&script.to_string_lossy())),
-            format!("mcp_servers.linger.env.LINGER_BIND_ID={}",toml_string(&self.session)),
-            "mcp_servers.linger.env.LINGER_CLIENT_ENGINE=\"chatgpt\"".into(),
-            format!("mcp_servers.linger.env.LINGER_BRIDGE_PORT_FILE={}",toml_string(&portfile.to_string_lossy())),
-            format!("mcp_servers.linger.env.WORKSPACE_FOLDER_PATHS={}",toml_string(&cwd.to_string_lossy())),
-        ];
-        for option in overrides{command.args(["-c",&option]);}
+        let bundled = include_str!("../../../resources/mcp/linger_mcp_bridge.js");
+        let script = runtime_dir.join(format!("linger-{:x}.js", Sha256::digest(bundled.as_bytes())));
+        let portfile = crate::bridge::private_port_file(self.app.state::<Store>().dir());
+        if !self.workflow_review {
+            immutable_script(&script, bundled.as_bytes())?;
+            if crate::bridge::read_port_file(&portfile) != Some(port) {
+                return Err("当前 Linger 实例的 MCP 端口文件不可用".into());
+            }
+        }
+        for option in native_mcp_overrides(self.workflow_review, durable, node, &script, &self.session, &portfile, cwd) {
+            command.args(["-c", &option]);
+        }
         #[cfg(any(windows, target_os = "macos"))]
         let initialized = if durable {
-            command.args(["-c", r#"mcp_servers.linger.env.LINGER_RECONNECT_GIVE_UP_MS="0""#]);
             let owner = durable::connect(runtime_dir, &self.session, cwd, node, &command, self.account_binding.as_ref())?;
             self.metadata("chatgptNativeOwnedJobName",json!(owner.process.job_name()))?;
             let mut rpc = Rpc::from_process(owner.process,self.cancel.clone())?;
@@ -1634,8 +1780,9 @@ impl Actor {
         let mut params=json!({"cwd":cwd.to_string_lossy(),"modelProvider":"openai","approvalPolicy":"never"});
         let preserved=row.extra.get("chatgptAutonomyPermissions").filter(|v|v.is_object()).cloned();
         if self.workflow_review {
-            let effective = self.request("config/read", json!({"includeLayers":false,"cwd":cwd.to_string_lossy()}))?;
-            params["config"] = workflow_review_config(&effective)?;
+            params["config"] = self.request("config/read", json!({"includeLayers":false,"cwd":cwd.to_string_lossy()}))
+                .and_then(|effective| workflow_review_config(&effective))
+                .map_err(|error| format!("[review_config] {error}"))?;
             params["permissions"] = json!(":read-only");
             params["developerInstructions"] = json!(review_evidence::REVIEW_INSTRUCTIONS);
         } else {
@@ -1821,11 +1968,18 @@ impl Actor {
     }
     fn send_delivery(
         &mut self, text: String, images: Vec<Value>, workflow: Option<WorkflowDispatch>,
-        delivery: String, after_user_message_id: Option<&str>,
+        delivery: String, intent: SubmitIntent,
     ) -> Result<Value, String> {
         let app = self.app.clone();
         let store = app.state::<Store>();
         let _activity = store.reserve_reply(&self.session, None)?;
+        let quota_pause = match &intent {
+            SubmitIntent::ResumeQuota(pause) => {
+                self.validate_quota_pause(&store, pause)?;
+                Some(pause.as_str())
+            }
+            _ => None,
+        };
         crate::session_autonomy_runtime::guard_delivery(&self.session,&delivery,&text)?;
         let _autonomy_dispatch=crate::session_autonomy_runtime::InternalGuard::enter();
         let fingerprint=format!("{:x}",Sha256::digest(serde_json::to_vec(&json!({"text":text,"images":images})).map_err(|_|"无法编码提问")?));
@@ -1842,8 +1996,20 @@ impl Actor {
         }
         let managed = delivery.starts_with("autonomy:");
         let dispatch = workflow.as_ref().map(|stamp| stamp.id.as_str());
-        self.ensure_ready_for_goal(managed, None, dispatch, !managed && dispatch.is_none())
-            .map_err(|error|if previously_unknown{format!("{UNCERTAIN}：{error}")}else{error})?;
+        if let Err(error) = self.ensure_ready_for_goal(managed, None, dispatch, !managed && dispatch.is_none() && quota_pause.is_none()) {
+            // Only the actor knows this error preceded the delivery ledger and turn/start.
+            // A previous ambiguous attempt or a lost actor reply must remain uncertain.
+            if previously_unknown { return Err(format!("{UNCERTAIN}：{error}")); }
+            if let Some(id) = dispatch.filter(|_| self.workflow_review) {
+                if let Some(rejection) = review_config_rejection(id, &error) {
+                    return Ok(rejection);
+                }
+            }
+            return Err(error);
+        }
+        if let Some(pause) = quota_pause {
+            self.validate_quota_pause(&store, pause)?;
+        }
         if let Some(dispatch_id) = dispatch {
             if let Some(expected) = crate::workflows::runtime::execution_workspace(&self.app, &self.session, dispatch_id)? {
                 let live = self.request("thread/read", json!({"threadId":self.thread,"includeTurns":false}))?;
@@ -1867,7 +2033,7 @@ impl Actor {
             }
         }
         let mut prepared_input = None;
-        if let Some(user_message_id) = after_user_message_id {
+        if let SubmitIntent::AfterCancel(user_message_id) = &intent {
             prepared_input = Some(turn_input(&text, &images)?);
             if !self.prepare_queued_reply_after_cancel(&store, user_message_id) {
                 return Ok(json!(false));
@@ -1875,9 +2041,7 @@ impl Actor {
         }
         let app=self.app.clone();let store=app.state::<Store>();
         let pending_options=store.read(|d|d.sessions.sessions.iter().find(|s|s.id==self.session)
-            .filter(|s|s.extra.get("chatgptPendingModelOptions")==Some(&json!(true)))
-            .map(|s|{let read=|key|s.extra.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
-                (read("preferredModel"),read("preferredEffort"),read("preferredServiceTier"))}));
+            .and_then(|s| pending_model_options(&s.extra, managed)));
         // A queued send must not cancel another client's running turn merely
         // to apply its saved preferences. An explicit model action still uses
         // the existing exact-turn stop path.
@@ -1894,8 +2058,12 @@ impl Actor {
             self.wait.drop_parked_waits(&self.session);
         }
         if self.wait.only_parked_waits(&self.session){return Ok(json!(false));}
+        if let Some(pause) = quota_pause {
+            self.check_quota_resume(&store, pause)?;
+        }
         let waits=self.wait.pending_request_ids(&self.session);
         if !waits.is_empty(){
+            if quota_pause.is_some() { return Ok(json!(false)); }
             if self.workflow_review { return Err("只读评审会话意外出现工具等待，请新建专用会话".into()); }
             super::chatgpt_lifecycle::guard_send(&store, &self.wait, &self.session)?;
             self.record_shared_writer_boundary(&delivery)?;
@@ -1936,9 +2104,11 @@ impl Actor {
         // account/permission/owner probe has never reached turn/start.
         if delivery.starts_with("autonomy:"){self.autonomy_probe()?;crate::session_autonomy_runtime::guard_delivery(&self.session,&delivery,&text)?;}
         self.record_shared_writer_boundary(&delivery)?;
+        let paused_receipt = quota_pause.and(receipt);
         let id=crate::store::gen_id("native-user-");let at=crate::store::now_ms();
         let anchor=store.read(|d|d.sessions.sessions.iter().find(|s|s.id==self.session).and_then(|s|s.messages.last()).map(|m|m.id.clone()));
         let mut receipt=json!({"clientUserMessageId":id,"deliveryId":delivery,"deliveryFingerprint":fingerprint,"callerAcknowledged":false,"status":"sending","text":text,"images":images,"at":at,"workflowDispatchId":dispatch,"afterMessageId":anchor});
+        if let Some(pause) = quota_pause { receipt["resumePauseId"] = json!(pause); }
         if let Some(stamp) = workflow.as_ref() {
             stamp.stamp(receipt.as_object_mut().expect("native send receipt is an object"));
         }
@@ -1956,6 +2126,23 @@ impl Actor {
             Ok(value)=>value,
             Err(error)=>{
                 let rejected=self.last_rpc_rejected;
+                if let Some(failed) = paused_receipt.filter(|_| rejected) {
+                    // No new turn exists. Keep the exact failure available for
+                    // another explicit click, even after a client restart.
+                    self.pending_send = None;
+                    self.pre_ack.clear();
+                    store.mutate_sessions(|data| {
+                        if let Some(s) = data.sessions.iter_mut().find(|s| s.id == self.session) {
+                            if s.extra.get("chatgptNativeReceipt") != Some(&receipt) { return; }
+                            s.extra.insert("chatgptNativeReceipt".into(), failed);
+                            s.extra.insert("chatgptNativeState".into(), json!("failed"));
+                            if let Some(ledger) = s.extra.get_mut("chatgptNativeDeliveries").and_then(Value::as_object_mut) {
+                                ledger.remove(&delivery);
+                            }
+                        }
+                    })?;
+                    return if error.starts_with("[native_busy]") { Ok(json!(false)) } else { Err(error) };
+                }
                 let mut pending=receipt;pending["status"]=json!(if rejected{"rejected"}else{"unknown"});
                 self.metadata("chatgptNativeReceipt",pending)?;
                 if rejected{self.record_delivery(&delivery,None)?;self.pending_send=None;self.pre_ack.clear();self.state("idle");return if error.starts_with("[native_busy]"){Ok(json!(false))}else{Err(error)};}
@@ -2325,15 +2512,36 @@ impl Actor {
         let Some(turn)=self.turn.take()else{return;};
         *self.busy.lock().unwrap()=false;
         let app=self.app.clone();let store=app.state::<Store>();
+        // Some terminal frames omit the detail already sent in a non-retrying
+        // error event. Only reuse the receipt for this exact turn.
+        let error = error.filter(|value| !value.is_null());
+        let recorded = if status == "failed" && error.is_none() {
+            store.read(|d| d.sessions.sessions.iter().find(|s| s.id == self.session)
+                .and_then(|s| s.extra.get("chatgptNativeReceipt"))
+                .filter(|r| r["turnId"] == turn).and_then(|r| r.get("error")).cloned())
+        } else { None };
+        let error = error.or(recorded.as_ref());
         let quota_failure = status == "failed" && self.shared_rpc.is_none() && error.is_some_and(writer_handoff::quota_failure);
         let quota_account = if quota_failure {
             self.rpc.as_ref().and_then(|rpc| rpc.account.as_ref())
         } else { None };
+        let quota_account_label = if quota_failure {
+            self.account_binding
+                .as_ref()
+                .and_then(|b| b["id"].as_str())
+                .and_then(|id| crate::client_accounts::profile_label_by_id(&store, id))
+                .filter(|s| !s.trim().is_empty())
+        } else { None };
         if status=="failed"{
-            let detail=error.and_then(|e|e["message"].as_str()).unwrap_or("静默模型请求失败");
-            let _=store.op_settle_turn_assistant(&self.session,format!("⚠️ 本轮已结束：{}。未自动重发。",detail.chars().take(500).collect::<String>()));
+            // An accepted continuation can hit the very same limit again.
+            // Allow an identical warning only for the matching native turn.
+            let _ = store.op_settle_turn_assistant_if(&self.session, quota_resume::failure_notice_for_account(error, quota_account_label.as_deref()),
+                quota_failure, |messages| !quota_failure || messages.iter().rev().find(|m| m.role == "user")
+                    .is_some_and(|m| m.extra.get("chatgptNativeTurnId").and_then(Value::as_str) == Some(&turn)
+                        && m.extra.get("chatgptNativeThreadId").and_then(Value::as_str) == Some(&self.thread)));
         }
         let limit = store.read(|d| d.settings.max_messages as usize);
+        let has_queued = crate::platforms::chatgpt_desktop::has_queued_phone_replies(&self.session);
         let settled = store.mutate_sessions(|d| {
             let s = d.sessions.iter_mut().find(|s|s.id==self.session)?;
             if status=="completed" {
@@ -2349,26 +2557,62 @@ impl Actor {
                 r["finishedAt"] = json!(crate::store::now_ms());
                 if let Some(error) = error.filter(|v| !v.is_null()) { r["error"] = error.clone(); }
                 if let Some(account) = quota_account { r["quotaAccount"] = json!(account); }
+                if let Some(label) = quota_account_label.as_deref() { r["quotaAccountLabel"] = json!(label); }
+                if self.stopping && (status == "interrupted" || quota_failure) {
+                    r["stopRequested"] = json!(true);
+                }
                 if status == "interrupted" {
-                    if self.stopping { r["stopRequested"] = json!(true); }
                     append_interruption_notice(s, limit);
                 }
             }
             s.extra.insert("chatgptNativeState".into(),json!(status));
-            if quota_failure { bound_quota_event(s, &turn) } else { None }
+            let mut enrolled_recovery = None;
+            if status == "failed" && self.dispatch.is_none() && !self.stopping {
+                quota_resume::mark_fresh(s, self.account_binding.as_ref());
+                if quota_failure && self.shared_rpc.is_none() && self.pending.is_empty() {
+                    enrolled_recovery = task_recovery::enroll_on_quota_failure(store.dir(), s, has_queued);
+                }
+            }
+            let quota_event = if quota_failure && self.dispatch.is_none() && !s.messages.iter().rev().find(|m| m.role == "user")
+                .is_some_and(|m| m.extra.contains_key("workflowDispatchId")) {
+                bound_quota_event(s, &turn)
+            } else { None };
+            Some((enrolled_recovery, quota_event))
         });
-        if let Ok(Some(event)) = settled {
-            let handle = app.clone();
-            let _ = std::thread::Builder::new().name("codex-account-quota".into()).spawn(move || {
-                // A confirmed exhaustion can affect subsequent drafts. This worker owns no
-                // actor, turn, history or pending send and cannot resend the failed request.
-                let _ = crate::client_accounts::exhausted(&handle.state::<Store>(), &event);
-                crate::bridge::request_state_push();
-            });
+        if status == "completed" {
+            task_recovery::on_target_turn_completed(&store, &self.session);
         }
         self.pending.clear();self.wait.end_replying(&self.session);publish_observed(&self.session,Value::Null,false,self.shared_busy,self.shared_since,None);
+        if let Ok(Some((enrolled_recovery, quota_event))) = settled {
+            if let Some((sid, pid)) = enrolled_recovery {
+                // Enrolled task recovery handles a single coordinated probe round
+                // (including optional new-session default update when `automatic` is ON).
+                task_recovery::schedule_check(app.clone(), sid, pid, 0);
+            } else if let Some(event) = quota_event {
+                let handle = app.clone();
+                let _ = std::thread::Builder::new().name("codex-account-quota".into()).spawn(move || {
+                    // A confirmed exhaustion can affect subsequent drafts. This worker owns no
+                    // actor, turn, history or pending send and cannot resend the failed request.
+                    let _ = crate::client_accounts::exhausted(&handle.state::<Store>(), &event);
+                    crate::bridge::request_state_push();
+                });
+            }
+        }
+        let workflow_quota = status == "failed" && error.is_some_and(writer_handoff::quota_failure);
+        let failure = workflow_quota.then(|| {
+            crate::workflows::adapter::DeliveryFailure::QuotaExhausted {
+                account_id: None,
+                reason: "usage_limit_exceeded".into(),
+                reset_at_ms: None,
+            }
+        });
         let kind=if status=="completed"{crate::workflows::adapter::EvidenceKind::NativeTurnSettled}else if status=="failed"{crate::workflows::adapter::EvidenceKind::TransportFailed}else{crate::workflows::adapter::EvidenceKind::Disconnected};
-        crate::workflows::runtime::native_turn(&self.session,self.dispatch.as_deref(),kind,&self.text);
+        let wf_body = if status == "failed" && self.text.trim().is_empty() {
+            error.and_then(|e| e["message"].as_str()).unwrap_or(&self.text)
+        } else {
+            &self.text
+        };
+        crate::workflows::runtime::native_turn_with_failure(&self.session,self.dispatch.as_deref(),kind,wf_body,failure);
         crate::platforms::chatgpt_desktop::dispatch_queued_phone_replies();
     }
     fn unresolved_receipt(&self)->bool{
@@ -2490,6 +2734,7 @@ impl Actor {
             "item/started"|"item/completed" if p["item"]["type"]=="fileChange"=>self.file_change(p,false),
             "item/fileChange/patchUpdated"=>self.file_change(p,true),
             "item/started"|"item/agentMessage/delta" if self.turn.is_some() && p["turnId"].as_str()==self.turn.as_deref()=>{
+                task_recovery::on_target_turn_started(&self.app.state::<Store>(), &self.session);
                 if method=="item/agentMessage/delta"{if let Some(id)=p["itemId"].as_str(){self.last_agent_item=Some(id.into());}}
                 if let Some(text)=self.final_stream.record(method,p){self.text=text;self.text_dirty=true;self.save_text(false);}
             },
@@ -2754,12 +2999,61 @@ fn rpc_result(value:Value)->Result<Value,String>{
     Ok(value["result"].clone())
 }
 fn toml_string(value:&str)->String{serde_json::to_string(value).unwrap()}
+fn native_mcp_overrides(
+    workflow_review: bool,
+    durable: bool,
+    node: &Path,
+    script: &Path,
+    session: &str,
+    portfile: &Path,
+    cwd: &Path,
+) -> Vec<String> {
+    if workflow_review {
+        return Vec::new();
+    }
+    let mut overrides = vec![
+        "mcp_servers.linger.enabled=true".to_string(),
+        format!("mcp_servers.linger.command={}", toml_string(&node.to_string_lossy())),
+        format!("mcp_servers.linger.args=[{}]", toml_string(&script.to_string_lossy())),
+        format!("mcp_servers.linger.env.LINGER_BIND_ID={}", toml_string(session)),
+        "mcp_servers.linger.env.LINGER_CLIENT_ENGINE=\"chatgpt\"".into(),
+        format!("mcp_servers.linger.env.LINGER_BRIDGE_PORT_FILE={}", toml_string(&portfile.to_string_lossy())),
+        format!("mcp_servers.linger.env.WORKSPACE_FOLDER_PATHS={}", toml_string(&cwd.to_string_lossy())),
+    ];
+    if durable {
+        overrides.push(r#"mcp_servers.linger.env.LINGER_RECONNECT_GIVE_UP_MS="0""#.into());
+    }
+    overrides
+}
+fn review_config_rejection(dispatch: &str, error: &str) -> Option<Value> {
+    if delivery_unknown(error) || !(error.starts_with("[review_config] ") || error.starts_with("failed to load configuration:")) {
+        return None;
+    }
+    Some(json!({"deliveryRejected":true, "dispatchId":dispatch,
+        "error":format!("review_config_not_sent:{error}")}))
+}
+
 fn workflow_review_config(effective: &Value) -> Result<Value, String> {
     let config = effective["config"].as_object().ok_or("静默引擎没有返回评审工具配置")?;
     let mut servers = serde_json::Map::new();
-    if let Some(configured) = config.get("mcp_servers") {
-        for name in configured.as_object().ok_or("无法确认评审会话的工具配置")?.keys() {
-            servers.insert(name.clone(), json!({"enabled":false}));
+    if let Some(configured) = config.get("mcp_servers").filter(|v| !v.is_null()) {
+        for (name, entry) in configured.as_object().ok_or("无法确认评审会话的工具配置")? {
+            let entry = entry.as_object().ok_or("无法确认评审会话的工具配置")?;
+            let mut disabled = serde_json::Map::new();
+            // Per-thread `config.mcp_servers` replaces CLI `-c mcp_servers.*` overrides
+            // before merging with config.toml. Keep the transport key so servers defined
+            // only via CLI overrides still deserialize as valid disabled MCP entries.
+            let transport = match (entry.get("command"), entry.get("url")) {
+                (Some(Value::String(cmd)), None | Some(Value::Null)) if !cmd.trim().is_empty() => "command",
+                (None | Some(Value::Null), Some(Value::String(url))) if !url.trim().is_empty() => "url",
+                _ => return Err(format!("MCP 服务 {name} 缺少有效且唯一的连接方式")),
+            };
+            disabled.insert(transport.into(), entry[transport].clone());
+            if entry.get("required").and_then(Value::as_bool) == Some(true) {
+                disabled.insert("required".into(), json!(false));
+            }
+            disabled.insert("enabled".into(), json!(false));
+            servers.insert(name.clone(), Value::Object(disabled));
         }
     }
     Ok(json!({

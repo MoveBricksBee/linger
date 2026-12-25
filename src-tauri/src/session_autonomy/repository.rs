@@ -15,7 +15,7 @@ pub struct Repository {
 fn sql(e: rusqlite::Error) -> String {
     format!("autonomy_storage: {e}")
 }
-fn encode<T: Serialize>(v: &T) -> Result<String> {
+fn encode<T: Serialize + ?Sized>(v: &T) -> Result<String> {
     serde_json::to_string(v).map_err(|e| e.to_string())
 }
 fn decode<T: DeserializeOwned>(v: String) -> Result<T> {
@@ -261,6 +261,48 @@ impl Repository {
             }
             Self::acquire_in(tx, &goal.id, token, goal.generation, resources, |_, _| Ok("autonomy_resource_busy"))
         }).map(|_| ())
+    }
+
+    /// Returns true if an active `git_delivery` operation holds a directory barrier overlapping `workspace`.
+    pub(crate) fn has_git_operation_on(&mut self, workspace: &Path) -> Result<bool> {
+        let target = Resource::directory(workspace)?;
+        let mut stmt = self
+            .db
+            .prepare("SELECT owner,body FROM claims WHERE owner LIKE 'git:%'")
+            .map_err(sql)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(sql)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(sql)?;
+        for (_, body) in rows {
+            let held: Vec<Resource> = decode(body)?;
+            if held.iter().any(|item| item.overlaps(&target)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Returns claims overlapping `resources` that do not belong to `owner`.
+    pub(crate) fn blocking_owners(&mut self, owner: &str, resources: &[Resource]) -> Result<Vec<String>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT owner,body FROM claims WHERE owner!=?1 ORDER BY owner")
+            .map_err(sql)?;
+        let rows = stmt
+            .query_map([owner], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(sql)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(sql)?;
+        let mut blockers = Vec::new();
+        for (other, body) in rows {
+            let held: Vec<Resource> = decode(body)?;
+            if held.iter().any(|a| resources.iter().any(|b| a.overlaps(b))) {
+                blockers.push(other);
+            }
+        }
+        Ok(blockers)
     }
 
     pub(crate) fn acquire_workflow_writer(&mut self) -> Result<bool> {
@@ -593,8 +635,36 @@ impl Repository {
         expected: u64,
         action: ControlAction,
     ) -> Result<Goal> {
+        self.control_once_with_images(operation, id, expected, action, &[])
+    }
+    pub fn control_once_with_images(
+        &mut self,
+        operation: &str,
+        id: &str,
+        expected: u64,
+        action: ControlAction,
+        images: &[GoalImage],
+    ) -> Result<Goal> {
         valid(operation)?;
-        let hash = fingerprint(&encode(&("control", id, expected, &action))?);
+        if !images.is_empty()
+            && !matches!(
+                action,
+                ControlAction::Amend { .. } | ControlAction::ReturnForRepair { .. }
+            )
+        {
+            return Err("autonomy_images_not_supported_for_action".into());
+        }
+        validate_goal_images(images)?;
+        let hash = if images.is_empty() {
+            fingerprint(&encode(&("control", id, expected, &action))?)
+        } else {
+            fingerprint(&encode(&("control", id, expected, &action, images))?)
+        };
+        let image_source = match &action {
+            ControlAction::Amend { .. } => "amend",
+            ControlAction::ReturnForRepair { .. } => "repair",
+            _ => "",
+        };
         self.transaction(|tx|{
             let old:Option<(String,String)>=tx.query_row("SELECT fingerprint,result FROM operations WHERE id=?1",[operation],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql)?;
             if let Some((prior,body))=old {
@@ -751,6 +821,34 @@ impl Repository {
                 if !execution.repair_reason.is_empty(){execution.message="检查发现问题，正在修复".into();}
             }
             if raising && execution.stop_requested {execution.pause_after_quiesce=true;}
+            if !images.is_empty() {
+                let key = format!("goal-images/{id}");
+                let existing: Vec<GoalImage> = tx
+                    .query_row("SELECT body FROM globals WHERE key=?1", [&key], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()
+                    .map_err(sql)?
+                    .map(decode)
+                    .transpose()?
+                    .unwrap_or_default();
+                let mut attached = Vec::with_capacity(images.len());
+                for image in images {
+                    let mut stamped = image.clone();
+                    stamped.requirement_revision = g.requirement_revision;
+                    stamped.source = image_source.into();
+                    attached.push(stamped);
+                }
+                let mut merged = existing;
+                merged.extend(attached.iter().cloned());
+                validate_goal_images(&merged)?;
+                tx.execute(
+                    "INSERT INTO globals(key,body) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET body=excluded.body",
+                    params![key, encode(&merged)?],
+                )
+                .map_err(sql)?;
+                event(tx, id, "images_attached", &encode(&attached)?)?;
+            }
             tx.execute("INSERT INTO runtime VALUES(?1,?2) ON CONFLICT(goal) DO UPDATE SET body=excluded.body",params![id,encode(&execution)?]).map_err(sql)?;
             put(tx,&g)?;
             tx.execute("INSERT INTO operations VALUES(?1,?2,?3)",params![operation,hash,encode(&g)?]).map_err(sql)?;
@@ -1065,11 +1163,26 @@ impl Repository {
         registration_candidate(&self.db, operation, owner, session, requirement, previous, hash)
     }
 
+    pub fn goal_images(&self, goal_id: &str) -> Result<Vec<GoalImage>> {
+        self.global(&format!("goal-images/{goal_id}"))?
+            .map(|value| serde_json::from_value(value).map_err(|_| "autonomy_invalid_record".into()))
+            .transpose()
+            .map(|v| v.unwrap_or_default())
+    }
+
     pub fn register(
         &mut self, operation: &str, goal: &Goal, binding: &Binding,
         previous: Option<&str>, hash: &str,
     ) -> Result<Goal> {
+        self.register_with_images(operation, goal, binding, previous, hash, &[])
+    }
+
+    pub fn register_with_images(
+        &mut self, operation: &str, goal: &Goal, binding: &Binding,
+        previous: Option<&str>, hash: &str, images: &[GoalImage],
+    ) -> Result<Goal> {
         binding.validate()?;
+        validate_goal_images(images)?;
         self.transaction(|tx| {
             let found = registration_candidate(tx, operation, goal.owner(), &binding.session_id,
                 &goal.requirement, previous, hash)?;
@@ -1083,6 +1196,15 @@ impl Repository {
                 active.control_revision = 1;
                 active.generation = 1;
                 insert_enrolled(tx, &active, binding)?;
+                if !images.is_empty() {
+                    let key = format!("goal-images/{}", active.id);
+                    tx.execute(
+                        "INSERT INTO globals(key,body) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET body=excluded.body",
+                        params![key, encode(images)?],
+                    )
+                    .map_err(sql)?;
+                    event(tx, &active.id, "images_attached", &encode(images)?)?;
+                }
                 active
             };
             tx.execute("INSERT INTO operations VALUES(?1,?2,?3) ON CONFLICT(id) DO NOTHING",
@@ -1494,6 +1616,9 @@ impl Repository {
             let state = self.runtime(&goal.id)?;
             if state.queue_ticket == 0
                 || state.queue_generation != goal.generation
+                || state.wait_for_manual_turn
+                || state.manual_takeover
+                || state.stop_requested
                 || self
                     .claim_token(&goal.id)?
                     .is_none_or(|(_, generation)| generation != goal.generation)

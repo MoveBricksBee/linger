@@ -312,6 +312,7 @@ fn event(r: &WorkflowRun, verdict: Option<Verdict>, snapshot: Option<&str>) -> C
         code_diff: None,
         verification: None,
         review_page_interrupted: false,
+        failure: None,
     }
 }
 fn finish(
@@ -359,6 +360,7 @@ fn model_options_round_trip_without_requiring_changes_to_saved_templates() {
 
     let target = &mut stored["steps"][0]["target"];
     target["engine"] = serde_json::json!("antigravity");
+    target["transport"] = serde_json::Value::Null;
     let unsupported: WorkflowDefinition = serde_json::from_value(stored.clone()).unwrap();
     assert_eq!(unsupported.validate_template().unwrap_err(), "invalid_workflow_model_options:plan");
     stored["steps"][0]["target"] = old;
@@ -717,6 +719,103 @@ fn positively_unsent_reconciliation_pauses_before_resending() {
     let r = engine::reconcile(&repo, &r.id, r.revision, &f, NOW + 5).unwrap();
     assert_eq!(r.status, RunStatus::Paused);
     assert_eq!(r.active_attempt().unwrap().outbox, OutboxStatus::Pending);
+}
+
+#[test]
+fn legacy_review_config_failure_reconciles_only_an_unsent_draft_and_preserves_the_snapshot() {
+    use serde_json::json;
+
+    let profile = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::load(profile.path().to_path_buf());
+    let repo = Repository::memory();
+    let f = Fake::default();
+    let mut d = definition(true);
+    d.steps[2].target.engine = "chatgpt".into();
+    d.steps[2].target.transport = Some("silent".into());
+    let plan = send(&repo, &start_definition(&repo, d), &f);
+    let execution = send(&repo, &finish(&repo, &plan, None, None), &f);
+    let mut result = event(&execution, None, Some("original-snapshot"));
+    result.code_diff = Some(format!("diff --git a/file b/file\n{}", "+line\n".repeat(15_000)));
+    let review = engine::observe(&repo, &execution.id, &result, execution.updated_at + 1).unwrap();
+    let reason = "failed to load configuration: invalid transport\nin `mcp_servers.linger`\n";
+    *f.receipt.borrow_mut() = Some(DeliveryReceipt::Unknown { reason: reason.into() });
+    let run = send(&repo, &review, &f);
+    assert_eq!(repo.recover(NOW + 12).unwrap(), 0);
+    let a = run.active_attempt().unwrap();
+    assert!(a.review_evidence.is_some());
+    let draft = json!({
+        "id":a.session_id,"title":"Review","platform":"chatgpt","pageThreadId":"","draft":true,
+        "workflowStepSeed":true,"chatgptWorkflowReview":true,"chatgptTransport":"silent",
+        "chatgptNativeState":"idle","chatgptNativeOwnedJobName":"old-process","messages":[]
+    });
+    let install = |value| store.mutate_sessions(|data| {
+        data.sessions = vec![serde_json::from_value(value).unwrap()];
+    }).unwrap();
+    let confirmed = |r: &WorkflowRun| runtime::legacy_review_config_not_sent(&repo, &store, r, r.active_attempt().unwrap());
+    assert!(!confirmed(&run));
+    for (key, value) in [
+        ("chatgptNativeReceipt", json!({"status":"sending"})),
+        ("chatgptNativeDeliveries", json!({"other":{"status":"accepted"}})),
+        ("chatgptNativeDeliveries", json!(null)), ("chatgptThreadId", json!("thread")),
+        ("pageThreadId", json!("existing")), ("chatgptReviewEvidenceThreadId", json!("old")),
+        ("chatgptNativeTurnId", json!("turn")), ("chatgptNativeState", json!("running")),
+        ("chatgptTransport", json!("desktop")), ("chatgptNativeConnection", json!("sharedOwner")),
+        ("draft", json!(false)), ("workflowStepSeed", json!(false)), ("chatgptWorkflowReview", json!(false)),
+    ] {
+        let mut changed = draft.clone();
+        changed[key] = value;
+        install(changed);
+        assert!(!confirmed(&run), "{key}");
+    }
+    install(draft.clone());
+    store.op_append_message(&a.session_id, "user".into(), "previous".into(), true).unwrap();
+    assert!(!confirmed(&run));
+    install(draft);
+    for other in ["socket closed", "failed to load configuration: invalid transport in `mcp_servers.other`",
+        "[delivery_unknown] failed to load configuration: invalid transport in `mcp_servers.linger`"] {
+        let mut changed = run.clone();
+        changed.reason = Some(other.into());
+        assert!(!confirmed(&changed));
+    }
+    let mut changed = run.clone();
+    changed.attempts.last_mut().unwrap().dispatch_id = "different".into();
+    assert!(!confirmed(&changed));
+    let mut changed = run.clone();
+    changed.sessions.clear();
+    assert!(!confirmed(&changed));
+    let mut changed = run.clone();
+    changed.attempts.last_mut().unwrap().turn_id = Some("already-sent".into());
+    assert!(!confirmed(&changed));
+    let mut evidence = event(&run, None, None);
+    evidence.kind = EvidenceKind::Progress;
+    repo.enqueue_native(&run.id, &evidence).unwrap();
+    assert!(!confirmed(&run));
+    repo.ack_native(&repo.native_events().unwrap()[0].0).unwrap();
+    assert!(confirmed(&run));
+
+    // The exact legacy proof, unlike generic NotSent, resumes automatically.
+    *f.observation.borrow_mut() = DeliveryObservation::LegacyReviewConfigNotSent { dispatch_id: "other".into() };
+    assert_eq!(engine::reconcile(&repo, &run.id, run.revision, &f, NOW + 19).unwrap(), run);
+    *f.observation.borrow_mut() = DeliveryObservation::LegacyReviewConfigNotSent { dispatch_id: a.dispatch_id.clone() };
+    let resumed = engine::reconcile(&repo, &run.id, run.revision, &f, NOW + 20).unwrap();
+    assert_eq!(resumed.status, RunStatus::Running);
+    assert_eq!(resumed.active_attempt().unwrap().outbox, OutboxStatus::Pending);
+    assert_eq!(f.sent.borrow().len(), 3, "reconciling must not send");
+    assert!(engine::reconcile(&repo, &run.id, run.revision, &f, NOW + 21).is_err());
+    assert!(resumed.reason.is_none());
+    *f.receipt.borrow_mut() = None;
+    let sent = send(&repo, &resumed, &f);
+    assert_eq!(sent.status, RunStatus::Running);
+    assert_eq!(sent.attempts[..2], run.attempts[..2]);
+    assert_eq!(sent.attempts.len(), 3);
+    assert_eq!(sent.artifacts, run.artifacts);
+    assert_eq!(sent.code_snapshot_id, run.code_snapshot_id);
+    let active = sent.active_attempt().unwrap();
+    assert_eq!(active.dispatch_id, a.dispatch_id);
+    assert_eq!(active.prompt_hash, a.prompt_hash);
+    assert_eq!(active.review_evidence, a.review_evidence);
+    assert_eq!(send(&repo, &sent, &f), sent);
+    assert_eq!(f.sent.borrow().len(), 4);
 }
 
 #[test]
@@ -2761,31 +2860,48 @@ fn disconnect_keeps_inflight_lease_and_requires_reconciliation() {
 }
 
 #[test]
-fn different_sessions_cannot_share_one_writable_run_directory() {
+fn different_sessions_can_share_one_writable_run_directory() {
     let repo = Repository::memory();
     let r = start(&repo, true);
-    let sessions = r
+    let sessions: BTreeMap<String, String> = r
         .sessions
         .iter()
         .map(|(step, session)| (step.clone(), format!("{session}-other")))
         .collect();
-    let error = engine::start(
+    let second = engine::start(
         &repo,
         definition(true),
         "other task".into(),
         None,
-        sessions,
+        sessions.clone(),
         Some("C:\\isolated\\run1\\".into()),
         None,
         NOW + 1,
     )
-    .unwrap_err();
-    assert!(error.starts_with("workflow_resource_busy:workspace:"));
-    assert_eq!(repo.runs().unwrap().len(), 1);
+    .unwrap();
+    assert_eq!(repo.runs().unwrap().len(), 2);
     assert_eq!(
-        repo.lease_owner("chatgpt-session-plan-other").unwrap(),
-        None
+        repo.lease_owner("chatgpt-session-plan").unwrap().as_deref(),
+        Some(r.id.as_str())
     );
+    assert_eq!(
+        repo.lease_owner("chatgpt-session-plan-other").unwrap().as_deref(),
+        Some(second.id.as_str())
+    );
+    // Reusing an active session is still rejected.
+    let error = engine::start(
+        &repo,
+        definition(true),
+        "overlapping session".into(),
+        None,
+        sessions,
+        Some("C:\\isolated\\run1\\".into()),
+        None,
+        NOW + 2,
+    )
+    .unwrap_err();
+    assert!(error.starts_with("workflow_resource_busy:session:"));
+    assert_eq!(repo.runs().unwrap().len(), 2);
 }
 
 #[test]
@@ -2901,4 +3017,260 @@ fn review_validation_accepts_evidence_defaults_and_only_plan_mode_for_snapshot_c
         .validate()
         .unwrap_err()
         .starts_with("engine_has_no_session_modes"));
+}
+
+#[test]
+fn quota_rejected_and_turn_failed_enter_waiting_quota_and_ignore_prose_errors() {
+    let stub = |receipt: DeliveryReceipt| Fake {
+        receipt: RefCell::new(Some(receipt)),
+        ..Default::default()
+    };
+
+    // Pre-send quota rejection enters WaitingQuota immediately with next_check_at_ms == NOW + 10.
+    let repo = Repository::memory();
+    let run = start(&repo, false);
+    assert_eq!(run.definition.limits.quota_policy, QuotaPolicy::WaitAndResume);
+    let waiting = engine::dispatch(
+        &repo,
+        &run.id,
+        run.revision,
+        &stub(DeliveryReceipt::QuotaRejected {
+            reason: "insufficient_ai_credits".into(),
+            reset_at_ms: Some(NOW + 300_000),
+        }),
+        NOW + 10,
+    )
+    .unwrap();
+    assert_eq!(waiting.status, RunStatus::WaitingQuota);
+    let qw = waiting.quota_wait.as_ref().unwrap();
+    assert_eq!(qw.source, QuotaWaitSource::PreSendRejected);
+    assert_eq!(qw.reason, "insufficient_ai_credits");
+    assert_eq!(qw.reset_at_ms, Some(NOW + 300_000));
+    assert_eq!(qw.next_check_at_ms, NOW + 10);
+
+    // Prose mentioning quota/429 without structured failure stays NeedsInput.
+    let repo = Repository::memory();
+    let prose_run = start(&repo, false);
+    let prose_run = send(&repo, &prose_run, &stub(DeliveryReceipt::Accepted { turn_id: "t1".into() }));
+    let mut prose_event = event(&prose_run, None, None);
+    prose_event.kind = EvidenceKind::TransportFailed;
+    prose_event.body = "429 quota exceeded usageLimitExceeded".into();
+    prose_event.failure = None;
+    let prose_after = engine::observe(&repo, &prose_run.id, &prose_event, NOW + 20).unwrap();
+    assert_eq!(prose_after.status, RunStatus::NeedsInput);
+    assert!(prose_after.quota_wait.is_none());
+
+    // Structured mid-turn QuotaExhausted enters WaitingQuota and adds continuation notice on resume.
+    let repo = Repository::memory();
+    let turn_run = start(&repo, false);
+    let turn_run = send(&repo, &turn_run, &stub(DeliveryReceipt::Accepted { turn_id: "t2".into() }));
+    let mut q_event = event(&turn_run, None, None);
+    q_event.kind = EvidenceKind::TransportFailed;
+    q_event.body = "limit hit".into();
+    q_event.failure = Some(DeliveryFailure::QuotaExhausted {
+        account_id: None,
+        reason: "usage_limit_exceeded".into(),
+        reset_at_ms: Some(NOW + 600_000),
+    });
+    let turn_waiting = engine::observe(&repo, &turn_run.id, &q_event, NOW + 30).unwrap();
+    assert_eq!(turn_waiting.status, RunStatus::WaitingQuota);
+    assert_eq!(turn_waiting.quota_wait.as_ref().unwrap().source, QuotaWaitSource::TurnFailed);
+
+    let resumed = engine::resume_from_quota(&repo, &turn_waiting.id, turn_waiting.revision, NOW + 60, None).unwrap();
+    assert_eq!(resumed.status, RunStatus::Running);
+    assert!(resumed.quota_wait.is_none());
+    assert_eq!(resumed.total_quota_wait_ms, 30);
+    assert_eq!(resumed.quota_auto_resumes, 1);
+    let new_attempt = resumed.active_attempt().unwrap();
+    assert!(new_attempt.prompt.contains("[Quota Recovery Notice]"));
+    assert_ne!(new_attempt.dispatch_id, turn_waiting.active_attempt().unwrap().dispatch_id);
+    assert_eq!(new_attempt.prompt_hash, context::hash(&new_attempt.prompt));
+
+    // NeedsInput policy opts out of auto waiting.
+    let repo = Repository::memory();
+    let mut opt_out = definition(false);
+    opt_out.limits.quota_policy = QuotaPolicy::NeedsInput;
+    let opt_run = start_definition(&repo, opt_out);
+    let opt_after = engine::dispatch(
+        &repo,
+        &opt_run.id,
+        opt_run.revision,
+        &stub(DeliveryReceipt::QuotaRejected { reason: "usage_limit_exceeded".into(), reset_at_ms: None }),
+        NOW + 10,
+    )
+    .unwrap();
+    assert_eq!(opt_after.status, RunStatus::NeedsInput);
+    assert!(opt_after.quota_wait.is_none());
+}
+
+#[test]
+fn quota_wait_pauses_timeout_switches_backup_session_and_caps_resumes() {
+    let stub = |receipt: DeliveryReceipt| Fake {
+        receipt: RefCell::new(Some(receipt)),
+        ..Default::default()
+    };
+    let repo = Repository::memory();
+    let mut d = definition(true);
+    d.limits.run_timeout_ms = Some(100);
+    let r = start_definition(&repo, d);
+    let r = engine::dispatch(
+        &repo,
+        &r.id,
+        r.revision,
+        &stub(DeliveryReceipt::QuotaRejected {
+            reason: "free_usage_exhausted".into(),
+            reset_at_ms: Some(NOW + 500_000),
+        }),
+        NOW + 20,
+    )
+    .unwrap();
+    assert_eq!(r.status, RunStatus::WaitingQuota);
+
+    // Timeout check skips WaitingQuota even well past run_timeout_ms.
+    let still_waiting = engine::check_timeout(&repo, &r.id, r.revision, NOW + 10_000).unwrap();
+    assert_eq!(still_waiting.status, RunStatus::WaitingQuota);
+
+    // Pause -> Resume re-enters WaitingQuota cleanly while preserving frozen wait time.
+    let paused = engine::pause(&repo, &still_waiting.id, still_waiting.revision, NOW + 1_020).unwrap();
+    assert_eq!(paused.status, RunStatus::Paused);
+    assert_eq!(paused.reason.as_deref(), Some("quota_wait_paused"));
+    assert_eq!(paused.total_quota_wait_ms, 1_000);
+    let back = engine::resume(&repo, &paused.id, paused.revision, NOW + 1_030).unwrap();
+    assert_eq!(back.status, RunStatus::WaitingQuota);
+
+    // Switching to a backup account acquires the new session lease and prevents review/execute collision.
+    let repo2 = Repository::memory();
+    let r2 = start(&repo2, true);
+    let r2 = send(&repo2, &r2, &stub(DeliveryReceipt::Accepted { turn_id: "plan-t".into() }));
+    let r2 = engine::observe(&repo2, &r2.id, &event(&r2, None, None), NOW + 10).unwrap();
+    assert_eq!(r2.current_step, 1);
+    let r2 = engine::dispatch(
+        &repo2,
+        &r2.id,
+        r2.revision,
+        &stub(DeliveryReceipt::QuotaRejected {
+            reason: "free_usage_exhausted".into(),
+            reset_at_ms: None,
+        }),
+        NOW + 15,
+    )
+    .unwrap();
+    let err = engine::resume_from_quota(
+        &repo2,
+        &r2.id,
+        r2.revision,
+        NOW + 20,
+        Some((r2.sessions["review"].clone(), "backup".into(), Some("acct-1".into()))),
+    );
+    assert!(err.is_err());
+
+    let switched = engine::resume_from_quota(
+        &repo2,
+        &r2.id,
+        r2.revision,
+        NOW + 25,
+        Some(("grok-backup".into(), "backup@example.test".into(), Some("acct-a".into()))),
+    )
+    .unwrap();
+    assert_eq!(switched.status, RunStatus::Running);
+    assert_eq!(switched.sessions.get("execute").map(String::as_str), Some("grok-backup"));
+    assert_eq!(switched.quota_exhausted_accounts, vec!["acct-a".to_string()]);
+    assert_eq!(repo2.lease_owner("grok-backup").unwrap(), Some(switched.id.clone()));
+    assert!(switched.active_attempt().unwrap().prompt.contains("backup account"));
+
+    // Cap auto resumes at MAX_QUOTA_RESUMES.
+    let repo3 = Repository::memory();
+    let mut capped = start(&repo3, false);
+    for i in 0..engine::MAX_QUOTA_RESUMES {
+        let w = engine::dispatch(
+            &repo3,
+            &capped.id,
+            capped.revision,
+            &stub(DeliveryReceipt::QuotaRejected { reason: "usage_limit_exceeded".into(), reset_at_ms: None }),
+            NOW + 10 + i as i64 * 10,
+        )
+        .unwrap();
+        assert_eq!(w.status, RunStatus::WaitingQuota);
+        capped = engine::resume_from_quota(&repo3, &w.id, w.revision, NOW + 15 + i as i64 * 10, None).unwrap();
+    }
+    let blocked = engine::dispatch(
+        &repo3,
+        &capped.id,
+        capped.revision,
+        &stub(DeliveryReceipt::QuotaRejected { reason: "usage_limit_exceeded".into(), reset_at_ms: None }),
+        NOW + 200,
+    )
+    .unwrap();
+    assert_eq!(blocked.status, RunStatus::NeedsInput);
+    assert_eq!(blocked.reason.as_deref(), Some("quota_resume_limit_reached:usage_limit_exceeded"));
+}
+
+#[test]
+fn quota_pause_cursor_keeps_account_and_does_not_bill_the_same_wait_twice() {
+    let repo = Repository::memory();
+    let r = send(&repo, &start(&repo, false), &Fake::default());
+    let mut failure = event(&r, None, None);
+    failure.kind = EvidenceKind::TransportFailed;
+    failure.failure = Some(DeliveryFailure::QuotaExhausted {
+        reason: "cursor_out_of_usage".into(), reset_at_ms: Some(NOW + 500_000),
+        account_id: Some("original".into()),
+    });
+    let r = engine::observe(&repo, &r.id, &failure, NOW + 10).unwrap();
+    let r = engine::pause(&repo, &r.id, r.revision, NOW + 20).unwrap();
+    let r = engine::resume(&repo, &r.id, r.revision, NOW + 100).unwrap();
+    assert_eq!(r.quota_wait.as_ref().unwrap().account_id.as_deref(), Some("original"));
+    let r = engine::pause(&repo, &r.id, r.revision, NOW + 130).unwrap();
+    let r = engine::stop(&repo, &r.id, r.revision, NOW + 180).unwrap();
+    assert_eq!(r.total_quota_wait_ms, 40);
+    assert!(r.reason.is_none() && r.quota_wait.is_none());
+}
+
+#[test]
+fn quota_step_elapsed_survives_immediate_retry_but_not_the_next_step() {
+    let repo = Repository::memory();
+    let mut d = definition(false);
+    d.limits.step_timeout_ms = Some(60_000);
+    let mut failure = Fake::default();
+    failure.receipt = RefCell::new(Some(DeliveryReceipt::QuotaRejected {
+        reason: "limit".into(), reset_at_ms: None,
+    }));
+    let r = send(&repo, &start_definition(&repo, d), &Fake::default());
+    let mut e = event(&r, None, None);
+    e.kind = EvidenceKind::TransportFailed;
+    e.failure = Some(DeliveryFailure::QuotaExhausted {
+        reason: "limit".into(), reset_at_ms: None, account_id: None,
+    });
+    let r = engine::observe(&repo, &r.id, &e, r.updated_at + 50_000).unwrap();
+    let r = engine::retry_quota_now(&repo, &r.id, r.revision, r.updated_at + 90_000).unwrap();
+    let r = send(&repo, &r, &failure);
+    let r = engine::resume_from_quota(&repo, &r.id, r.revision, r.updated_at + 10_000, None).unwrap();
+    assert_eq!(r.remaining_ms(Some(r.updated_at), r.updated_at), Some(10_000));
+    let next = finish(&repo, &send(&repo, &r, &Fake::default()), None, None);
+    assert_eq!(next.current_step, 1);
+    assert_eq!(next.remaining_ms(Some(next.updated_at), next.updated_at), Some(60_000));
+}
+
+#[test]
+fn quota_retarget_paused_correction_preserves_read_only_delivery() {
+    let repo = Repository::memory();
+    let fake = Fake::default();
+    let r = finish(&repo, &send(&repo, &start(&repo, true), &fake), None, None);
+    let r = send(&repo, &r, &fake);
+    let mut e = event(&r, None, Some("snapshot-1"));
+    e.body = "implemented but format invalid".into();
+    let r = engine::observe(&repo, &r.id, &e, r.updated_at + 1).unwrap();
+    fake.receipt.replace(Some(DeliveryReceipt::QuotaRejected {
+        reason: "limit".into(), reset_at_ms: None,
+    }));
+    let r = send(&repo, &r, &fake);
+    let r = engine::retry_quota_now(&repo, &r.id, r.revision, r.updated_at + 1).unwrap();
+    let mut r = engine::pause(&repo, &r.id, r.revision, r.updated_at + 1).unwrap();
+    let mut expected = r.active_attempt().unwrap().clone();
+    assert!(expected.prompt.contains("Do not execute commands or modify files"));
+    assert!(expected.prompt.contains(&e.body));
+    expected.session_id = "replacement".into();
+    let definition = r.definition.clone();
+    let index = r.current_step;
+    super::runtime::set_step_binding(&mut r, definition, index, expected.session_id.clone()).unwrap();
+    assert_eq!(r.active_attempt(), Some(&expected));
 }

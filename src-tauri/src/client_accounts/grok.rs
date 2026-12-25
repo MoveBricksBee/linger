@@ -25,6 +25,46 @@ pub(super) fn current_identity() -> Result<(PathBuf, Identity), String> {
     Ok((directory, identity))
 }
 
+pub(super) fn prefer_native_observation() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        managed::profile_directory(None, "GROK_HOME", ".grok")
+            .is_ok_and(|directory| crate::platforms::grok::is_unified_build_installed(&directory))
+    }
+}
+
+// The unified CLI's native about/whoami can report a signed-in account even
+// when ACP auth/info only returns cached_token and no verified principal.
+// This is a display observation, never an identity for session routing.
+pub(super) fn current_login_observation(build: bool) -> Result<crate::platforms::grok::NativeLoginObservation, String> {
+    current_login_observation_with_budget(build, std::time::Duration::from_secs(48))
+}
+
+// The authenticated phone relay waits up to 30s for a desktop response.
+// Leave time for transport and final pairing/revision validation, even when
+// another selector's native read is already underway.
+pub(super) fn current_quota_observation(build: bool) -> Result<crate::platforms::grok::NativeLoginObservation, String> {
+    current_login_observation_with_budget(build, std::time::Duration::from_secs(25))
+}
+
+fn current_login_observation_with_budget(build: bool, budget: std::time::Duration) -> Result<crate::platforms::grok::NativeLoginObservation, String> {
+    // Acceptance tests must not probe an account on the developer's machine.
+    #[cfg(test)]
+    {
+        let _ = (build, budget);
+        Err("测试环境没有原生登录状态".into())
+    }
+    #[cfg(not(test))]
+    {
+        let directory = managed::profile_directory(None, "GROK_HOME", ".grok")?;
+        crate::platforms::grok::native_login_observation(&directory, build, budget)
+    }
+}
+
 fn observe(_: &Store, profile: &Profile) -> Result<Identity, String> {
     crate::platforms::grok::probe_account(directory(profile)?)
 }
@@ -85,6 +125,22 @@ pub(crate) fn identity(value: &Value) -> Result<Identity, String> {
         .or_else(|| field("organizationName"))
         .map_or_else(|| email.to_owned(), |team| format!("{email} · {team}"));
     Ok(Identity { key, label })
+}
+
+fn quota_display_from_billing(billing: &Value) -> Result<Value, String> {
+    let config = billing.get("config").filter(|value| value.is_object()).unwrap_or(billing);
+    let period = &config["currentPeriod"];
+    let start = period["start"].as_str().and_then(crate::quota::parse_rfc3339_ms);
+    let end = period["end"].as_str().and_then(crate::quota::parse_rfc3339_ms);
+    let duration = start.zip(end).and_then(|(start, end)| end.checked_sub(start)).map(|duration| duration / 1000);
+    let label = if duration.is_some_and(|seconds| (6*86_400..=8*86_400).contains(&seconds)) { "共享周额度" } else { "套餐额度" };
+    let windows = managed::quota_window(label, &config["creditUsagePercent"], end.map(|time| time / 1000), duration).into_iter().collect();
+    managed::observed_quota(windows)
+}
+
+pub(crate) fn display_quota(profile: &Profile) -> Result<Value, String> {
+    let (billing, _) = crate::platforms::grok::read_billing_display(directory(profile)?, Some(profile))?;
+    quota_display_from_billing(&billing)
 }
 
 pub(crate) fn quota(profile: &Profile, query: QuotaQuery<'_>) -> Option<QuotaWindow> {
@@ -171,6 +227,17 @@ pub(crate) fn exhausted_error(error: &Value) -> bool {
 #[cfg(test)]
 mod discovery_tests {
     use super::*;
+
+    #[test]
+    fn billing_display_only_uses_verified_shared_pool() {
+        let data = json!({"config":{"creditUsagePercent":24.5,"currentPeriod":{"start":"2026-12-20T12:00:00Z","end":"2026-12-27T12:00:00Z"},"productUsage":[{"product":"GrokBuild","usagePercent":0}]}});
+        let quota = quota_display_from_billing(&data).unwrap();
+        assert_eq!(quota["windows"][0]["remainingPercent"], 75.5);
+        assert_eq!(quota["windows"][0]["durationSeconds"], 604800);
+        assert_eq!(quota["windows"][0]["label"], "共享周额度");
+        assert!(quota_display_from_billing(&json!({"config":{"currentPeriod":data["config"]["currentPeriod"],"productUsage":[{"usagePercent":0}]}})).is_err());
+        assert!(quota_display_from_billing(&json!({"config":{"creditUsagePercent":-1}})).is_err());
+    }
 
     #[test]
     fn distinguishes_grok_signed_out_api_key_and_unknown_schema() {

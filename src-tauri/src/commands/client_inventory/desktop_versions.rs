@@ -55,7 +55,7 @@ impl Desktop {
     fn label(self) -> &'static str {
         match self {
             Self::ChatGpt => "ChatGPT 桌面版",
-            Self::Cursor => "Cursor",
+            Self::Cursor => "Grok Build",
             Self::GrokBot => "Grok Bot",
             Self::Antigravity => "Antigravity IDE",
             Self::Kiro => "Kiro IDE",
@@ -78,7 +78,7 @@ impl Desktop {
                 "在 Microsoft Store 中应用更新，随后回到这里重新检查。"
             }
             Self::ChatGpt => "在 ChatGPT 菜单中选择「检查更新」，随后回到这里重新检查。",
-            Self::Cursor => "在 Cursor 中选择「Check for Updates」，按原安装渠道应用更新。",
+            Self::Cursor => "在 Grok Build 中选择「Check for Updates」，按原安装渠道应用更新。",
             Self::GrokBot => "在 Grok Bot 的设置中打开「Updates」，按客户端提示更新。",
             Self::Antigravity => "在 Antigravity 中打开命令面板，选择「Check for Updates」。",
             Self::Kiro => "在 Kiro 的设置中选择「Check for Updates」。",

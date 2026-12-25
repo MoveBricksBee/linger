@@ -289,7 +289,9 @@
   document.addEventListener('click', event => {
     if (event.defaultPrevented || reduced()) return;
     const summary = event.target.closest?.('summary'), details = summary?.parentElement;
-    if (!details?.matches('details') || details.querySelector('summary') !== summary
+    // .wf-run-step-detail runs its own non-clipping panel motion and hosts a sticky header.
+    if (!details?.matches('details') || details.matches('.wf-run-step-detail')
+      || details.querySelector('summary') !== summary
       || event.target.closest('a,button,input,select,textarea')) return;
     const height = details.offsetHeight, wasOpen = details.open;
     requestAnimationFrame(() => {

@@ -83,6 +83,25 @@ impl Repository {
         Ok(Self { db })
     }
 
+    fn ensure_available(tx: &rusqlite::Transaction<'_>, record: &HandoffRecord) -> Result<()> {
+        // A preflight outside this transaction cannot reserve either endpoint
+        // against concurrently started transfers with different operation IDs.
+        let occupied: bool = tx.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM handoffs
+                WHERE phase NOT IN ('completed', 'failed', 'cancelled')
+                  AND (source_id = ?1 OR target_id = ?1
+                       OR (?2 <> '' AND (source_id = ?2 OR target_id = ?2)))
+            )",
+            params![record.source_id, record.target_id],
+            |row| row.get(0),
+        ).map_err(sql_err)?;
+        if occupied {
+            return Err("源或目标会话已有进行中的转移任务".into());
+        }
+        Ok(())
+    }
+
     pub fn create_idempotent(
         &mut self,
         record: &HandoffRecord,
@@ -104,21 +123,7 @@ impl Repository {
             let existing: HandoffRecord = decode(existing_raw)?;
             return Ok((existing, false));
         }
-        // A preflight outside this transaction cannot reserve either endpoint
-        // against concurrently started transfers with different operation IDs.
-        let occupied: bool = tx.query_row(
-            "SELECT EXISTS (
-                SELECT 1 FROM handoffs
-                WHERE phase NOT IN ('completed', 'failed', 'cancelled')
-                  AND (source_id = ?1 OR target_id = ?1
-                       OR (?2 <> '' AND (source_id = ?2 OR target_id = ?2)))
-            )",
-            params![record.source_id, record.target_id],
-            |row| row.get(0),
-        ).map_err(sql_err)?;
-        if occupied {
-            return Err("源或目标会话已有进行中的转移任务".into());
-        }
+        Self::ensure_available(&tx, record)?;
         let body = encode(record)?;
         tx.execute(
             "INSERT INTO handoffs (id, operation_id, source_id, target_id, phase, revision, updated_at, body)
@@ -195,34 +200,29 @@ impl Repository {
 
     pub fn list(&self, session_filter: Option<&str>, limit: usize) -> Result<Vec<HandoffRecord>> {
         let limit = limit.clamp(1, 200) as i64;
+        let session = session_filter.filter(|s| !s.trim().is_empty());
+        // The history limit must not hide work that still reserves a session.
+        // Apply both filters in one snapshot, including for the phone's poll.
+        let mut stmt = self.db.prepare(
+            "WITH recent AS (
+                 SELECT body, updated_at, id FROM handoffs
+                 WHERE phase IN ('completed', 'failed', 'cancelled')
+                   AND (?1 IS NULL OR source_id = ?1 OR target_id = ?1)
+                 ORDER BY updated_at DESC, id DESC LIMIT ?2
+             )
+             SELECT body FROM (
+                 SELECT body, updated_at, id, 0 AS history FROM handoffs
+                 WHERE phase NOT IN ('completed', 'failed', 'cancelled')
+                   AND (?1 IS NULL OR source_id = ?1 OR target_id = ?1)
+                 UNION ALL
+                 SELECT body, updated_at, id, 1 AS history FROM recent
+             ) ORDER BY history, updated_at DESC, id DESC",
+        ).map_err(sql_err)?;
+        let rows = stmt.query_map(params![session, limit], |row| row.get::<_, String>(0))
+            .map_err(sql_err)?;
         let mut out = Vec::new();
-        if let Some(session_id) = session_filter.filter(|s| !s.trim().is_empty()) {
-            let mut stmt = self
-                .db
-                .prepare(
-                    "SELECT body FROM handoffs
-                     WHERE source_id = ?1 OR target_id = ?1
-                     ORDER BY updated_at DESC
-                     LIMIT ?2",
-                )
-                .map_err(sql_err)?;
-            let rows = stmt
-                .query_map(params![session_id, limit], |row| row.get::<_, String>(0))
-                .map_err(sql_err)?;
-            for row in rows {
-                out.push(decode(row.map_err(sql_err)?)?);
-            }
-        } else {
-            let mut stmt = self
-                .db
-                .prepare("SELECT body FROM handoffs ORDER BY updated_at DESC LIMIT ?1")
-                .map_err(sql_err)?;
-            let rows = stmt
-                .query_map(params![limit], |row| row.get::<_, String>(0))
-                .map_err(sql_err)?;
-            for row in rows {
-                out.push(decode(row.map_err(sql_err)?)?);
-            }
+        for row in rows {
+            out.push(decode(row.map_err(sql_err)?)?);
         }
         Ok(out)
     }
@@ -364,12 +364,21 @@ impl Repository {
             .ok_or_else(|| "找不到对应的会话转移记录".to_string())?;
         let mut record: HandoffRecord = decode(raw)?;
         if let Some(expected) = expected_revision {
-            if record.revision != expected {
+            // A busy platform round-trip commits "sending" then "waiting".
+            // Cancel may span these pairs only within the same unsent part.
+            let same_wait = kind == "cancel" && record.is_queued()
+                && record.waiting_since_revision.is_some_and(|start| start <= expected)
+                && expected < record.revision && (record.revision - expected) % 2 == 0;
+            if record.revision != expected && !same_wait {
                 return Err("handoff_revision_conflict".into());
             }
         }
         let prev_rev = record.revision;
+        let was_terminal = record.phase.is_terminal();
         let detail = mutate(&mut record)?;
+        if was_terminal && record.phase.is_active() {
+            Self::ensure_available(&tx, &record)?;
+        }
         record.revision = prev_rev.saturating_add(1);
         record.updated_at = now;
         if record.phase.is_terminal() {

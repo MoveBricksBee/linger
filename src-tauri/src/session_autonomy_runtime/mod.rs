@@ -62,8 +62,8 @@ impl Runtime {
             .ok()
             .and_then(|r| r.global("concurrency").ok().flatten())
             .and_then(|v| v.as_u64())
-            .filter(|n| (1..=4).contains(n))
-            .unwrap_or(2) as usize;
+            .filter(|n| (1..=8).contains(n))
+            .unwrap_or(4) as usize;
         let gate = repo
             .as_ref()
             .ok()
@@ -145,8 +145,12 @@ impl Runtime {
                 } else {None};
                 views.push(json!({"goal":goal,"sessionId":binding.as_ref().map(|b|&b.session_id),
                     "workspace":binding.as_ref().map(|b|&b.workspace),
-                    "checks":binding.as_ref().map(|b|&b.checks),"outputs":binding.as_ref().map(|b|&b.outputs),"runtime":runtime,"unresolvedDeliveries":unresolved,
+                    "checks":binding.as_ref().map(|b|&b.checks),"outputs":binding.as_ref().map(|b|&b.outputs),
+                    "images":repo.goal_images(&goal.id)?.iter().map(GoalImage::public_json).collect::<Vec<_>>(),
+                    "desktopConnectionPending":unresolved.is_empty() && desktop_connection_pending(&goal, &runtime),
+                    "runtime":runtime,"unresolvedDeliveries":unresolved,
                     "legacyAutoReplyReady":repo.auto_reply_ready(&goal.id)?,"preparingAcceptance":preparing,
+                    "acceptanceReportId":plan.as_ref().and_then(|plan|plan["reportId"].as_str()),
                     "report":repo.latest_progress(&goal)?,"lastProgressPhase":repo.last_progress_phase(&goal)?,"stepTitle":step_title,"result":result,"revision":repo.event_high_water(&goal.id)?}));
             }
             Ok(json!({"available":true,"protocolVersion":1,"concurrency":self.concurrency.load(Ordering::Acquire),
@@ -318,10 +322,16 @@ enum Request {
     Inbox { #[serde(default)] after:String },
     Visuals { #[serde(rename="goalId")] goal_id:String },
     VisualImage { #[serde(rename="goalId")] goal_id:String,id:String },
+    GoalImage { #[serde(rename="goalId")] goal_id:String,id:String },
     CaptureVisual { #[serde(rename="goalId")] goal_id:String,#[serde(rename="relativePath")] relative_path:String,label:String },
     GitReview { #[serde(rename="goalId")] goal_id:String },
     GitAction { #[serde(rename="goalId")] goal_id:String, operation:GitAction },
     GitReconcile { #[serde(rename="goalId")] goal_id:String,#[serde(rename="operationId")] operation_id:String },
+    RetryDesktopConnection {
+        #[serde(rename="goalId")] goal_id: String,
+        #[serde(rename="sessionId")] session_id: String,
+        #[serde(rename="expectedRevision")] expected_revision: u64,
+    },
     Preflight { #[serde(rename="sessionId")] session_id:String },
     Registration {
         #[serde(rename="sessionId")]
@@ -393,6 +403,8 @@ enum Request {
         outputs: Vec<String>,
         #[serde(default)]
         checks: Vec<CheckDraft>,
+        #[serde(default)]
+        images: Vec<Value>,
         #[serde(default, rename = "newRequirement")]
         new_requirement: bool,
         #[serde(default, rename = "previousGoalId")]
@@ -406,6 +418,8 @@ enum Request {
         #[serde(rename = "expectedRevision")]
         expected_revision: u64,
         control: ControlAction,
+        #[serde(default)]
+        images: Vec<Value>,
     },
     Reconcile {
         #[serde(rename = "operationId")]
@@ -451,6 +465,12 @@ fn resolve_executable(program: &str) -> Result<PathBuf> {
     }
     Err("autonomy_check_executable_missing".into())
 }
+fn desktop_connection_pending(goal: &Goal, run: &ExecutionState) -> bool {
+    goal.mode == Mode::Unattended && goal.phase == Phase::Reconciling
+        && goal.owner() != GoalOwner::CURSOR && !run.stop_requested
+        && run.message.ends_with(crate::platforms::chatgpt_native::DESKTOP_DISCONNECTED)
+}
+
 pub fn request(app: &AppHandle, body: Value) -> Result<Value> {
     let request: Request = serde_json::from_value(body).map_err(|_| "autonomy_invalid_request")?;
     let state = runtime(app);
@@ -462,6 +482,25 @@ pub fn request(app: &AppHandle, body: Value) -> Result<Value> {
         Request::GitReconcile{goal_id,operation_id}=>{authorize_goal(&state,&goal_id)?;return state.with_repo(|repo|{let binding=repo.binding(&goal_id)?.ok_or("autonomy_binding_missing")?;git_reconcile(repo,Path::new(&binding.workspace),&state.directory.join("git-delivery-logs"),&operation_id)});},
         Request::Visuals{goal_id}=>{authorize_goal(&state,&goal_id)?;return state.with_repo(|repo|repo.visuals(&goal_id));},
         Request::VisualImage{goal_id,id}=>{authorize_goal(&state,&goal_id)?;return state.with_repo(|repo|repo.visual_image(&state.directory,&goal_id,&id));},
+        Request::GoalImage{goal_id,id}=>{
+            authorize_goal(&state,&goal_id)?;
+            let image=state.with_repo(|repo|repo.goal_images(&goal_id))?
+                .into_iter()
+                .find(|item|item.id==id)
+                .ok_or("autonomy_image_not_found")?;
+            let payload=load_goal_image_payloads(&state.directory,std::slice::from_ref(&image))?
+                .into_iter()
+                .next()
+                .ok_or("autonomy_image_not_found")?;
+            let data=payload["data"].as_str().unwrap_or("");
+            return Ok(json!({
+                "id":image.id,
+                "name":image.name,
+                "mimeType":image.mime_type,
+                "data":data,
+                "dataUrl":format!("data:{};base64,{data}",image.mime_type),
+            }));
+        },
         Request::CaptureVisual{goal_id,relative_path,label}=>{authorize_goal(&state,&goal_id)?;return state.with_repo(|repo|repo.capture_visual(&state.directory,&goal_id,&relative_path,&label,"manual-capture"));},
         Request::GitReview{goal_id}=>{authorize_goal(&state,&goal_id)?;return state.with_repo(|repo|{
             let binding=repo.binding(&goal_id)?.ok_or("autonomy_binding_missing")?;
@@ -473,6 +512,32 @@ pub fn request(app: &AppHandle, body: Value) -> Result<Value> {
             let binding=repo.binding(&goal_id)?.ok_or("autonomy_binding_missing")?;
             git_action(repo,Path::new(&binding.workspace),&state.directory.join("git-delivery-logs"),&operation)
         });},
+        Request::RetryDesktopConnection { goal_id, session_id, expected_revision } => {
+            authorize_goal(&state, &goal_id)?;
+            if crate::platforms::chatgpt_desktop::environment_status()?["connected"] != true {
+                return Err("ChatGPT 连接尚未恢复，请重新检查".into());
+            }
+            // Only advance the original scheduler deadline. No delivery or phase
+            // change here, so a concurrent pause, stop or unknown receipt wins.
+            let workers = state.workers.lock().map_err(|_| "autonomy_workers_lock")?;
+            let queued = state.with_repo(|repo| {
+                let goal = repo.get(&goal_id)?;
+                let mut run = repo.runtime(&goal_id)?;
+                if goal.control_revision != expected_revision
+                    || !repo.binding(&goal_id)?.is_some_and(|binding| binding.session_id == session_id)
+                    || !desktop_connection_pending(&goal, &run)
+                    || workers.contains(&goal_id)
+                    || repo.intents_for(&goal_id)?.iter().any(|i| matches!(i.state, DeliveryState::Sending | DeliveryState::Unknown))
+                {
+                    return Ok(false);
+                }
+                run.next_wake_at_ms = 0;
+                repo.save_runtime(&goal_id, goal.generation, &run)?;
+                Ok(true)
+            })?;
+            drop(workers);
+            return Ok(json!({"queued":queued}));
+        }
         Request::Preflight{session_id}=>return Ok(preflight(app,&session_id)),
         Request::Registration{session_id,operation_id,account_scope}=>{
             let quota = session_identity(app, &session_id);
@@ -577,7 +642,7 @@ pub fn request(app: &AppHandle, body: Value) -> Result<Value> {
             let _ = g;
         }
         Request::Concurrency { value } => {
-            if !(1..=4).contains(&value) {
+            if !(1..=8).contains(&value) {
                 return Err("autonomy_invalid_concurrency".into());
             }
             state.with_repo(|r| r.set_global("concurrency", &json!(value)))?;
@@ -587,14 +652,41 @@ pub fn request(app: &AppHandle, body: Value) -> Result<Value> {
             operation_id,
             goal_id,
             expected_revision,
-            control,
+            mut control,
+            images,
         } => {
+            if !images.is_empty()
+                && !matches!(
+                    control,
+                    ControlAction::Amend { .. } | ControlAction::ReturnForRepair { .. }
+                )
+            {
+                return Err("autonomy_images_not_supported_for_action".into());
+            }
+            let image_source = match &control {
+                ControlAction::Amend { .. } => "amend",
+                ControlAction::ReturnForRepair { .. } => "repair",
+                _ => "goal",
+            };
+            let decoded_images = parse_goal_images(&images, image_source, expected_revision)?;
+            let image_meta: Vec<GoalImage> = decoded_images.iter().map(|i| i.meta.clone()).collect();
+            if !image_meta.is_empty() {
+                match &mut control {
+                    ControlAction::Amend { requirement } if requirement.trim().is_empty() => {
+                        *requirement = "补充参考所附图片".into();
+                    }
+                    ControlAction::ReturnForRepair { reason, .. } if reason.trim().is_empty() => {
+                        *reason = "请参考所附图片修复".into();
+                    }
+                    _ => {}
+                }
+            }
             authorize_goal(&state,&goal_id)?;
             let replay = state.with_repo(|r| {
                 if !r.has_operation(&operation_id)? {
                     return Ok(false);
                 }
-                r.control_once(&operation_id, &goal_id, expected_revision, control.clone())?;
+                r.control_once_with_images(&operation_id, &goal_id, expected_revision, control.clone(), &image_meta)?;
                 Ok(true)
             })?;
             if replay {
@@ -688,9 +780,23 @@ pub fn request(app: &AppHandle, body: Value) -> Result<Value> {
                     return Err("autonomy_evidence_stale".into());
                 }
             }
+            if !decoded_images.is_empty() {
+                let prior = state.with_repo(|r| r.get(&goal_id))?;
+                if prior.control_revision != expected_revision {
+                    return Err("autonomy_revision_conflict".into());
+                }
+                if prior.phase.terminal() {
+                    return Err("autonomy_terminal".into());
+                }
+                let existing_count = state.with_repo(|r| Ok(r.goal_images(&goal_id)?.len()))?;
+                if existing_count + decoded_images.len() > MAX_GOAL_IMAGES_TOTAL {
+                    return Err("autonomy_too_many_images".into());
+                }
+                archive_goal_images(&state.directory, &decoded_images)?;
+            }
             let fresh = state.with_repo(|r| {
                 let replay = r.has_operation(&operation_id)?;
-                r.control_once(&operation_id, &goal_id, expected_revision, control)?;
+                r.control_once_with_images(&operation_id, &goal_id, expected_revision, control, &image_meta)?;
                 Ok(!replay)
             })?;
             if !fresh {
@@ -711,10 +817,17 @@ pub fn request(app: &AppHandle, body: Value) -> Result<Value> {
             inputs,
             outputs,
             checks,
+            images,
             new_requirement,
             previous_goal_id,
         } => {
-            let requirement=requirement.trim();
+            let decoded_images = parse_goal_images(&images, "goal", 1)?;
+            let image_meta: Vec<GoalImage> = decoded_images.iter().map(|i| i.meta.clone()).collect();
+            let requirement = if requirement.trim().is_empty() && !image_meta.is_empty() {
+                "参考所附图片完成任务"
+            } else {
+                requirement.trim()
+            };
             validate_requirement(requirement)?;
             if new_requirement && previous_goal_id.is_none(){return Err("autonomy_previous_goal_changed".into());}
             let previous=previous_goal_id.as_deref();
@@ -753,9 +866,15 @@ pub fn request(app: &AppHandle, body: Value) -> Result<Value> {
                         .map(str::to_owned).unwrap_or_else(|| Goal::local_thread(&session_id))
                 }
             };
-            let hash=format!("registration/{}",stable(&serde_json::to_string(&(
-                &scope,&session_id,requirement,previous,&resources,&inputs,&outputs,&checks,
-            )).map_err(|e|e.to_string())?));
+            let hash = if image_meta.is_empty() {
+                format!("registration/{}",stable(&serde_json::to_string(&(
+                    &scope,&session_id,requirement,previous,&resources,&inputs,&outputs,&checks,
+                )).map_err(|e|e.to_string())?))
+            } else {
+                format!("registration/{}",stable(&serde_json::to_string(&(
+                    &scope,&session_id,requirement,previous,&resources,&inputs,&outputs,&checks,&image_meta,
+                )).map_err(|e|e.to_string())?))
+            };
             if let Some(existing)=state.with_repo(|r|r.check_registration(&operation_id,owner,&session_id,requirement,previous,&hash))? {
                 let _boundary = dispatch_boundary()?;
                 store.guard_recycling(&session_id)?;
@@ -763,7 +882,7 @@ pub fn request(app: &AppHandle, body: Value) -> Result<Value> {
                     return Err("autonomy_registration_scope_changed".into());
                 }
                 let binding=state.with_repo(|r|r.binding(&existing.id))?.ok_or("autonomy_binding_missing")?;
-                let saved=state.with_repo(|r|r.register(&operation_id,&existing,&binding,previous,&hash))?;
+                let saved=state.with_repo(|r|r.register_with_images(&operation_id,&existing,&binding,previous,&hash,&image_meta))?;
                 return Ok(registration_snapshot(app, &state, &session_id, &scope, Some(&saved.id)));
             }
             let id = format!(
@@ -815,6 +934,14 @@ pub fn request(app: &AppHandle, body: Value) -> Result<Value> {
                 return Err("最多固定32个额外输入文件".into());
             }
             let mut total = bytes.len() as u64;
+            for image in &decoded_images {
+                total = total
+                    .checked_add(image.meta.size_bytes)
+                    .ok_or("输入过大")?;
+                if total > 256 * 1024 * 1024 {
+                    return Err("本需求固定输入总量超过256MiB".into());
+                }
+            }
             let mut artifacts = vec![archived];
             for path in inputs {
                 let path = Path::new(&path);
@@ -862,7 +989,8 @@ pub fn request(app: &AppHandle, body: Value) -> Result<Value> {
             if request_owner(app, &session_id, &session_identity(app, &session_id)).ok() != Some(owner) {
                 return Err("autonomy_registration_scope_changed".into());
             }
-            let saved=state.with_repo(|r|r.register(&operation_id,&goal,&binding,previous,&hash))?;
+            archive_goal_images(&state.directory, &decoded_images)?;
+            let saved=state.with_repo(|r|r.register_with_images(&operation_id,&goal,&binding,previous,&hash,&image_meta))?;
             // Only the registration transaction decides whether the request was accepted.
             MANAGED
                 .get_or_init(Default::default)
@@ -1007,7 +1135,7 @@ fn preflight(app:&AppHandle,session:&str)->Value {
         return json!({"sessionId":session,"mode":"inspection_pending","reason":"native_thread_pending","reportVersion":bridge,
             "writerProof":"checked_at_dispatch","changesPermissions":false});
     }
-    let inspected=crate::platforms::chatgpt_native::inspect_session_permissions(&store,&wait,session);
+    let inspected=crate::platforms::chatgpt_native::inspect_session_permissions(&store,session,None);
     let (mode,reason)=match inspected {
         Ok(proof)if proof["permissions"]["sandbox"]["type"]=="dangerFullAccess"&&proof["permissions"]["approvalPolicy"]=="never"=>("automatic_checks_available",None),
         Ok(_)=>("manual_acceptance_required",Some("native_permission_runner_required".to_owned())),
@@ -1353,6 +1481,23 @@ fn project_modes(app: &AppHandle) {
         crate::bridge::request_state_push();
     }
 }
+#[cfg(test)]
+#[test]
+fn desktop_connection_retry_only_for_disconnected_automatic_goal() {
+    let mut goal = Goal::new("auto-desktop", "account", "thread", "task").unwrap();
+    let mut run = ExecutionState::default();
+    goal.mode = Mode::Unattended;
+    goal.phase = Phase::Reconciling;
+    assert!(!desktop_connection_pending(&goal, &run));
+    run.message = format!("自动核对：{}", crate::platforms::chatgpt_native::DESKTOP_DISCONNECTED);
+    assert!(desktop_connection_pending(&goal, &run));
+    run.stop_requested = true;
+    assert!(!desktop_connection_pending(&goal, &run));
+    run.stop_requested = false;
+    goal.phase = Phase::Paused;
+    assert!(!desktop_connection_pending(&goal, &run));
+}
+
 #[cfg(test)]
 mod cursor_goal_tests {
     use super::*;

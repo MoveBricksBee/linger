@@ -31,7 +31,7 @@ const sendError = chatgptNotReady ? 'ChatGPT 新聊天页面尚未就绪，请�
   const draftResponse = new Promise(resolve => { releaseDraft = () => { draftReleased = true; resolve(); }; });
   const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lWQAAAAASUVORK5CYII=', 'base64');
   const sid = 'mcp-legacy-chatgpt', prompt = 'inspect the attached screenshot';
-  let accepted = false;
+  let accepted = false, repairs = 0;
   let desktopConnected = !chatgptConnection && !unknownReceipt;
   let receiptAvailable = !unknownReceipt;
   let receiptChecks = 0;
@@ -46,6 +46,15 @@ const sendError = chatgptNotReady ? 'ChatGPT 新聊天页面尚未就绪，请�
     const json = (code, value) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
     if (url.pathname === '/_account/me') return json(200, { ok: true, kind: 'phone', userId: 'fixture-user', email: 'fixture@example.com' });
     if (url.pathname === '/api/connection') return json(200, { ok: true, userId: 'fixture-user', workspaceId: 'fixture-workspace', generation: 1, capabilities: ['workspace-guard-v1'] });
+    if (url.pathname === '/api/chatgpt/environment') return json(200, {connected:false,canRepair:true,restartRequired:true,repairId:'fixture'});
+    if (url.pathname === '/api/chatgpt/repair' && req.method === 'POST') {
+      repairs++;
+      return json(202, {pending:true});
+    }
+    if (url.pathname === '/api/chatgpt/repair') {
+      desktopConnected = true;
+      return json(200, {connected:true});
+    }
     if (url.pathname === '/api/events') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' }); streams.add(res); res.on('close', () => streams.delete(res));
       return res.write('event: state\ndata: ' + JSON.stringify(frame(url.searchParams.get('view'))) + '\n\n');
@@ -288,7 +297,19 @@ const sendError = chatgptNotReady ? 'ChatGPT 新聊天页面尚未就绪，请�
         await page.locator('#input').fill(finalDraft);
         expectedPosts++;
       }
-      desktopConnected = true;
+      if (chatgptConnection) {
+        const repair = page.getByRole('button', {name:'修复连接', exact:true});
+        await repair.tap();
+        assert.match(await page.locator('#bridge-repair-dialog[open]').innerText(), /不会自动发送/);
+        await page.locator('#bridge-repair-cancel').tap();
+        assert.equal(repairs, 0);
+        await repair.tap();
+        await page.locator('#bridge-repair-confirm').tap();
+        await page.getByText('连接已恢复，请点「重试发送」', {exact:true}).waitFor();
+        assert.equal(repairs, 1);
+        assert.equal(submissions.length, 2);
+        assert.equal(await page.locator('#input').inputValue(), finalDraft);
+      } else desktopConnected = true;
       await retry.tap();
     } else await page.locator('#send-btn').tap();
     const deadline = Date.now() + 15000;

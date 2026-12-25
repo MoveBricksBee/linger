@@ -83,12 +83,33 @@ pub struct StepDefinition {
     pub confirm_after: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaPolicy {
+    #[default]
+    WaitAndResume,
+    NeedsInput,
+}
+
+fn is_default_quota_policy(policy: &QuotaPolicy) -> bool {
+    *policy == QuotaPolicy::WaitAndResume
+}
+
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "StoredLimits", into = "StoredLimits")]
 pub struct Limits {
     pub max_reworks: u32,
     pub step_timeout_ms: Option<i64>,
     pub run_timeout_ms: Option<i64>,
+    pub quota_policy: QuotaPolicy,
 }
 
 impl Default for Limits {
@@ -97,6 +118,7 @@ impl Default for Limits {
             max_reworks: 2,
             step_timeout_ms: None,
             run_timeout_ms: None,
+            quota_policy: QuotaPolicy::WaitAndResume,
         }
     }
 }
@@ -111,6 +133,8 @@ struct StoredLimits {
     run_timeout_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     custom_timeouts: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_default_quota_policy")]
+    quota_policy: QuotaPolicy,
 }
 
 impl From<StoredLimits> for Limits {
@@ -120,9 +144,18 @@ impl From<StoredLimits> for Limits {
             && stored.step_timeout_ms == Some(30 * 60_000)
             && stored.run_timeout_ms == Some(120 * 60_000);
         if legacy_defaults {
-            return Self { max_reworks: stored.max_reworks, ..Self::default() };
+            return Self {
+                max_reworks: stored.max_reworks,
+                quota_policy: stored.quota_policy,
+                ..Self::default()
+            };
         }
-        Self { max_reworks: stored.max_reworks, step_timeout_ms: stored.step_timeout_ms, run_timeout_ms: stored.run_timeout_ms }
+        Self {
+            max_reworks: stored.max_reworks,
+            step_timeout_ms: stored.step_timeout_ms,
+            run_timeout_ms: stored.run_timeout_ms,
+            quota_policy: stored.quota_policy,
+        }
     }
 }
 
@@ -133,6 +166,7 @@ impl From<Limits> for StoredLimits {
             step_timeout_ms: limits.step_timeout_ms,
             run_timeout_ms: limits.run_timeout_ms,
             custom_timeouts: (limits.step_timeout_ms.is_some() || limits.run_timeout_ms.is_some()).then_some(true),
+            quota_policy: limits.quota_policy,
         }
     }
 }
@@ -140,9 +174,20 @@ impl From<Limits> for StoredLimits {
 impl Limits {
     /// No deadline exists unless a duration was configured for this run or step.
     pub fn remaining_ms(&self, created: i64, step_started: Option<i64>, now: i64) -> Option<u64> {
-        let remaining = |start: i64, limit: i64| limit.saturating_sub(now.saturating_sub(start).max(0)).max(0) as u64;
-        let total = self.run_timeout_ms.map(|limit| remaining(created, limit));
-        let step = step_started.zip(self.step_timeout_ms).map(|(start, limit)| remaining(start, limit));
+        self.remaining_ms_excluding(created, step_started, now, 0)
+    }
+
+    pub fn remaining_ms_excluding(
+        &self,
+        created: i64,
+        step_started: Option<i64>,
+        now: i64,
+        paused_total_ms: i64,
+    ) -> Option<u64> {
+        let elapsed = |start: i64, paused: i64| now.saturating_sub(start).saturating_sub(paused.max(0)).max(0);
+        let remaining = |start: i64, limit: i64, paused: i64| limit.saturating_sub(elapsed(start, paused)).max(0) as u64;
+        let total = self.run_timeout_ms.map(|limit| remaining(created, limit, paused_total_ms));
+        let step = step_started.zip(self.step_timeout_ms).map(|(start, limit)| remaining(start, limit, 0));
         total.into_iter().chain(step).min()
     }
 }
@@ -326,7 +371,7 @@ pub fn default_template() -> WorkflowDefinition {
             role,
             target: Target {
                 engine: engine.into(),
-                transport: None,
+                transport: (engine == "chatgpt").then(|| "silent".into()),
                 session_id: None,
                 model: None,
                 effort: None,
@@ -364,6 +409,7 @@ pub fn antigravity_text_template() -> WorkflowDefinition {
     d.name = "Antigravity 计划 → 代码文本 → 文本复核".into();
     for step in &mut d.steps {
         step.target.engine = "antigravity".into();
+        step.target.transport = None;
         step.repair_target = None;
         step.role = Role::Text;
     }
@@ -382,6 +428,7 @@ pub fn antigravity_text_template() -> WorkflowDefinition {
 pub enum RunStatus {
     Running,
     Paused,
+    WaitingQuota,
     NeedsInput,
     NeedsReconcile,
     Stopping,
@@ -389,6 +436,90 @@ pub enum RunStatus {
     Failed,
     Succeeded,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaWaitSource {
+    PreSendRejected,
+    TurnFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaWait {
+    pub engine: String,
+    pub session_id: String,
+    pub step_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub source: QuotaWaitSource,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_ms: Option<i64>,
+    pub next_check_at_ms: i64,
+    #[serde(default)]
+    pub probe_attempts: u32,
+    #[serde(default)]
+    pub auto_resumes: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switched_accounts: Vec<String>,
+    pub entered_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_note: Option<String>,
+}
+impl QuotaWait {
+    /// A shared bucket can block the model even if the model row still has
+    /// capacity. Missing data is not proof of recovery.
+    pub(super) fn antigravity_window(&self, snapshot: &serde_json::Value, now: i64) -> Option<Option<i64>> {
+        let selected = self.model.as_deref().filter(|m| !m.is_empty())
+            .or_else(|| snapshot["model"].as_str())?;
+        let mut rows = snapshot["models"].as_array()?.iter()
+            .filter(|row| row["id"] == selected || row["label"] == selected);
+        let row = rows.next()?;
+        if rows.next().is_some() || row["disabled"] == true { return None; }
+        let model = row["modelId"].as_str().filter(|id| !id.is_empty())
+            .or_else(|| row["id"].as_str())?.to_ascii_lowercase();
+        let pools: &[&str] = if model.starts_with("gemini-") {
+            &["gemini-weekly"]
+        } else if model.starts_with("claude-") || model.starts_with("gpt-") {
+            &["3p-5h", "3p-weekly"]
+        } else { return None };
+        let groups = snapshot["usageGroups"].as_array()?;
+        let mut reset = None;
+        let mut complete = true;
+        for window in pools.iter().map(|id| groups.iter()
+            .flat_map(|g| g["buckets"].as_array().into_iter().flatten())
+            .find(|b| b["id"] == *id)).chain(std::iter::once(Some(row)))
+        {
+            let Some(window) = window else { complete = false; continue };
+            match window["usedPercent"].as_f64() {
+                Some(used) if used >= 100.0 => {
+                    let at = window["resetsAt"].as_i64()?.checked_mul(1000)?;
+                    if at <= now { return None; }
+                    reset = reset.max(Some(at));
+                }
+                Some(used) if used >= 0.0 => {}
+                _ => complete = false,
+            }
+        }
+        (complete || reset.is_some()).then_some(reset)
+    }
+}
+
+/// Per-probe exclusions and the original account's window. The earliest
+/// candidate reset is a wake-up hint, never the identity's expiry.
+#[derive(Default)]
+pub(crate) struct QuotaCandidates {
+    pub excluded: Vec<String>,
+    pub source_reset_ms: Option<i64>,
+}
+impl std::ops::Deref for QuotaCandidates {
+    type Target = [String];
+    fn deref(&self) -> &[String] { &self.excluded }
+}
+
 impl RunStatus {
     pub fn terminal(self) -> bool {
         matches!(self, Self::Stopped | Self::Failed | Self::Succeeded)
@@ -513,6 +644,11 @@ pub struct Artifact {
 #[serde(rename_all = "camelCase")]
 pub struct ManualReview {
     pub submitted_at: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub quota_wait_at_submission_ms: i64,
+    // Only written when accepting a verified reviewer or committing a quota switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_session: Option<String>,
     pub snapshot_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair: Option<ManualRepair>,
@@ -599,6 +735,18 @@ pub struct WorkflowRun {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub review_followup_closed: bool,
     pub reworks: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_wait: Option<QuotaWait>,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub total_quota_wait_ms: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub step_quota_elapsed_ms: i64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub quota_auto_resumes: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_exhausted_accounts: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quota_account_resets: BTreeMap<String, i64>,
     pub reason: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -643,8 +791,49 @@ impl WorkflowRun {
             .map_or(self.current_step, |repair| repair.review_step)
     }
 
+    pub(super) fn correction_origin(&self, attempt: &StepAttempt) -> Option<&StepAttempt> {
+        let index = self.attempts.iter().rposition(|a| a.dispatch_id == attempt.dispatch_id)?;
+        self.attempts[..index].iter().rev()
+            .take_while(|a| a.step_index == attempt.step_index)
+            .find(|a| a.format_corrections == 0)
+    }
+
     pub(super) fn timing_started_at(&self) -> i64 {
         self.manual_review.as_ref().map_or(self.created_at, |review| review.submitted_at)
+    }
+
+    pub(super) fn remaining_ms(&self, started: Option<i64>, now: i64) -> Option<u64> {
+        let active_wait = self.quota_wait.as_ref()
+            .filter(|_| self.status == RunStatus::WaitingQuota)
+            .map_or(0, |wait| now.saturating_sub(wait.entered_at_ms).max(0));
+        let baseline = self.manual_review.as_ref().map_or(0, |r| r.quota_wait_at_submission_ms);
+        let waited = self.total_quota_wait_ms.saturating_sub(baseline).max(0).saturating_add(active_wait);
+        self.definition.limits.remaining_ms_excluding(
+            self.timing_started_at(),
+            started.map(|at| at.saturating_sub(self.step_quota_elapsed_ms.max(0))),
+            now,
+            waited,
+        )
+    }
+
+    pub(super) fn finish_quota_wait(&mut self, now: i64) -> Option<QuotaWait> {
+        let wait = self.quota_wait.take()?;
+        if self.status == RunStatus::WaitingQuota {
+            self.total_quota_wait_ms = self.total_quota_wait_ms
+                .saturating_add(now.saturating_sub(wait.entered_at_ms).max(0));
+        }
+        Some(wait)
+    }
+
+    pub(super) fn clear_step_quota_state(&mut self) {
+        self.step_quota_elapsed_ms = 0;
+        self.reset_quota_routing();
+    }
+
+    pub(super) fn reset_quota_routing(&mut self) {
+        self.quota_auto_resumes = 0;
+        self.quota_exhausted_accounts.clear();
+        self.quota_account_resets.clear();
     }
 
     pub(super) fn manual_review_snapshot_pending(&self) -> bool {
@@ -764,6 +953,143 @@ impl WorkflowRunView {
         Self {
             writer_check: run.status.terminal().then_some(check),
             run,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRunSummaryTarget {
+    pub engine: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRunSummaryStep {
+    pub id: String,
+    pub name: String,
+    pub role: Role,
+    pub target: WorkflowRunSummaryTarget,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRunSummaryDefinition {
+    pub name: String,
+    pub steps: Vec<WorkflowRunSummaryStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRunSummaryAttempt {
+    pub dispatch_id: String,
+    pub step_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    pub session_id: String,
+    pub status: AttemptStatus,
+    pub outbox: OutboxStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRunSummaryView {
+    pub id: String,
+    pub revision: u64,
+    pub summary: bool,
+    pub definition: WorkflowRunSummaryDefinition,
+    pub status: RunStatus,
+    pub current_step: usize,
+    pub requirement: String,
+    pub task_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_engine: Option<String>,
+    #[serde(default)]
+    pub sessions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub attempts: Vec<WorkflowRunSummaryAttempt>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_followup_closed: bool,
+    pub reason: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    writer_check: Option<WriterCheck>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct WorkflowRunSummaryRow {
+    pub id: String,
+    pub revision: u64,
+    pub definition: WorkflowRunSummaryDefinition,
+    pub status: RunStatus,
+    pub current_step: usize,
+    #[serde(default)]
+    pub requirement: String,
+    #[serde(default)]
+    pub task_title: Option<String>,
+    #[serde(default)]
+    pub list_engine: Option<String>,
+    #[serde(default)]
+    pub sessions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub last_step_attempt: Option<WorkflowRunSummaryAttempt>,
+    #[serde(default)]
+    pub last_attempt: Option<WorkflowRunSummaryAttempt>,
+    #[serde(default)]
+    pub review_followup_closed: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+impl WorkflowRunSummaryView {
+    pub(super) fn from_row(row: WorkflowRunSummaryRow, check: WriterCheck) -> Self {
+        let task_title = resolve_task_title(
+            row.task_title.as_deref(),
+            &row.requirement,
+            &row.definition.name,
+        );
+        let requirement = match row.requirement.char_indices().nth(500) {
+            Some((end, _)) => row.requirement[..end].to_owned(),
+            None => row.requirement,
+        };
+        let mut attempts = Vec::with_capacity(2);
+        if let Some(step_attempt) = row.last_step_attempt {
+            let duplicate = row
+                .last_attempt
+                .as_ref()
+                .is_some_and(|last| last.dispatch_id == step_attempt.dispatch_id);
+            if !duplicate {
+                attempts.push(step_attempt);
+            }
+        }
+        if let Some(last_attempt) = row.last_attempt {
+            attempts.push(last_attempt);
+        }
+        Self {
+            writer_check: row.status.terminal().then_some(check),
+            id: row.id,
+            revision: row.revision,
+            summary: true,
+            definition: row.definition,
+            status: row.status,
+            current_step: row.current_step,
+            requirement,
+            task_title,
+            list_engine: row.list_engine,
+            sessions: row.sessions,
+            attempts,
+            review_followup_closed: row.review_followup_closed,
+            reason: row.reason,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
         }
     }
 }

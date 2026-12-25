@@ -3,6 +3,8 @@
 mod binding;
 mod git_delivery;
 pub use git_delivery::*;
+mod images;
+pub use images::*;
 mod acceptance;
 pub use acceptance::*;
 mod schedules;
