@@ -27,6 +27,7 @@ use crate::quota::chatgpt_reset;
 use crate::store::{now_ms, Session, Store};
 use crate::wait::WaitState;
 
+mod desktop_repair;
 pub(crate) mod git_branch;
 pub mod push;
 pub mod relay;
@@ -123,6 +124,7 @@ pub trait MobileHost: Send + Sync + 'static {
     fn cancelled_reply_delivery(&self, _session: &str, _id: &str) -> Option<Value> { None }
     fn restore_delivery_preview(&self, _session: &str, _id: &str, _text: &str, _images: &[Value]) -> bool { false }
     fn resume_chatgpt_task(&self,_session:&str,_pause:&str,_check:bool)->Result<Value,String>{Err("此宿主不支持继续任务".into())}
+    fn chatgpt_task_recovery(&self,_body:&Value)->Result<Value,String>{Err("此宿主不支持自动换号续跑".into())}
     /// `tag` 是订阅者身份（`mobile:<clientId>`，与桌面的 `<窗口 label>:<来源>` 同一张表）。
     fn mirror_subscribe(&self, tag: &str, composer_id: &str) -> Result<Value, String>;
     fn mirror_unsubscribe(&self, tag: &str, composer_id: &str);
@@ -205,6 +207,21 @@ pub trait MobileHost: Send + Sync + 'static {
     }
     fn create_antigravity_session(&self, _cwd: &str, _model: Option<&str>) -> Result<Value, String> {
         Err("此宿主不支持新建 Antigravity 会话".into())
+    }
+    fn chatgpt_environment(&self) -> Result<Value, String> {
+        Err("此宿主不支持 ChatGPT 连接检查".into())
+    }
+    fn repair_chatgpt(&self, _confirm_restart: bool) -> Result<Value, String> {
+        Err("此宿主不支持 ChatGPT 连接修复".into())
+    }
+    fn antigravity_environment(&self) -> Result<Value, String> {
+        Err("此宿主不支持检查 Antigravity 连接".into())
+    }
+    fn repair_antigravity(&self, _confirm_restart: bool) -> Result<Value, String> {
+        Err("此宿主不支持修复 Antigravity 连接".into())
+    }
+    fn antigravity_quota_refresh(&self) -> Result<Value, String> {
+        Err("此宿主不支持刷新 Antigravity 额度".into())
     }
     fn antigravity_models(&self) -> Value {
         json!({ "ok": true, "models": [] })
@@ -546,7 +563,13 @@ impl MobileHost for TauriHost {
     fn client_accounts<'a>(
         &self, request: Value, authorize: &dyn Fn() -> Result<AccountAuthorization<'a>, String>,
     ) -> Result<Value, String> {
-        crate::client_accounts::handle_checked(&self.0.state::<Store>(), request, false, authorize)
+        crate::client_accounts::handle_checked_with_running(
+            &self.0.state::<Store>(),
+            request,
+            false,
+            authorize,
+            &|id| self.0.state::<WaitState>().is_replying(id),
+        )
     }
     fn chatgpt_reset_credit(&self, caller: chatgpt_reset::Caller, request: chatgpt_reset::Request) -> Result<Value, String> {
         chatgpt_reset::request(self.0.state::<Store>().dir().to_owned(), caller, request)
@@ -676,6 +699,16 @@ impl MobileHost for TauriHost {
         use tauri::Manager;
         crate::platforms::chatgpt_resume::resume(&self.0.state::<Store>(),&self.0.state::<WaitState>(),
             session,pause,check,crate::platforms::chatgpt_desktop::SendOrigin::Phone)
+    }
+
+    fn chatgpt_task_recovery(&self,body:&Value)->Result<Value,String>{
+        use tauri::Manager;
+        crate::platforms::chatgpt_native::task_recovery::control(
+            &self.0.state::<Store>(),
+            &self.0.state::<WaitState>(),
+            Some(self.0.clone()),
+            body,
+        )
     }
 
     fn update_busy_auto(&self, body: &Value) -> Result<Value, String> {
@@ -915,6 +948,24 @@ impl MobileHost for TauriHost {
         crate::platforms::antigravity_desktop::create_session(&self.0.state::<Store>(), cwd, model)
     }
 
+    fn chatgpt_environment(&self) -> Result<Value, String> {
+        crate::platforms::chatgpt_desktop::environment_status()
+    }
+    fn repair_chatgpt(&self, confirm_restart: bool) -> Result<Value, String> {
+        crate::platforms::chatgpt_desktop::repair_environment(confirm_restart)
+    }
+    fn antigravity_environment(&self) -> Result<Value, String> {
+        crate::platforms::antigravity_desktop::environment_status()
+    }
+
+    fn repair_antigravity(&self, confirm_restart: bool) -> Result<Value, String> {
+        crate::commands::repair_antigravity_connection(confirm_restart)
+    }
+
+    fn antigravity_quota_refresh(&self) -> Result<Value, String> {
+        crate::quota::refresh_antigravity_now();
+        Ok(crate::quota::cached_json()["antigravity"].clone())
+    }
     fn antigravity_models(&self) -> Value {
         crate::platforms::antigravity_desktop::model_picker_catalog(&self.0.state::<Store>())
             .unwrap_or_else(|error| json!({"ok":false,"models":[],"error":error}))
@@ -1329,6 +1380,8 @@ const OUTBOX_FILE: &str = "mobile-outbox.json";
 #[derive(Default)]
 struct Inner {
     security: secure::Security,
+    antigravity_repair: desktop_repair::Repairs,
+    chatgpt_repair: desktop_repair::Repairs,
     relay_origin: String,
     auth_paused: bool,
     auth_epoch: u64,
@@ -2468,6 +2521,14 @@ impl MobileState {
         inner.outbox.values().any(|queue| !queue.is_empty())
     }
 
+    pub(crate) fn has_outbox_for_session(&self, session: &str) -> bool {
+        let inner = self.inner.lock().expect("mobile lock poisoned");
+        inner
+            .outbox
+            .get(session)
+            .is_some_and(|queue| !queue.is_empty())
+    }
+
     pub(crate) fn outbox_session_ids(&self) -> BTreeSet<String> {
         self.inner.lock().expect("mobile lock poisoned").outbox.iter()
             .filter(|(_, queue)| !queue.is_empty()).map(|(id, _)| id.clone()).collect()
@@ -2939,6 +3000,7 @@ fn mobile_view_state_for_account(store: &Store, wait: &WaitState, view: Option<&
     attach_open_turn_tails(&mut sessions, &wait_snapshot, store);
     // 分支是检出状态，不进 sessions.json。列表元数据和打开中的全量帧都带上，
     // 手机副标题才能在全量历史还没到时就写出「项目 · 分支」。
+    let chatgpt_accounts = crate::client_accounts::chatgpt_account_overview(store);
     for session in sessions.iter_mut().chain(active_session.as_mut()) {
         if let Some(path) = session["workspace"].as_str() {
             if let Some(project) = store.workflow_groups.read().project_for(path) {
@@ -2946,6 +3008,7 @@ fn mobile_view_state_for_account(store: &Store, wait: &WaitState, view: Option<&
             }
         }
         stamp_git_branch(session);
+        chatgpt_accounts.stamp_session(session);
     }
     let quota = crate::quota::cached_json();
     let compose_catalog_scopes = crate::platforms::chatgpt_native::compose_catalog_scopes(store, &quota["chatgpt"]);
@@ -2962,7 +3025,10 @@ fn mobile_view_state_for_account(store: &Store, wait: &WaitState, view: Option<&
         "cdpConnected": desktop.cdp_up,
         "chatgptPortUp": crate::platforms::chatgpt_desktop::cached_port_up(),
         "antigravityPortUp": crate::platforms::antigravity_desktop::port_open(crate::platforms::antigravity_desktop::cdp_port()),
+        "antigravityRepairSupported": cfg!(any(windows, target_os = "macos")),
+        "antigravityQuotaRepairSupported": cfg!(any(windows, target_os = "macos")),
         "accountQuota": quota,
+        "chatgptActiveAccount": chatgpt_accounts.active_json(),
         "chatgptComposeCatalogScopes": compose_catalog_scopes,
         "quickCommandsRev": crate::quick_commands::published_rev(),
         "sessionRecycleVersions": recycle_versions,
@@ -3055,6 +3121,9 @@ fn session_meta(session: &Session) -> Value {
         "platform": session.extra.get("platform").cloned().unwrap_or(Value::Null),
         "clientForm": crate::client_catalog::session_form(session),
         "chatgptTransport": session.extra.get("chatgptTransport").cloned().unwrap_or(json!("desktop")),
+        "chatgptClientAccountBinding": session.extra.get(crate::platforms::chatgpt_native::ACCOUNT_BINDING)
+            .and_then(|v| v["id"].as_str())
+            .map(|id| json!({"id": id})),
         "chatgptLifecycle": session.extra.get(crate::platforms::chatgpt_lifecycle::FIELD),
         "sessionAutonomyMode": session.extra.get("sessionAutonomyMode").and_then(Value::as_str)
             .filter(|mode| matches!(*mode, "unattended" | "auto_reply" | "off")),
@@ -4027,6 +4096,7 @@ fn dispatch_context(state:&MobileState,host:&Arc<dyn MobileHost>,request:&Reques
             "/format-assets/linger-format.css" => return asset_response("text/css; charset=utf-8", include_bytes!("../../../frontend/assets/linger-format.css")),
             "/format-assets/linger-chatgpt-mirror.js" => return asset_response("text/javascript; charset=utf-8", include_bytes!("../../../frontend/assets/linger-chatgpt-mirror.js")),
             "/format-assets/linger-antigravity-mirror.js" => return asset_response("text/javascript; charset=utf-8", include_bytes!("../../../frontend/assets/linger-antigravity-mirror.js")),
+            "/format-assets/linger-antigravity-send.js" => return asset_response("text/javascript; charset=utf-8", include_bytes!("../../../frontend/assets/linger-antigravity-send.js")),
             "/format-assets/linger-chatgpt-resume.js" => return asset_response("text/javascript; charset=utf-8", include_bytes!("../../../frontend/assets/linger-chatgpt-resume.js")),
             "/format-assets/linger-chatgpt-lifecycle.js" => return asset_response("text/javascript; charset=utf-8", include_bytes!("../../../frontend/assets/linger-chatgpt-lifecycle.js")),
             "/format-assets/linger-chatgpt-resume.css" => return asset_response("text/css; charset=utf-8", include_bytes!("../../../frontend/assets/linger-chatgpt-resume.css")),
@@ -4137,16 +4207,72 @@ fn dispatch_context(state:&MobileState,host:&Arc<dyn MobileHost>,request:&Reques
 
     match (request.method.as_str(), request.path.as_str()) {
         ("POST", "/api/client-accounts") => {
-            if request.body.len() > 2048 {
+            if request.body.len() > 8192 {
                 return json_response(413, &json!({"error":"请求过长"}));
             }
             let Ok(body) = serde_json::from_str::<Value>(&request.body) else {
                 return json_response(400, &json!({"error":"无效的账号请求"}));
             };
-            if !matches!(body["action"].as_str(), Some("list" | "select" | "auto" | "reorder"))
+            // Assisted alignment is a readback + local default preference only;
+            // it never changes desktop authentication or accepts login material.
+            let align = body["action"] == "alignDesktop";
+            let refresh_quota = body["action"] == "refreshQuota";
+            let codex = body.get("clientId").is_none() || body["clientId"] == "chatgpt";
+            let scoped_action = align || refresh_quota;
+            let scoped = (align && codex)
+                || (refresh_quota && (codex || body["clientId"] == "antigravity"));
+            let switch_action = codex
+                && matches!(
+                    body["action"].as_str(),
+                    Some("switchPreview" | "switchAccount" | "switchStatus" | "cancelSwitch")
+                )
+                && body.as_object().is_some_and(|fields| {
+                    fields.keys().all(|key| {
+                        matches!(
+                            key.as_str(),
+                            "action"
+                                | "clientId"
+                                | "id"
+                                | "revision"
+                                | "operationId"
+                                | "scope"
+                                | "waitForIdle"
+                                | "allowRestart"
+                                | "syncDefaultCli"
+                        )
+                    })
+                });
+            let task_resume_policy_action = codex
+                && body["action"] == "taskResumePolicy"
+                && body.as_object().is_some_and(|fields| {
+                    fields.keys().all(|key| {
+                        matches!(
+                            key.as_str(),
+                            "action"
+                                | "clientId"
+                                | "revision"
+                                | "enabled"
+                                | "allowedAccountIds"
+                                | "allowedWorkspaces"
+                        )
+                    })
+                });
+            // Native shared usage is read-only and is not desktop discovery.
+            // No account ID, profile, login material, or registration ticket.
+            let current_quota = body["action"] == "readCurrentQuota"
+                && matches!(body["clientId"].as_str(), Some("grok" | "cursor"))
+                && body.as_object().is_some_and(|fields| fields.keys().all(|key|
+                    matches!(key.as_str(), "action" | "clientId" | "revision")));
+            if (!matches!(body["action"].as_str(), Some("list" | "select" | "auto" | "reorder" | "remove"))
+                && !scoped
+                && !current_quota
+                && !switch_action
+                && !task_resume_policy_action)
                 || body.get("path").is_some()
+                || (scoped_action && body.as_object().is_none_or(|fields|
+                    fields.keys().any(|key| !matches!(key.as_str(), "action" | "clientId" | "id" | "revision"))))
             {
-                return json_response(400, &json!({"error":"请在电脑端添加或移除客户端账号"}));
+                return json_response(400, &json!({"error":"请在电脑端添加客户端账号"}));
             }
             let Some(pairing) = state.reset_pairing() else {
                 return json_response(409, &json!({"ok":false,"error":"手机账号或配对已变化，请重新确认"}));
@@ -4281,6 +4407,23 @@ fn dispatch_context(state:&MobileState,host:&Arc<dyn MobileHost>,request:&Reques
             match host.resume_chatgpt_task(session,pause,body["checkOnly"].as_bool().unwrap_or(false)) {
                 Ok(value)=>json_response(if value["ok"]==false{409}else{200},&value),
                 Err(error)=>json_response(409,&json!({"ok":false,"deliveryRejected":true,"error":error})),
+            }
+        }
+        ("POST", "/api/chatgpt/task-recovery") => {
+            let body = parse_body(&request.body);
+            let action = body["action"].as_str().unwrap_or("");
+            if !matches!(action, "status" | "checkNow" | "pause" | "resume" | "stop" | "verify" | "capabilities") {
+                return json_response(400, &json!({"ok":false,"error":"无效的续跑操作"}));
+            }
+            if matches!(action, "checkNow" | "resume") {
+                let session = body["sessionId"].as_str().unwrap_or("");
+                if !session.is_empty() && state.outbox_len(session) > 0 {
+                    return json_response(409, &json!({"ok":false,"error":"会话还有待发消息，请先处理待发队列"}));
+                }
+            }
+            match host.chatgpt_task_recovery(&body) {
+                Ok(value) => json_response(200, &value),
+                Err(error) => json_response(409, &json!({"ok":false,"error":error})),
             }
         }
         ("POST", "/api/chatgpt/lifecycle") => {
@@ -4571,6 +4714,13 @@ fn dispatch_context(state:&MobileState,host:&Arc<dyn MobileHost>,request:&Reques
             }
         }
         ("GET", "/api/claude/models") => json_response(200, &host.claude_models()),
+        ("GET", "/api/chatgpt/environment") | ("GET" | "POST", "/api/chatgpt/repair") |
+        ("GET", "/api/antigravity/environment") | ("GET" | "POST", "/api/antigravity/repair") => {
+            desktop_repair::dispatch(state, host, request, relay_generation, _gate)
+        }
+        ("GET" | "POST", "/api/antigravity/quota-refresh") => {
+            desktop_repair::dispatch_quota(state, host, request, relay_generation, _gate)
+        }
         ("GET", "/api/antigravity/models") => json_response(200, &host.antigravity_models()),
         ("GET", "/api/kiro/models") => json_response(200, &host.kiro_models()),
         ("GET", "/api/antigravity/summaries") => json_response(200, &host.antigravity_summaries()),
@@ -5322,12 +5472,14 @@ pub(crate) struct Request {
 /// 请求体上限。除发图以外的接口仍是 1MB：同一 Wi-Fi 上任何设备发一个巨大的
 /// `Content-Length` 不能让桌面按它说的分配内存。
 const MAX_BODY_BYTES: usize = 1_048_576;
-/// 只放宽发图的两个入口：`POST /api/reply` 和新建会话的 `POST /api/compose`。
+/// 只放宽发图的入口：`POST /api/reply`、新建会话的 `POST /api/compose` 和带图自动执行的 `POST /api/session-autonomy`。
 /// 桌面一次最多 8 张、每张 base64 12MB，再留 1MB 给正文和 JSON。
 const MAX_REPLY_BODY_BYTES: usize = 8 * 12 * 1024 * 1024 + MAX_BODY_BYTES;
 
 fn body_limit(method: &str, path: &str) -> usize {
-    if method == "POST" && (path == "/api/reply" || path == "/api/compose") {
+    if method == "POST"
+        && (path == "/api/reply" || path == "/api/compose" || path == "/api/session-autonomy")
+    {
         MAX_REPLY_BODY_BYTES
     } else {
         MAX_BODY_BYTES
@@ -9659,6 +9811,7 @@ mod tests {
         let port = spawn_server(&state, Arc::clone(&host));
 
         assert_eq!(body_limit("POST", "/api/compose"), MAX_REPLY_BODY_BYTES);
+        assert_eq!(body_limit("POST", "/api/session-autonomy"), MAX_REPLY_BODY_BYTES);
         assert_eq!(body_limit("POST", "/api/grok/create"), MAX_BODY_BYTES);
         // 非发图接口：声称 8 MiB、实际只发几个字节，不等正文读完就按 413 打回。
         // `/api/compose` 现在跟回复一样能带图，不能再拿它当 1MB 闸门。
@@ -10241,7 +10394,7 @@ mod tests {
             let send = |method, path| {
                 dispatch_context(&state, &host, &request(method, path, auth), transport, generation)
             };
-            for path in ["/api/compose", "/api/reply"] {
+            for path in ["/api/compose", "/api/reply", "/api/antigravity/repair", "/api/chatgpt/repair", "/api/antigravity/quota-refresh"] {
                 let Dispatch::Response(response) = send("POST", path) else { panic!("expected response"); };
                 assert_eq!(response.status, 409);
                 let body: Value = serde_json::from_slice(&response.body).unwrap();
@@ -10312,15 +10465,71 @@ mod tests {
         action.body = json!({"action":"reorder","revision":0,"ids":[]}).to_string();
         // The paired caller reaches the registry's validation. An empty registry has no order.
         assert_eq!(status_of(dispatch(&state, &host, &action, Transport::Local)), 409);
+        action.body = json!({"action":"remove","revision":0,"id":"missing"}).to_string();
+        assert_eq!(status_of(dispatch(&state, &host, &action, Transport::Local)), 409);
+        // A paired assisted-alignment request reaches registry validation, not
+        // the mobile registration gate. No target is available in this store.
+        action.body = json!({"action":"alignDesktop","revision":0,"id":"missing"}).to_string();
+        assert_eq!(status_of(dispatch(&state, &host, &action, Transport::Local)), 409);
+        action.body = json!({"action":"refreshQuota","revision":0,"id":"missing"}).to_string();
+        assert_eq!(status_of(dispatch(&state, &host, &action, Transport::Local)), 409);
+        action.body = json!({"action":"refreshQuota","clientId":"antigravity","revision":0,"id":"missing"}).to_string();
+        assert_eq!(status_of(dispatch(&state, &host, &action, Transport::Local)), 409);
+        for client in ["grok", "cursor"] {
+            action.body = json!({"action":"list","clientId":client}).to_string();
+            let listed = dispatch(&state, &host, &action, Transport::Local);
+            assert_eq!(status_of(listed), 200);
+            // Test builds never invoke the real Grok CLI. The paired request
+            // reaches the display-only probe and returns unavailable, not a
+            // ticket; revision mismatch is rejected before probing.
+            action.body = json!({"action":"readCurrentQuota","clientId":client,"revision":0}).to_string();
+            let Dispatch::Response(response) = dispatch(&state, &host, &action, Transport::Local) else { panic!("quota response"); };
+            assert_eq!(response.status, 200);
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(body["clientId"], client);
+            assert_eq!(body["status"], "unavailable");
+            assert!(body.get("candidateId").is_none());
+            assert!(body.get("label").is_none());
+            action.body = json!({"action":"readCurrentQuota","clientId":client,"revision":1}).to_string();
+            assert_eq!(status_of(dispatch(&state, &host, &action, Transport::Local)), 409);
+        }
+        action.body = json!({"action":"readCurrentQuota","clientId":"grok","revision":0}).to_string();
+        action.query.clear();
+        assert_eq!(status_of(dispatch(&state, &host, &action, Transport::Local)), 401);
+        action.query = "relayAuth=1".into();
+        assert_eq!(status_of(dispatch(&state, &host, &action, Transport::Local)), 401, "local requests may not spoof relay auth");
+        action.query = "k=unrelated-device".into();
+        assert_eq!(status_of(dispatch(&state, &host, &action, Transport::Local)), 401);
+        let generation = state.inner.lock().unwrap().relay.generation;
+        action.query = "relayAuth=1".into();
+        assert_eq!(status_of(dispatch_context(&state, &host, &action, Transport::RelayEncrypted, Some(generation.wrapping_add(1)))), 409);
+        action.query = "k=account-controls-key".into();
         for body in [
             json!({"action":"register","path":"/some/profile"}),
             json!({"action":"detectCurrent","revision":0}),
+            json!({"action":"readCurrentQuota","revision":0}),
+            json!({"action":"readCurrentQuota","clientId":"chatgpt","revision":0}),
+            json!({"action":"readCurrentQuota","clientId":"grok-bot","revision":0}),
+            json!({"action":"readCurrentQuota","clientId":"grok","revision":0,"id":"other"}),
+            json!({"action":"readCurrentQuota","clientId":"cursor","revision":0,"path":"/fixture"}),
+            json!({"action":"readCurrentQuota","clientId":"cursor","revision":0,"token":"invalid"}),
             json!({"action":"registerCurrent","revision":0,"candidateId":"test"}),
             json!({"action":"select","id":"test","path":"/some/profile"}),
             json!({"action":"select","clientId":"claude","id":"test","path":"/some/profile"}),
+            json!({"action":"alignDesktop","clientId":"claude","id":"test","revision":0}),
+            json!({"action":"alignDesktop","clientId":"antigravity","id":"test","revision":0}),
+            json!({"action":"alignDesktop","id":"test","revision":0,"path":"/some/profile"}),
+            json!({"action":"alignDesktop","id":"test","revision":0,"command":"unsupported"}),
+            json!({"action":"refreshQuota","clientId":"claude","id":"test","revision":0}),
+            json!({"action":"refreshQuota","clientId":"grok","id":"test","revision":0}),
+            json!({"action":"refreshQuota","clientId":"cursor","id":"test","revision":0}),
+            json!({"action":"refreshQuota","clientId":"antigravity","id":"test","revision":0,"path":"/some/profile"}),
+            json!({"action":"refreshQuota","clientId":"antigravity","id":"test","revision":0,"token":"invalid"}),
+            json!({"action":"refreshQuota","id":"test","revision":0,"path":"/some/profile"}),
+            json!({"action":"refreshQuota","id":"test","revision":0,"token":"invalid"}),
             json!({"action":"login"}),
             json!({"action":"login","clientId":"claude"}),
-            json!({"action":"remove","id":"test"}),
+            json!({"action":"remove","id":"test","path":"/some/profile"}),
             json!({"action":"reorder","revision":0,"ids":[],"path":"/some/profile"}),
         ] {
             action.body = body.to_string();

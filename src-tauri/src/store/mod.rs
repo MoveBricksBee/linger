@@ -69,6 +69,35 @@ pub struct Message {
     pub extra: Map<String, Value>,
 }
 
+fn split_leading_embedded_images(body: &str) -> (&str, &str) {
+    let mut offset = 0usize;
+    let mut saw_image = false;
+    for line in body.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let is_image = trimmed
+            .strip_prefix("![")
+            .and_then(|rest| rest.split_once("](data:"))
+            .and_then(|(name, rest)| {
+                let (mime, tail) = rest.split_once(";base64,")?;
+                let data = tail.strip_suffix(')')?.trim();
+                (!name.contains('\n') && !data.is_empty() && mime.starts_with("image/")).then_some(())
+            })
+            .is_some();
+        if is_image {
+            saw_image = true;
+            offset += line.len();
+        } else if saw_image && trimmed.is_empty() {
+            offset += line.len();
+        } else {
+            break;
+        }
+    }
+    if !saw_image {
+        return ("", body);
+    }
+    (body[..offset].trim_end_matches('\n'), &body[offset..])
+}
+
 impl Message {
     /// Present host deliveries while retaining their exact receipts for recovery.
     pub(crate) fn display(&self, dispatch: Option<&str>, autonomy: bool) -> std::borrow::Cow<'_, Self> {
@@ -80,11 +109,16 @@ impl Message {
             });
         }
         if !autonomy { return Cow::Borrowed(self); }
-        let Some((_, task)) = self.body.split_once("\n需求：") else { return Cow::Borrowed(self); };
+        let (images, text) = split_leading_embedded_images(&self.body);
+        let Some((_, task)) = text.split_once("\n需求：") else { return Cow::Borrowed(self); };
         let Some((requirement, report)) = task.rsplit_once("\n逻辑goalId=") else { return Cow::Borrowed(self); };
-        let stage = if self.body.lines().any(|line| line.starts_with("当前为验收准备阶段")) { "自动执行 · 准备验收" } else { "自动执行 · 继续任务" };
+        let stage = if text.lines().any(|line| line.starts_with("当前为验收准备阶段")) { "自动执行 · 准备验收" } else { "自动执行 · 继续任务" };
         let mut display = self.clone();
-        display.body = format!("{stage}\n{}", requirement.trim());
+        display.body = if images.is_empty() {
+            format!("{stage}\n{}", requirement.trim())
+        } else {
+            format!("{images}\n\n{stage}\n{}", requirement.trim())
+        };
         display.extra.insert("autonomyControl".into(), Value::Bool(true));
         if let Some((identity, _)) = report.split_once('。') {
             display.extra.insert("autonomyIdentity".into(), Value::String(identity.to_owned()));
@@ -102,7 +136,8 @@ impl Session {
     pub(crate) fn autonomy_delivery_check(&self) -> impl FnMut(&Message) -> bool + '_ {
         let mut legacy = None;
         move |message| {
-            if message.role != "user" || !message.body.starts_with("[Linger 主机托管初始化 protocol v1]\n") {
+            let (_, text) = split_leading_embedded_images(&message.body);
+            if message.role != "user" || !text.starts_with("[Linger 主机托管初始化 protocol v1]\n") {
                 return false;
             }
             let stamped = message.extra.get("autonomyControl") == Some(&Value::Bool(true)) ||

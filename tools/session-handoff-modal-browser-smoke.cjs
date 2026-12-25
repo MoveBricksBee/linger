@@ -185,9 +185,60 @@ async function checkAdvanced(browser, desktop, size) {
   } finally { await page.close(); }
 }
 
-(async () => {
-  const browser = await browserRuntime.puppeteer().launch({ executablePath: browserRuntime.browserPath(), headless: true });
+async function checkPendingSelections(browser) {
+  const page = await pageFor(browser, true, {width:1120,height:800});
   try {
+    const click = async selector => {
+      await page.waitForSelector(selector);
+      await page.$eval(selector, el => el.click());
+    };
+    const choose = async (role, value) => {
+      await click('[data-role="target-'+role+'"]');
+      await click('[data-option-value="'+value+'"]');
+    };
+    const begin = async () => {
+      await click('#open-a');
+      await click('[data-target-mode="create_new"]');
+      await page.waitForSelector('.lsh-advanced-toggle');
+    };
+    const submit = async () => {
+      await click('.lsh-footer .lsh-btn--primary:not([disabled])');
+      return page.evaluate(()=>window.fixture.events.start.at(-1).targetCreate);
+    };
+    await begin();
+    await click('.lsh-advanced-toggle');
+    await page.waitForSelector('[data-role="target-model"]');
+    await page.evaluate(()=>window.fixture.holdPreview());
+    await click('[data-role="handoff-compose-mode-context_file"]');
+    await choose('model','short-model');
+    await page.evaluate(()=>window.fixture.resolvePreview());
+    assert.equal((await submit()).model,'short-model','late preview preserves newer advanced edits');
+
+    await begin();
+    await click('.lsh-advanced-toggle');
+    await choose('model','short-model');
+    await choose('effort','low');
+    await choose('workspace','/proj/a');
+    const spec = await submit();
+    assert.equal(spec.workspace,'/proj/a');
+    assert.equal(spec.model,undefined);
+    assert.equal(spec.effort,undefined);
+
+    await begin();
+    await click('[data-new-client="grok"]');
+    await click('.lsh-advanced-toggle');
+    await page.waitForSelector('[data-role="target-model"]');
+    assert.equal(await page.$('[data-role="target-effort"]'),null);
+    await choose('model','long-model');
+    await choose('effort','high');
+    assert.equal((await submit()).effort,'high');
+  } finally { await page.close(); }
+}
+
+(async () => {
+  const browser = await browserRuntime.puppeteer().launch({ executablePath: browserRuntime.browserPath(), headless: true, windowsHide: true });
+  try {
+    await checkPendingSelections(browser);
     for (const [desktop,size] of [[true,{width:1000,height:700}],[false,{width:320,height:568,isMobile:true,hasTouch:true}],[false,{width:390,height:844,isMobile:true,hasTouch:true}],[false,{width:568,height:320,isMobile:true,hasTouch:true}]]) {
       await checkAdvanced(browser,desktop,size);
     }

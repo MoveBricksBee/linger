@@ -269,7 +269,8 @@ fn cursor_desktop(store: &Store) -> Value {
     }
     #[cfg(not(windows))]
     {
-        named_desktop("Cursor")
+        let current = named_desktop("Grok Build");
+        if current["status"] == "detected" { current } else { named_desktop("Cursor") }
     }
 }
 

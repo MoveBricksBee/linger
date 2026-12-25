@@ -113,6 +113,12 @@ pub(super) fn start_in_client(
         repair_receipts: BTreeMap::new(),
         review_followup_closed: false,
         reworks: BTreeMap::new(),
+        quota_wait: None,
+        total_quota_wait_ms: 0,
+        step_quota_elapsed_ms: 0,
+        quota_auto_resumes: 0,
+        quota_exhausted_accounts: Vec::new(),
+        quota_account_resets: Default::default(),
         reason: None,
         created_at: now,
         updated_at: now,
@@ -183,6 +189,104 @@ fn queue(run: &mut WorkflowRun, now: i64, correction: Option<(&str, &str)>) -> R
     Ok(())
 }
 
+pub const MAX_QUOTA_RESUMES: u32 = 5;
+pub const QUOTA_RECHECK_INTERVAL_MS: i64 = 5 * 60_000;
+pub const QUOTA_UNKNOWN_RESET_RECHECK_MS: i64 = 60_000;
+
+pub fn next_quota_check_at(reset_at_ms: Option<i64>, now: i64) -> i64 {
+    if let Some(reset) = reset_at_ms.filter(|reset| *reset > now) {
+        reset.min(now.saturating_add(QUOTA_RECHECK_INTERVAL_MS)).max(now.saturating_add(1_000))
+    } else {
+        now.saturating_add(QUOTA_UNKNOWN_RESET_RECHECK_MS)
+    }
+}
+
+fn enter_quota_wait(
+    run: &mut WorkflowRun,
+    source: QuotaWaitSource,
+    reason: String,
+    reset_at_ms: Option<i64>,
+    now: i64,
+) -> bool {
+    if run.definition.limits.quota_policy != QuotaPolicy::WaitAndResume
+        || run.quota_auto_resumes >= MAX_QUOTA_RESUMES
+    {
+        return false;
+    }
+    let Some(step) = run.definition.steps.get(run.current_step) else {
+        return false;
+    };
+    let Some(session_id) = run.sessions.get(&step.id).cloned() else {
+        return false;
+    };
+    if let Some(started) = run.active_attempt().and_then(|a| a.started_at) {
+        run.step_quota_elapsed_ms = run.step_quota_elapsed_ms
+            .saturating_add(now.saturating_sub(started).max(0));
+    }
+    // A receipt can race a user pause, including while send() is outside the DB lock.
+    if run.status == RunStatus::Paused {
+        run.reason = Some("quota_wait_paused".into());
+    } else {
+        run.status = RunStatus::WaitingQuota;
+        run.reason = Some(format!("waiting_quota:{reason}"));
+    }
+    run.quota_wait = Some(QuotaWait {
+        engine: step.target.engine.clone(),
+        session_id,
+        step_index: run.current_step,
+        account_id: None,
+        model: step.target.model.clone(),
+        source,
+        reason,
+        reset_at_ms,
+        next_check_at_ms: now,
+        probe_attempts: 0,
+        auto_resumes: run.quota_auto_resumes,
+        switched_accounts: run.quota_exhausted_accounts.clone(),
+        entered_at_ms: now,
+        last_note: None,
+    });
+    true
+}
+
+fn quota_continuation_prefix(role: Role, switched_account: bool) -> &'static str {
+    if role == Role::Execute {
+        if switched_account {
+            "[Quota Recovery Notice] This execution is continuing in a new session on a backup account after the previous account hit its quota limit. Inspect the current workspace and existing uncommitted changes first, preserve valid progress, complete the remaining work, and avoid blindly reverting edits.\n\n"
+        } else {
+            "[Quota Recovery Notice] The previous attempt for this step was interrupted by client quota exhaustion. Inspect the current workspace and existing uncommitted changes first, preserve valid progress, complete the remaining work, and avoid blindly reverting edits.\n\n"
+        }
+    } else if role == Role::Review && switched_account {
+        "[Quota Recovery Notice] This review is continuing in a new session on a backup account after the previous account hit its quota limit. Read the full supplied evidence for this snapshot before issuing your verdict.\n\n"
+    } else {
+        "[Quota Recovery Notice] The previous attempt for this step was interrupted by client quota exhaustion. Produce the complete deliverable for this step and finish with the required linger-workflow-result block.\n\n"
+    }
+}
+
+fn queue_quota_retry(run: &mut WorkflowRun, source: QuotaWaitSource, switched_account: bool, now: i64) -> Result<()> {
+    if let Some(previous) = run.active_attempt().filter(|a| a.format_corrections > 0) {
+        let original = run.correction_origin(previous).ok_or("correction_snapshot_missing")?;
+        let body = run.artifacts.iter().find(|artifact|
+            artifact.dispatch_id == original.dispatch_id && Some(&artifact.id) == original.artifact_id.as_ref()
+            && artifact.code_snapshot_id == previous.correction_snapshot_id
+        ).ok_or("correction_artifact_missing")?.body.clone();
+        // Only regenerate the result contract and dispatch ID. A quota retry
+        // never authorizes another edit or another verification command.
+        return queue(run, now, Some((&body, "Correct the previous result format")));
+    }
+    queue(run, now, None)?;
+    if source == QuotaWaitSource::TurnFailed || switched_account {
+        let role = run.definition.steps[run.current_step].role;
+        let prefix = quota_continuation_prefix(role, switched_account);
+        let attempt = run.attempts.last_mut().ok_or("attempt_missing")?;
+        let prompt = format!("{prefix}{}", attempt.prompt);
+        context::ensure_size(&prompt)?;
+        attempt.prompt_hash = context::hash(&prompt);
+        attempt.prompt = prompt;
+    }
+    Ok(())
+}
+
 /// Transactionally claim the intent before contacting the transport. Duplicate
 /// ticks cannot both send. The adapter call happens after the DB lock is freed.
 pub fn dispatch(
@@ -199,9 +303,14 @@ pub fn dispatch(
         if run.manual_review_snapshot_pending() {
             return Err("workflow_manual_review_snapshot_pending".into());
         }
-        if run.definition.limits.remaining_ms(run.timing_started_at(), None, now) == Some(0) {
+        if run.remaining_ms(None, now) == Some(0) {
             run.status = RunStatus::NeedsInput;
             run.reason = Some("run_timeout".into());
+            return Ok(true);
+        }
+        if run.remaining_ms(Some(now), now) == Some(0) {
+            run.status = RunStatus::NeedsInput;
+            run.reason = Some("workflow_timeout".into());
             return Ok(true);
         }
         let attempt = run.attempts.last_mut().ok_or("attempt_missing")?;
@@ -299,6 +408,25 @@ pub fn record_receipt(
                     RunStatus::NeedsInput
                 };
                 run.reason = Some(reason.clone());
+            }
+            DeliveryReceipt::QuotaRejected { reason, reset_at_ms } => {
+                attempt.outbox = OutboxStatus::Rejected;
+                attempt.status = if stopping {
+                    AttemptStatus::Cancelled
+                } else {
+                    AttemptStatus::Failed
+                };
+                if stopping {
+                    run.status = RunStatus::Stopped;
+                    run.reason = Some(reason.clone());
+                } else if !enter_quota_wait(run, QuotaWaitSource::PreSendRejected, reason.clone(), *reset_at_ms, now) {
+                    run.status = RunStatus::NeedsInput;
+                    run.reason = Some(if run.quota_auto_resumes >= MAX_QUOTA_RESUMES {
+                        format!("quota_resume_limit_reached:{reason}")
+                    } else {
+                        reason.clone()
+                    });
+                }
             }
             other => {
                 attempt.outbox = OutboxStatus::Unknown;
@@ -445,6 +573,19 @@ pub fn observe(
             let summary = format!("client_turn_failed:{}", event.body);
             if event.page_interrupted() {
                 finish_paging_interruption(run, event, confirmed, with_checkpoint(summary), now);
+            } else if let Some(adapter::DeliveryFailure::QuotaExhausted { reason, reset_at_ms, account_id }) = &event.failure {
+                if enter_quota_wait(run, QuotaWaitSource::TurnFailed, reason.clone(), *reset_at_ms, now) {
+                    if let Some(wait) = &mut run.quota_wait {
+                        wait.account_id = account_id.clone();
+                    }
+                } else {
+                    run.status = RunStatus::NeedsInput;
+                    run.reason = Some(if run.quota_auto_resumes >= MAX_QUOTA_RESUMES {
+                        format!("quota_resume_limit_reached:{reason}")
+                    } else {
+                        summary
+                    });
+                }
             } else {
                 run.status = RunStatus::NeedsInput;
                 run.reason = Some(summary);
@@ -552,6 +693,7 @@ pub fn observe(
             return Ok(true);
         }
         run.attempts.last_mut().unwrap().status = AttemptStatus::Succeeded;
+        run.clear_step_quota_state();
         run.outputs.insert(step_id.clone(), artifact_id.clone());
         run.reason = None;
         let chat_review = run.manual_review.as_ref().and_then(|review| review.repair.as_ref())
@@ -663,7 +805,7 @@ fn queue_review_resume(
     let Some(delay) = BACKOFF_MS.get(used).copied() else {
         return Err(format!("已用完 {used} 次自动续审，请核对分页记录后重试当前 Review。"));
     };
-    if run.definition.limits.remaining_ms(run.timing_started_at(), attempt.started_at, now)
+    if run.remaining_ms(attempt.started_at, now)
         .is_some_and(|remaining| remaining <= delay as u64)
     {
         return Err("运行或步骤的剩余时限不足，无法安排自动续审。".into());
@@ -699,6 +841,7 @@ fn rewind_for_repair(run: &mut WorkflowRun, index: usize) {
     let review = &run.definition.steps[run.current_step];
     *run.reworks.entry(review.id.clone()).or_default() += 1;
     run.current_step = index;
+    run.clear_step_quota_state();
     for step in &run.definition.steps[index..] {
         run.outputs.remove(&step.id);
     }
@@ -736,7 +879,11 @@ pub(super) fn manual_review_sessions(
     }
     let index = run.manual_review_step();
     let (artifact, attempt) = accepted_review(run, index)?;
-    let reviewer = resolve(&attempt.session_id)?;
+    // accepted_review verifies the historical artifact and its writer. A later
+    // reviewed binding may have changed while the new review was still pending.
+    let expected = run.manual_review.as_ref().and_then(|r| r.reviewer_session.as_deref())
+        .unwrap_or(&attempt.session_id);
+    let reviewer = resolve(expected)?;
     let step = &run.definition.steps[index];
     let bound = run.sessions.get(&step.id).ok_or("unresolved_session")?;
     if resolve(bound)? != reviewer {
@@ -802,7 +949,7 @@ pub(super) fn submit_manual_review(
     let snapshot_writers = if executor.is_some() { Default::default() } else { writers };
     repo.submit_manual_review(id, revision, now, event, &snapshot_writers, |run| {
         let review_step = run.manual_review_step();
-        run.adopt_session(review_step, reviewer);
+        run.adopt_session(review_step, reviewer.clone());
         // Keep the last repair from hosts that only persisted it on the current review.
         if let Some(prior) = run.manual_review.as_ref().and_then(|review| review.repair.as_ref()) {
             run.repair_receipts.entry(prior.source_revision).or_insert_with(|| prior.clone());
@@ -833,7 +980,12 @@ pub(super) fn submit_manual_review(
         if let Some(receipt) = &repair {
             run.repair_receipts.insert(revision, receipt.clone());
         }
-        run.manual_review = Some(ManualReview { submitted_at: now, snapshot_pending, repair });
+        run.clear_step_quota_state();
+        run.manual_review = Some(ManualReview {
+            submitted_at: now, snapshot_pending, repair,
+            reviewer_session: Some(reviewer),
+            quota_wait_at_submission_ms: run.total_quota_wait_ms,
+        });
         run.status = RunStatus::Running;
         run.reason = snapshot_pending.then(|| "manual_review_preparing".into());
         queue(run, now, None)
@@ -889,7 +1041,7 @@ pub(super) fn validate_repair_target(run: &WorkflowRun, target: &str, now: i64) 
     {
         return Err("review_did_not_request_changes".into());
     }
-    if run.definition.limits.remaining_ms(run.timing_started_at(), None, now) == Some(0) { return Err("run_timeout".into()); }
+    if run.remaining_ms(None, now) == Some(0) { return Err("run_timeout".into()); }
     repair_step_index(run, Some(target))
 }
 
@@ -912,10 +1064,26 @@ pub(super) fn assign_repair_target(
     })
 }
 
+pub(super) fn queue_for_retarget(run: &mut WorkflowRun, now: i64) -> Result<()> {
+    let source = run
+        .finish_quota_wait(now)
+        .map(|wait| wait.source)
+        .unwrap_or(QuotaWaitSource::PreSendRejected);
+    run.reset_quota_routing();
+    queue_quota_retry(run, source, false, now)?;
+    run.status = RunStatus::Running;
+    run.reason = None;
+    Ok(())
+}
+
 pub fn pause(repo: &Repository, id: &str, revision: u64, now: i64) -> Result<WorkflowRun> {
     repo.update(id, revision, "paused", now, |run| {
-        if run.status != RunStatus::Running {
+        if !matches!(run.status, RunStatus::Running | RunStatus::WaitingQuota) {
             return Err("workflow_not_running".into());
+        }
+        if let Some(wait) = run.finish_quota_wait(now) {
+            run.quota_wait = Some(wait);
+            run.reason = Some("quota_wait_paused".into());
         }
         run.status = RunStatus::Paused;
         Ok(true)
@@ -927,14 +1095,158 @@ pub fn resume(repo: &Repository, id: &str, revision: u64, now: i64) -> Result<Wo
         if run.status != RunStatus::Paused {
             return Err("workflow_not_paused".into());
         }
-        if run.definition.limits.remaining_ms(run.timing_started_at(), None, now) == Some(0) {
+        if run.remaining_ms(None, now) == Some(0) {
             return Err("run_timeout".into());
         }
-        run.status = if run.current_step == run.definition.steps.len() {
-            RunStatus::Succeeded
+        if run.current_step == run.definition.steps.len() {
+            run.status = RunStatus::Succeeded;
+        } else if !run.has_in_flight()
+            && run.reason.as_deref() == Some("quota_wait_paused")
+            && run.active_attempt().is_some_and(|a| a.status == AttemptStatus::Failed)
+        {
+            if let Some(wait) = run.quota_wait.as_mut() {
+                wait.entered_at_ms = now;
+                wait.next_check_at_ms = now;
+                run.status = RunStatus::WaitingQuota;
+                run.reason = Some(format!("waiting_quota:{}", wait.reason));
+                return Ok(true);
+            }
+            // Legacy paused records did not retain a wait object.
+            let source = if run.active_attempt().is_some_and(|a| a.outbox == OutboxStatus::Rejected) {
+                QuotaWaitSource::PreSendRejected
+            } else {
+                QuotaWaitSource::TurnFailed
+            };
+            if !enter_quota_wait(run, source, "resumed_quota_check".into(), None, now) {
+                run.clear_step_quota_state();
+                queue_quota_retry(run, source, false, now)?;
+                run.status = RunStatus::Running;
+                run.reason = None;
+            }
         } else {
-            RunStatus::Running
+            if run.reason.as_deref() == Some("delivery_confirmed_not_sent") {
+                run.reason = None;
+            }
+            run.status = RunStatus::Running;
+        }
+        Ok(true)
+    })
+}
+
+pub fn update_quota_wait(
+    repo: &Repository,
+    id: &str,
+    revision: u64,
+    now: i64,
+    change: impl FnOnce(&mut WorkflowRun, &mut QuotaWait) -> Result<bool>,
+) -> Result<WorkflowRun> {
+    repo.update(id, revision, "quota_probe_updated", now, |run| {
+        if run.status != RunStatus::WaitingQuota {
+            return Ok(false);
+        }
+        let Some(mut wait) = run.quota_wait.take() else {
+            return Ok(false);
         };
+        let changed = change(run, &mut wait)?;
+        run.quota_wait = Some(wait);
+        Ok(changed)
+    })
+}
+
+pub fn quota_wait_to_needs_input(
+    repo: &Repository,
+    id: &str,
+    revision: u64,
+    reason: String,
+    now: i64,
+) -> Result<WorkflowRun> {
+    repo.update(id, revision, "quota_wait_exhausted", now, |run| {
+        if run.status != RunStatus::WaitingQuota {
+            return Ok(false);
+        }
+        run.finish_quota_wait(now);
+        run.status = RunStatus::NeedsInput;
+        run.reason = Some(reason);
+        Ok(true)
+    })
+}
+
+pub fn resume_from_quota(
+    repo: &Repository,
+    id: &str,
+    revision: u64,
+    now: i64,
+    switched: Option<(String, String, Option<String>)>,
+) -> Result<WorkflowRun> {
+    resume_with_window(repo, id, revision, now, switched, None)
+}
+
+pub(super) fn resume_with_window(
+    repo: &Repository, id: &str, revision: u64, now: i64,
+    switched: Option<(String, String, Option<String>)>, source_reset_ms: Option<i64>,
+) -> Result<WorkflowRun> {
+    let kind = if switched.is_some() { "quota_account_switched" } else { "quota_resumed" };
+    repo.update(id, revision, kind, now, |run| {
+        if run.status != RunStatus::WaitingQuota || run.has_in_flight() {
+            return Err("workflow_not_waiting_quota".into());
+        }
+        let wait = run.finish_quota_wait(now).ok_or("workflow_not_waiting_quota")?;
+        if run.remaining_ms(None, now) == Some(0) {
+            run.status = RunStatus::NeedsInput;
+            run.reason = Some("run_timeout".into());
+            return Ok(true);
+        }
+        run.quota_auto_resumes = run.quota_auto_resumes.saturating_add(1);
+        let switched_account = switched.is_some();
+        let switch_note = if let Some((session_id, label, exhausted_id)) = switched {
+            if let Some(old_id) = exhausted_id {
+                let reset = source_reset_ms.or(wait.reset_at_ms)
+                    .unwrap_or_else(|| now.saturating_add(QUOTA_UNKNOWN_RESET_RECHECK_MS));
+                run.quota_account_resets.insert(old_id.clone(), reset);
+                if !run.quota_exhausted_accounts.contains(&old_id) {
+                    run.quota_exhausted_accounts.push(old_id);
+                }
+            }
+            let step = &run.definition.steps[run.current_step];
+            let conflict = run.definition.steps.iter().any(|other| {
+                matches!((step.role, other.role), (Role::Execute, Role::Review) | (Role::Review, Role::Execute))
+                    && run.sessions.get(&other.id) == Some(&session_id)
+            });
+            if conflict {
+                return Err("review_requires_separate_session".into());
+            }
+            if step.role == Role::Review {
+                if let Some(review) = &mut run.manual_review {
+                    review.reviewer_session = Some(session_id.clone());
+                }
+            }
+            run.definition_history.push(run.definition.clone());
+            run.adopt_session(run.current_step, session_id);
+            validate_session_bindings(&run.definition, &run.sessions)?;
+            Some(format!("quota_switched_account:{label}"))
+        } else {
+            None
+        };
+        queue_quota_retry(run, wait.source, switched_account, now)?;
+        run.status = RunStatus::Running;
+        run.reason = switch_note;
+        Ok(true)
+    })
+}
+
+pub fn retry_quota_now(repo: &Repository, id: &str, revision: u64, now: i64) -> Result<WorkflowRun> {
+    repo.update(id, revision, "quota_retry_requested", now, |run| {
+        if run.status != RunStatus::WaitingQuota || run.has_in_flight() {
+            return Err("workflow_not_waiting_quota".into());
+        }
+        let wait = run.finish_quota_wait(now).ok_or("workflow_not_waiting_quota")?;
+        if run.remaining_ms(None, now) == Some(0) {
+            return Err("run_timeout".into());
+        }
+        run.reset_quota_routing();
+        queue_quota_retry(run, wait.source, false, now)?;
+        run.status = RunStatus::Running;
+        run.reason = None;
         Ok(true)
     })
 }
@@ -960,13 +1272,14 @@ pub(super) fn answer_review_question(
         if text.trim().is_empty() {
             return Err("empty_answer".into());
         }
-        if run.definition.limits.remaining_ms(run.timing_started_at(), None, now) == Some(0) {
+        if run.remaining_ms(None, now) == Some(0) {
             return Err("run_timeout".into());
         }
         if let Some(session) = session {
             run.adopt_session(run.current_step, session);
             validate_session_bindings(&run.definition, &run.sessions)?;
         }
+        run.clear_step_quota_state();
         run.record_answer(source_revision, text.clone());
         if let Some(attempt) = run.attempts.last_mut() {
             if attempt.outbox == OutboxStatus::Pending {
@@ -995,6 +1308,11 @@ pub fn stop(repo: &Repository, id: &str, revision: u64, now: i64) -> Result<Work
     repo.update(id, revision, "stop_requested", now, |run| {
         if run.status.terminal() {
             return Ok(false);
+        }
+        if run.finish_quota_wait(now).is_some()
+            || run.reason.as_deref().is_some_and(|r| r.starts_with("waiting_quota:") || r == "quota_wait_paused")
+        {
+            run.reason = None;
         }
         if run.has_in_flight() {
             run.status = RunStatus::Stopping;
@@ -1123,8 +1441,27 @@ pub fn reconcile(
         let stopping = run.status == RunStatus::Stopping;
         let after_receipt = status_after_reconciled_receipt(run);
         let reviewing = run.definition.steps.get(run.current_step).is_some_and(|step| step.role == Role::Review);
+        let silent_review = reviewing && run.definition.steps.get(run.current_step).is_some_and(|step|
+            step.target.engine == "chatgpt" && step.target.transport.as_deref() == Some("silent"));
+        let expired = run.remaining_ms(None, now) == Some(0);
         let attempt = run.attempts.last_mut().ok_or("attempt_missing")?;
         match observation {
+            DeliveryObservation::LegacyReviewConfigNotSent { dispatch_id }
+                if !stopping && silent_review && attempt.step_index == run.current_step
+                    && attempt.dispatch_id == dispatch_id && attempt.turn_id.is_none()
+                    && attempt.artifact_id.is_none() && attempt.status == AttemptStatus::Dispatching
+                    && attempt.outbox == OutboxStatus::Unknown =>
+            {
+                // A positive pre-send rejection is not an uncertain delivery. Keep
+                // the original evidence, prompt and dispatch. A second, modern
+                // configuration rejection enters NeedsInput rather than looping.
+                attempt.started_at = None;
+                attempt.status = AttemptStatus::Queued;
+                attempt.outbox = OutboxStatus::Pending;
+                attempt.not_before = now;
+                run.status = if expired { RunStatus::NeedsInput } else { RunStatus::Running };
+                run.reason = expired.then(|| "run_timeout".into());
+            }
             DeliveryObservation::ReviewEnded { dispatch_id, outcome }
                 if !stopping && reviewing && attempt.step_index == run.current_step
                     && dispatch_id == attempt.dispatch_id && attempt.turn_id.as_ref() == Some(&dispatch_id)
@@ -1182,11 +1519,11 @@ pub fn reconcile(
 
 pub fn check_timeout(repo: &Repository, id: &str, revision: u64, now: i64) -> Result<WorkflowRun> {
     repo.update(id, revision, "timeout", now, |run| {
-        if run.status.terminal() || run.status == RunStatus::Stopping {
+        if run.status.terminal() || matches!(run.status, RunStatus::Stopping | RunStatus::WaitingQuota) {
             return Ok(false);
         }
         let started = run.active_attempt().filter(|_| run.has_in_flight()).and_then(|a| a.started_at);
-        let expired = run.definition.limits.remaining_ms(run.timing_started_at(), started, now) == Some(0);
+        let expired = run.remaining_ms(started, now) == Some(0);
         if !expired {
             return Ok(false);
         }

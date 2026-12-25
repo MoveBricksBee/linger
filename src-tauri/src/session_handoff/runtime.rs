@@ -1,6 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -185,28 +186,57 @@ fn close_source_default(store: &Store, wait: &WaitState, record: &HandoffRecord)
     Ok(())
 }
 
-fn check_local_message_sent(store: &Store, session_id: &str, delivery_id: &str, expected: &str) -> bool {
-    let needle = expected.trim();
-    store.read(|data| {
-        data.sessions
-            .sessions
-            .iter()
-            .find(|s| s.id == session_id)
-            .is_some_and(|session| {
-                session.messages.iter().rev().take(12).any(|msg| {
-                    if msg.role != "user" {
-                        return false;
-                    }
-                    let id_hit = msg
-                        .extra
-                        .get("deliveryId")
-                        .or_else(|| msg.extra.get("chatgptNativeDeliveryId"))
-                        .and_then(Value::as_str)
-                        == Some(delivery_id);
-                    id_hit || (!needle.is_empty() && msg.body.trim() == needle)
-                })
+pub(super) fn check_delivery_receipt(
+    store: &Store,
+    wait: &WaitState,
+    session_id: &str,
+    delivery_id: &str,
+) -> ReconcileCheck {
+    let raw = crate::commands::read_reply_delivery_status(store, wait, session_id, delivery_id);
+    if let Some(ref receipt) = raw {
+        let flag = |key: &str| receipt.get(key).and_then(Value::as_bool) == Some(true);
+        let status = receipt.get("status").and_then(Value::as_str).unwrap_or("");
+        if !flag("deliveryUnknown") {
+            if flag("deliveryRejected") || flag("deliveryCancelled") || flag("notSent")
+                || receipt.get("delivered").and_then(Value::as_bool) == Some(false)
+                || matches!(status, "not_sent" | "rejected" | "failed" | "cancelled")
+            {
+                return ReconcileCheck::ConfirmedNotSent {
+                    detail: receipt.get("error").and_then(Value::as_str)
+                        .unwrap_or("客户端回执确认该消息未发出").to_string(),
+                    raw,
+                };
+            }
+            if flag("accepted") || flag("delivered")
+                || matches!(status, "accepted" | "delivered" | "sent" | "completed")
+            {
+                return ReconcileCheck::ConfirmedSent {
+                    detail: "已通过客户端回执确认投递成功".into(),
+                    raw,
+                };
+            }
+        }
+    }
+    // Identical text can belong to an earlier transfer. Only a matching ID is evidence.
+    let found = store.read(|data| {
+        data.sessions.sessions.iter().find(|s| s.id == session_id).is_some_and(|session| {
+            session.messages.iter().rev().any(|msg| {
+                msg.role == "user" && ["deliveryId", "chatgptNativeDeliveryId"].iter()
+                    .any(|key| msg.extra.get(*key).and_then(Value::as_str) == Some(delivery_id))
             })
-    })
+        })
+    });
+    if found {
+        return ReconcileCheck::ConfirmedSent {
+            detail: "本地会话记录已确认包含本次交接消息".into(),
+            raw,
+        };
+    }
+    ReconcileCheck::StillUnknown {
+        detail: raw.as_ref().and_then(|v| v.get("error")).and_then(Value::as_str)
+            .unwrap_or("暂无法从客户端回执确认是否送达，请查看目标会话后手动确认").to_string(),
+        raw,
+    }
 }
 
 impl DeliveryBackend for LiveDeliveryBackend {
@@ -301,53 +331,9 @@ impl DeliveryBackend for LiveDeliveryBackend {
         wait: &WaitState,
         session_id: &str,
         delivery_id: &str,
-        expected_text: &str,
+        _expected_text: &str,
     ) -> ReconcileCheck {
-        let raw = crate::commands::read_reply_delivery_status(store, wait, session_id, delivery_id);
-        if let Some(ref receipt) = raw {
-            let status = receipt
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let delivered = receipt.get("delivered").and_then(Value::as_bool);
-            let unknown = receipt.get("deliveryUnknown").and_then(Value::as_bool) == Some(true);
-            if delivered == Some(true)
-                || matches!(status, "accepted" | "delivered" | "sent" | "completed")
-            {
-                return ReconcileCheck::ConfirmedSent {
-                    detail: "已通过客户端回执确认投递成功".into(),
-                    raw,
-                };
-            }
-            if !unknown
-                && (delivered == Some(false)
-                    || receipt.get("notSent").and_then(Value::as_bool) == Some(true)
-                    || matches!(status, "not_sent" | "rejected" | "failed" | "cancelled"))
-            {
-                return ReconcileCheck::ConfirmedNotSent {
-                    detail: receipt
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("客户端回执确认该消息未发出")
-                        .to_string(),
-                    raw,
-                };
-            }
-        }
-        if check_local_message_sent(store, session_id, delivery_id, expected_text) {
-            return ReconcileCheck::ConfirmedSent {
-                detail: "本地会话记录已确认包含本次交接消息".into(),
-                raw,
-            };
-        }
-        ReconcileCheck::StillUnknown {
-            detail: raw
-                .as_ref()
-                .and_then(|v| v.get("error").and_then(Value::as_str))
-                .unwrap_or("暂无法从客户端回执确认是否送达，请查看目标会话后手动确认")
-                .to_string(),
-            raw,
-        }
+        check_delivery_receipt(store, wait, session_id, delivery_id)
     }
 
     fn close_source(&self, store: &Store, wait: &WaitState, record: &HandoffRecord) -> Result<()> {
@@ -558,12 +544,52 @@ impl DeliveryBackend for LiveDeliveryBackend {
     }
 }
 
+fn save_summary(path: &str, content: &str, placeholder: Option<&str>) -> Result<()> {
+    use std::io::{ErrorKind, Write};
+    let dest = Path::new(path);
+    let parent = dest.parent().ok_or("摘要路径无效")?;
+    let write = || -> std::io::Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(content.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        match fs::symlink_metadata(dest) {
+            Ok(meta) if meta.is_file() => {
+                let existing = fs::read(dest)?;
+                if existing == content.as_bytes() {
+                    return Ok(());
+                }
+                if placeholder != Some(sha256_hex(&existing).as_str()) {
+                    return Err(std::io::Error::new(ErrorKind::AlreadyExists, "文件已被更改，请移走同名文件后重试"));
+                }
+                tmp.persist(dest)?;
+            }
+            Ok(_) => return Err(std::io::Error::new(ErrorKind::AlreadyExists, "摘要路径不是普通文件")),
+            Err(e) if e.kind() == ErrorKind::NotFound => { tmp.persist_noclobber(dest)?; }
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    };
+    write().map_err(|e| format!("无法保存摘要 {path}：{e}"))
+}
+
+struct TurnSignal {
+    sequence: u64,
+    session_id: String,
+    body: Option<String>,
+}
+
+fn idle_retry_due(record: &HandoffRecord) -> bool {
+    // A real wait/turn event bypasses this polling interval.
+    !(0..5_000).contains(&crate::store::now_ms().saturating_sub(record.updated_at))
+}
+
 pub struct Runtime {
     repo: Mutex<Result<Repository>>,
     directory: PathBuf,
     wake_lock: Mutex<bool>,
     wake: Condvar,
-    signals: Mutex<VecDeque<(String, Option<String>)>>,
+    signals: Mutex<VecDeque<TurnSignal>>,
+    next_signal: AtomicU64,
     dispatch_lock: Mutex<()>,
     backend: Mutex<Option<Arc<dyn DeliveryBackend>>>,
     summary_timeout_ms: Mutex<i64>,
@@ -571,10 +597,12 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn open(directory: &Path) -> Self {
+        let mut next_signal = 1;
         let repo = Repository::open(&directory.join("session_handoff.db")).and_then(|mut repo| {
             // These phases are uncertain only when reopening persisted work.
             // A normal tick can see them while this process still owns the call.
             for mut record in repo.list_active()? {
+                next_signal = next_signal.max(record.summary_min_signal);
                 let revision = record.revision;
                 let event = match record.phase {
                     HandoffPhase::Prepared | HandoffPhase::Exporting => {
@@ -595,6 +623,19 @@ impl Runtime {
                             record.status_message = record.error.clone().unwrap_or_default();
                             "restart_prepare_interrupted"
                         }
+                    }
+                    // Confirmation and prompt construction are separate commits. Never
+                    // replay a send or create a second client on an ambiguous restart.
+                    HandoffPhase::SummaryReady if record.chunks.is_empty() => {
+                        if record.summary_path.is_some() {
+                            record.phase = HandoffPhase::SummaryNeedsConfirm;
+                            record.status_message = "重启前摘要投递准备中断，请核对摘要后再次确认".into();
+                        } else {
+                            record.phase = HandoffPhase::Failed;
+                            record.target_create_failed = record.target_id.is_empty();
+                            record.status_message = "重启前创建准备中断，请重试".into();
+                        }
+                        "restart_summary_interrupted"
                     }
                     HandoffPhase::Delivering => {
                         record.phase = HandoffPhase::DeliveryUnknown;
@@ -620,6 +661,7 @@ impl Runtime {
             wake_lock: Mutex::new(false),
             wake: Condvar::new(),
             signals: Mutex::new(VecDeque::new()),
+            next_signal: AtomicU64::new(next_signal),
             dispatch_lock: Mutex::new(()),
             backend: Mutex::new(None),
             summary_timeout_ms: Mutex::new(SUMMARY_TIMEOUT_MS),
@@ -627,22 +669,26 @@ impl Runtime {
     }
 
     pub fn push_signal(&self, session_id: String, body: Option<String>) {
-        if let Ok(mut queue) = self.signals.lock() {
-            if queue.len() >= 256 {
-                queue.pop_front();
-            }
-            queue.push_back((session_id, body));
-        }
+        let sequence = self.next_signal.fetch_add(1, Ordering::SeqCst);
+        self.enqueue_signal(TurnSignal { sequence, session_id, body });
         self.notify_worker();
     }
 
+    fn enqueue_signal(&self, signal: TurnSignal) {
+        let mut queue = self.signals.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= 256 {
+            queue.pop_front();
+        }
+        queue.push_back(signal);
+    }
+
     pub fn drain_signals_with(&self, store: &Store, wait: &WaitState) {
-        let batch: Vec<(String, Option<String>)> = {
+        let batch: Vec<_> = {
             let mut queue = self.signals.lock().unwrap_or_else(|e| e.into_inner());
             queue.drain(..).collect()
         };
-        for (session_id, body) in batch {
-            self.on_turn_signal_with(store, wait, &session_id, body.as_deref());
+        for signal in batch {
+            self.process_turn_signal(store, wait, signal);
         }
     }
 
@@ -810,8 +856,14 @@ impl Runtime {
         let source_blocker = check_session_blockers(&ctx, source, false);
         let has_native = has_native_transcript_hint(store, source);
         let modes = evaluate_source_modes(source, &source_caps, source_blocker.as_deref(), has_native);
+        let source_blocker = source_blocker.or_else(|| {
+            (!modes.iter().any(|item| item.available)).then(|| {
+                modes.iter().find_map(|item| item.reason.clone())
+                    .unwrap_or_else(|| "当前会话没有可转移的内容".into())
+            })
+        });
         let selected_mode = mode
-            .filter(|m| modes.iter().any(|item| item.mode == *m))
+            .filter(|m| modes.iter().any(|item| item.mode == *m && item.available))
             .unwrap_or_else(|| {
                 modes
                     .iter()
@@ -922,7 +974,7 @@ impl Runtime {
         let mut inline_recommend_summary = false;
         let mut rules_path = None;
 
-        if selected_mode == HandoffMode::ContextFileSummarize {
+        if source_blocker.is_none() && selected_mode == HandoffMode::ContextFileSummarize {
             summary_prompt_preview = Some(build_summary_prompt(
                 &source_caps,
                 source_caps.summary_via_file.then_some("（确认后替换为固定目录下 Linger-摘要-….md 的绝对路径）"),
@@ -952,7 +1004,9 @@ impl Runtime {
                 None
             };
 
-        if let Some((target_caps, target_delivery_format, target_rules_path)) = prompt_target {
+        if let Some((target_caps, target_delivery_format, target_rules_path)) =
+            prompt_target.filter(|_| source_blocker.is_none())
+        {
             delivery_format = Some(target_delivery_format);
             rules_path = target_rules_path.clone();
 
@@ -1113,6 +1167,14 @@ impl Runtime {
         }
         // 幂等回放直接返回已有记录，不重复校验/建会话/写文件/发消息。
         if let Some(existing) = self.with_repo(|repo| repo.get_by_operation(operation_id))? {
+            if existing.operation_id != operation_id
+                || existing.source_id != source_id || existing.mode != mode
+                || existing.target_mode != target_mode
+                || (target_mode == HandoffTargetMode::Existing
+                    && target_id.map(str::trim) != Some(existing.target_id.as_str()))
+            {
+                return Err("handoff_operation_conflict".into());
+            }
             return Ok((existing, false));
         }
 
@@ -1255,6 +1317,9 @@ impl Runtime {
             phase: HandoffPhase::Prepared,
             delivery_format: resolved_delivery_format,
             delivery_id: format!("handoff:{handoff_id}"),
+            chunk_retry: 0,
+            waiting_since_revision: None,
+            summary_min_signal: 0,
             summary_delivery_id: (mode == HandoffMode::ContextFileSummarize)
                 .then(|| format!("handoff-summary:{handoff_id}")),
             export_dir: Some(dir_str.clone()),
@@ -1262,6 +1327,7 @@ impl Runtime {
             archive_sha256: None,
             summary_path: None,
             summary_placeholder_sha256: None,
+            pending_summary: None,
             summary_via_file: source_caps.summary_via_file,
             transcript_source: None,
             transcript_segment_count: 0,
@@ -1316,71 +1382,11 @@ impl Runtime {
                             return Err(err);
                         }
                     };
-                let revision = record.revision;
-                record.summary_path = Some(summary_path.clone());
+                record.summary_path = Some(summary_path);
                 record.summary_placeholder_sha256 = Some(placeholder_sha);
-                // Retain the exact summary file before a request can reach the
-                // source. Restart can then offer verification without replay.
-                record = self.with_repo(|repo| repo.update(revision, &mut record, Some("summary_prepared"), ""))?;
-                let prompt = build_summary_prompt(
-                    &source_caps,
-                    source_caps.summary_via_file.then_some(summary_path.as_str()),
-                );
-                let summary_delivery_id = record
-                    .summary_delivery_id
-                    .clone()
-                    .unwrap_or_else(|| format!("handoff-summary:{}", record.id));
-                let send_result = self.backend().map(|b| {
-                    b.send_message(store, wait, &record.source_id, &prompt, &summary_delivery_id)
-                });
-                match send_result {
-                    Some(DeliveryOutcome::Accepted) => {
-                        let rev = record.revision;
-                        record.phase = HandoffPhase::SummaryRequested;
-                        record.summary_requested_at = Some(crate::store::now_ms());
-                        record.status_message = if source_caps.summary_via_file {
-                            "已发送摘要指令，等待源会话写入摘要文件并完成本轮".into()
-                        } else {
-                            "已发送摘要指令，等待源会话回复总结报告".into()
-                        };
-                        record = self.with_repo(|repo| {
-                            repo.update(rev, &mut record, Some("summary_requested"), "")
-                        })?;
-                    }
-                    Some(DeliveryOutcome::TargetBusyOrOffline(note)) => {
-                        let rev = record.revision;
-                        record.phase = HandoffPhase::SummaryRequested;
-                        record.summary_requested_at = Some(crate::store::now_ms());
-                        // 记录尚未真正发出，由 worker 在源会话空闲后补发摘要提示。
-                        record.error = Some(format!("pending_summary_send:{note}"));
-                        record.status_message = format!("等待源会话就绪后发送摘要指令：{note}");
-                        record = self.with_repo(|repo| {
-                            repo.update(rev, &mut record, Some("summary_queued"), "")
-                        })?;
-                    }
-                    Some(DeliveryOutcome::Unknown(err)) => {
-                        let rev = record.revision;
-                        record.phase = HandoffPhase::SummaryNeedsConfirm;
-                        record.summary_requested_at = Some(crate::store::now_ms());
-                        record.error = Some(err.clone());
-                        record.status_message = format!("摘要指令发送结果待核对：{err}");
-                        record = self.with_repo(|repo| {
-                            repo.update(rev, &mut record, Some("summary_unknown"), &err)
-                        })?;
-                    }
-                    Some(DeliveryOutcome::Rejected(err)) => {
-                        let failed = self.mark_failed(&mut record, format!("发送摘要指令失败：{err}"))?;
-                        return Err(failed.error.unwrap_or(err));
-                    }
-                    None => {
-                        let rev = record.revision;
-                        record.phase = HandoffPhase::SummaryRequested;
-                        record.summary_requested_at = Some(crate::store::now_ms());
-                        record.status_message = "已准备摘要任务，等待后台执行".into();
-                        record = self.with_repo(|repo| {
-                            repo.update(rev, &mut record, Some("summary_requested"), "")
-                        })?;
-                    }
+                record = self.request_summary(store, wait, record)?;
+                if record.phase == HandoffPhase::Failed {
+                    return Err(record.error.unwrap_or(record.status_message));
                 }
             }
             HandoffMode::NativeArchive | HandoffMode::ContextFile => {
@@ -1483,6 +1489,9 @@ impl Runtime {
         if let Some(latest) = self.with_repo(|repo| repo.get(&record.id))? {
             record = latest;
         }
+        if record.phase.is_terminal() {
+            return Err(record.status_message);
+        }
         if !record.target_id.trim().is_empty() {
             return Ok(record);
         }
@@ -1504,6 +1513,10 @@ impl Runtime {
         })?;
         backend.emit_changed(&record);
 
+        // A client can cancel from the CreatingTarget notification itself.
+        if self.with_repo(|repo| repo.get(&record.id))?.is_some_and(|r| r.phase == HandoffPhase::Cancelled) {
+            return Err("已取消转移".into());
+        }
         match backend.create_target_session(store, wait, &spec) {
             Ok(created) => {
                 if created.session_id.trim().is_empty() {
@@ -1565,14 +1578,20 @@ impl Runtime {
                 record.status_message = format!("已新建目标会话「{}」，准备投递上下文", record.target_title);
                 let created_detail = format!("{} ({})", record.target_engine, record.target_id);
                 record = self.with_repo(|repo| {
-                    repo.update(
-                        rev,
-                        &mut record,
-                        Some("target_created"),
-                        &created_detail,
-                    )
+                    // The external client may have completed creation after cancellation.
+                    // Keep its ID for inspection, without reactivating delivery.
+                    if let Some(cancelled) = repo.get(&record.id)?.filter(|r| r.phase == HandoffPhase::Cancelled) {
+                        record.phase = HandoffPhase::Cancelled;
+                        record.completed_at = cancelled.completed_at;
+                        record.status_message = format!("已取消转移，目标会话「{}」已创建，未投递", record.target_title);
+                        return repo.update(cancelled.revision, &mut record, Some("created_after_cancel"), &created_detail);
+                    }
+                    repo.update(rev, &mut record, Some("target_created"), &created_detail)
                 })?;
                 backend.emit_changed(&record);
+                if record.phase == HandoffPhase::Cancelled {
+                    return Err(record.status_message);
+                }
                 Ok(record)
             }
             Err(err) => {
@@ -1583,8 +1602,7 @@ impl Runtime {
                 } else {
                     format!("自动创建 {target_label} 新会话失败：{err}")
                 };
-                let _ = self.mark_target_create_failed(&mut record, msg.clone());
-                Err(msg)
+                self.mark_target_create_failed(&mut record, msg)
             }
         }
     }
@@ -1605,7 +1623,9 @@ impl Runtime {
         if let Some(backend) = self.backend() {
             backend.emit_changed(&saved);
         }
-        Ok(saved)
+        // Every caller proceeds to build and send a prompt on Ok. A failed
+        // create, including an invalid ID, must never re-enter that path.
+        Err(reason)
     }
 
     fn mark_failed(&self, record: &mut HandoffRecord, reason: String) -> Result<HandoffRecord> {
@@ -1624,7 +1644,17 @@ impl Runtime {
         &self,
         store: &Store,
         wait: &WaitState,
+        record: HandoffRecord,
+    ) -> Result<HandoffRecord> {
+        self.deliver_when_ready(store, wait, record, false)
+    }
+
+    fn deliver_when_ready(
+        &self,
+        store: &Store,
+        wait: &WaitState,
         mut record: HandoffRecord,
+        idle_poll: bool,
     ) -> Result<HandoffRecord> {
         let _guard = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(backend) = self.backend() else {
@@ -1634,6 +1664,11 @@ impl Runtime {
         let Some(latest) = self.with_repo(|repo| repo.get(&record.id))? else {
             return Ok(record);
         };
+        // A concurrent callback may already have advanced to another part.
+        // The stale wake-up does not prove that the new part can be sent.
+        if record.revision != latest.revision {
+            return Ok(latest);
+        }
         record = latest;
         if !matches!(
             record.phase,
@@ -1643,6 +1678,16 @@ impl Runtime {
         }
         // Summary metadata may be committed before prompt construction.
         if record.phase == HandoffPhase::SummaryReady && record.chunks.is_empty() {
+            return Ok(record);
+        }
+        if record.delivery_format == DeliveryFormat::FileRef {
+            if let (Some(path), Some(expected)) = (&record.archive_path, &record.archive_sha256) {
+                if !fs::read(path).is_ok_and(|data| sha256_hex(&data) == *expected) {
+                    return self.mark_failed(&mut record, "交接文件无法读取或内容已变更，已停止投递，请重新发起转移".into());
+                }
+            }
+        }
+        if idle_poll && record.waiting_since_revision.is_some() && !idle_retry_due(&record) {
             return Ok(record);
         }
         let Some(prompt) = record.current_chunk().map(str::to_string) else {
@@ -1671,8 +1716,7 @@ impl Runtime {
             DeliveryOutcome::Accepted => {
                 if record.chunk_index + 1 < record.chunks.len() {
                     let rev = record.revision;
-                    record.chunk_index += 1;
-                    record.phase = HandoffPhase::WaitingTarget;
+                    record.advance_chunk();
                     record.status_message = format!(
                         "已送达第 {}/{} 段，等待目标会话就绪后发送下一段",
                         record.chunk_index,
@@ -1690,6 +1734,7 @@ impl Runtime {
             DeliveryOutcome::TargetBusyOrOffline(note) => {
                 let rev = record.revision;
                 record.phase = HandoffPhase::WaitingTarget;
+                record.waiting_since_revision.get_or_insert(rev + 1);
                 record.status_message = note.clone();
                 record = self.with_repo(|repo| {
                     repo.update(rev, &mut record, Some("waiting_target"), &note)
@@ -1699,6 +1744,7 @@ impl Runtime {
             }
             DeliveryOutcome::Unknown(err) => {
                 let rev = record.revision;
+                record.waiting_since_revision = None;
                 record.phase = HandoffPhase::DeliveryUnknown;
                 record.error = Some(err.clone());
                 record.status_message = format!("投递结果未知，不会自动重发，请先核对：{err}");
@@ -1758,6 +1804,81 @@ impl Runtime {
         Ok(record)
     }
 
+    // Persist the exact file and claim this revision before either an initial
+    // request or a queued send. A concurrent cancel must win before the claim
+    // or observe the non-cancellable dispatch. Restart never repeats the call.
+    fn request_summary(
+        &self,
+        store: &Store,
+        wait: &WaitState,
+        mut record: HandoffRecord,
+    ) -> Result<HandoffRecord> {
+        let source = store.read(|data| {
+            data.sessions.sessions.iter().find(|s| s.id == record.source_id)
+                .map(|s| (capabilities_for_session(s), s.messages.len()))
+        });
+        let Some((caps, baseline)) = source else {
+            return self.mark_failed(&mut record, "源会话已不存在，无法请求摘要".into());
+        };
+        let prompt = build_summary_prompt(
+            &caps,
+            record.summary_path.as_deref().filter(|_| record.summary_via_file),
+        );
+        let delivery_id = record.summary_delivery_id.clone()
+            .unwrap_or_else(|| format!("handoff-summary:{}", record.id));
+        let revision = record.revision;
+        record.source_baseline_messages = baseline;
+        record.phase = HandoffPhase::Exporting;
+        record.error = None;
+        record.status_message = "正在向源会话发送摘要指令".into();
+        record = self.with_repo(|repo| {
+            repo.update(revision, &mut record, Some("summary_prepared"), "")
+        })?;
+
+        // Sequence at enqueue time distinguishes replies in the same millisecond,
+        // including a batch the worker has already drained but not yet processed.
+        record.summary_min_signal = self.next_signal.load(Ordering::SeqCst);
+        let outcome = match self.backend() {
+            Some(backend) => backend.send_message(store, wait, &record.source_id, &prompt, &delivery_id),
+            None => DeliveryOutcome::TargetBusyOrOffline("投递服务尚未就绪".into()),
+        };
+        let revision = record.revision;
+        let now = crate::store::now_ms();
+        let event = match outcome {
+            DeliveryOutcome::Accepted => {
+                record.phase = HandoffPhase::SummaryRequested;
+                record.waiting_since_revision = None;
+                record.summary_requested_at = Some(now);
+                record.status_message = if record.summary_via_file {
+                    "已发送摘要指令，等待源会话写入摘要文件并完成本轮".into()
+                } else {
+                    "已发送摘要指令，等待源会话回复总结报告".into()
+                };
+                "summary_requested"
+            }
+            DeliveryOutcome::TargetBusyOrOffline(note) => {
+                record.phase = HandoffPhase::SummaryRequested;
+                record.waiting_since_revision.get_or_insert(revision + 1);
+                record.summary_requested_at.get_or_insert(now);
+                record.error = Some(format!("pending_summary_send:{note}"));
+                record.status_message = format!("等待源会话就绪后发送摘要指令：{note}");
+                "summary_queued"
+            }
+            DeliveryOutcome::Unknown(err) => {
+                record.phase = HandoffPhase::SummaryNeedsConfirm;
+                record.waiting_since_revision = None;
+                record.summary_requested_at = Some(now);
+                record.status_message = format!("摘要指令发送结果待核对：{err}");
+                record.error = Some(err);
+                "summary_unknown"
+            }
+            DeliveryOutcome::Rejected(err) => {
+                return self.mark_failed(&mut record, format!("发送摘要指令失败：{err}"));
+            }
+        };
+        self.with_repo(|repo| repo.update(revision, &mut record, Some(event), ""))
+    }
+
     /// 检查 `SummaryRequested` 任务的摘要文件/回复是否就绪。
     fn check_summary_progress(
         &self,
@@ -1771,70 +1892,19 @@ impl Runtime {
             return Ok(record);
         }
 
-        // 如果摘要指令当初因为源会话忙碌尚未发出，先尝试补发。
-        if record
-            .error
-            .as_deref()
-            .is_some_and(|e| e.starts_with("pending_summary_send:"))
-        {
-            if !wait.is_replying(&record.source_id)
-                || !wait.pending_request_ids(&record.source_id).is_empty()
-            {
-                let source = store.read(|d| {
-                    d.sessions
-                        .sessions
-                        .iter()
-                        .find(|s| s.id == record.source_id)
-                        .cloned()
-                });
-                if let (Some(source), Some(backend)) = (source, self.backend()) {
-                    let source_caps = capabilities_for_session(&source);
-                    let prompt = build_summary_prompt(
-                        &source_caps,
-                        source_caps
-                            .summary_via_file
-                            .then(|| record.summary_path.as_deref())
-                            .flatten(),
-                    );
-                    let summary_delivery_id = record
-                        .summary_delivery_id
-                        .clone()
-                        .unwrap_or_else(|| format!("handoff-summary:{}", record.id));
-                    match backend.send_message(
-                        store,
-                        wait,
-                        &record.source_id,
-                        &prompt,
-                        &summary_delivery_id,
-                    ) {
-                        DeliveryOutcome::Accepted => {
-                            let rev = record.revision;
-                            record.error = None;
-                            record.summary_requested_at = Some(crate::store::now_ms());
-                            record.status_message = "已发送摘要指令，等待源会话撰写摘要".into();
-                            record = self.with_repo(|repo| {
-                                repo.update(rev, &mut record, Some("summary_sent"), "")
-                            })?;
-                            backend.emit_changed(&record);
-                            return Ok(record);
-                        }
-                        DeliveryOutcome::Unknown(err) => {
-                            let rev = record.revision;
-                            record.phase = HandoffPhase::SummaryNeedsConfirm;
-                            record.error = Some(err.clone());
-                            record.status_message = format!("摘要指令结果未知，请确认：{err}");
-                            record = self.with_repo(|repo| {
-                                repo.update(rev, &mut record, Some("summary_unknown"), &err)
-                            })?;
-                            backend.emit_changed(&record);
-                            return Ok(record);
-                        }
-                        DeliveryOutcome::Rejected(err) => {
-                            return self.mark_failed(&mut record, format!("补发摘要指令失败：{err}"));
-                        }
-                        DeliveryOutcome::TargetBusyOrOffline(_) => return Ok(record),
-                    }
+        if record.is_queued() {
+            let started = record.summary_requested_at.unwrap_or(record.created_at);
+            if crate::store::now_ms().saturating_sub(started) >= self.summary_timeout() {
+                return self.mark_failed(&mut record, "等待源会话就绪超时，摘要指令未发出，请在源会话恢复后重新转移".into());
+            }
+            let has_wait = !wait.pending_request_ids(&record.source_id).is_empty()
+                && !wait.only_parked_waits(&record.source_id);
+            if turn_settled || has_wait || (!wait.is_replying(&record.source_id) && idle_retry_due(&record)) {
+                let updated = self.request_summary(store, wait, record)?;
+                if let Some(backend) = self.backend() {
+                    backend.emit_changed(&updated);
                 }
+                return Ok(updated);
             }
             return Ok(record);
         }
@@ -1878,8 +1948,20 @@ impl Runtime {
             if let Some(reply_body) = candidate {
                 let sanitized = sanitize_text(&reply_body);
                 if !sanitized.is_empty() {
-                    if let Some(ref path) = record.summary_path {
-                        let _ = fs::write(path, &sanitized);
+                    let path = record.summary_path.as_deref().ok_or("缺少摘要文件路径")?;
+                    if let Err(err) = save_summary(path, &sanitized, record.summary_placeholder_sha256.as_deref()) {
+                        let rev = record.revision;
+                        record.pending_summary = Some(sanitized);
+                        record.error = Some(err.clone());
+                        record.phase = HandoffPhase::SummaryNeedsConfirm;
+                        record.status_message = format!("{err}。修复目录后可重试保存摘要");
+                        let saved = self.with_repo(|repo| {
+                            repo.update(rev, &mut record, Some("summary_write_failed"), &err)
+                        })?;
+                        if let Some(backend) = self.backend() {
+                            backend.emit_changed(&saved);
+                        }
+                        return Ok(saved);
                     }
                     let sha = sha256_hex(sanitized.as_bytes());
                     return self.promote_summary_ready(store, wait, record, sanitized, sha);
@@ -1914,6 +1996,7 @@ impl Runtime {
         summary_sha: String,
     ) -> Result<HandoffRecord> {
         let rev = record.revision;
+        record.phase = HandoffPhase::SummaryReady;
         record.archive_path = record.summary_path.clone();
         record.archive_sha256 = Some(summary_sha);
         record.transcript_source = Some("源会话结构化摘要".into());
@@ -2022,6 +2105,12 @@ impl Runtime {
                     });
                 }
             }
+            if expected_revision.is_some_and(|rev| rev != record.revision) {
+                return Err("handoff_revision_conflict".into());
+            }
+            // Even legacy callers without a revision must not apply a stale
+            // decision to another chunk while we read the file or receipt.
+            let expected_revision = Some(record.revision);
             match action {
                 "confirm_summary_ready" => {
                     if !matches!(
@@ -2029,6 +2118,9 @@ impl Runtime {
                         HandoffPhase::SummaryRequested | HandoffPhase::SummaryNeedsConfirm
                     ) {
                         return Err("当前阶段无需确认摘要".into());
+                    }
+                    if record.error.as_deref().is_some_and(|e| e.starts_with("pending_summary_send:")) {
+                        return Err("摘要指令尚未发出，请等待源会话就绪".into());
                     }
                     // 兼容从旧版队列迁移过来的 `requires_source_wait` 任务（已有目标提示词，无摘要路径）。
                     if record.summary_path.is_none() && !record.chunks.is_empty() {
@@ -2059,13 +2151,17 @@ impl Runtime {
                         .summary_path
                         .clone()
                         .ok_or_else(|| "缺少摘要文件路径".to_string())?;
-                    let content = fs::read_to_string(&summary_path)
+                    let from_file = fs::read_to_string(&summary_path)
                         .ok()
                         .filter(|s| {
                             let sha = sha256_hex(s.as_bytes());
                             !s.trim().is_empty()
                                 && record.summary_placeholder_sha256.as_deref() != Some(sha.as_str())
-                        })
+                        });
+                    // A save retry refers to the already captured reply. Never
+                    // silently substitute a different document at the same path.
+                    let content = record.pending_summary.clone()
+                        .or_else(|| from_file.clone())
                         .or_else(|| {
                             // 兜底：若源会话直接回复了摘要但未改写文件，抓取最近一条助手回复
                             store.read(|d| {
@@ -2079,8 +2175,13 @@ impl Runtime {
                             })
                         })
                         .ok_or_else(|| "尚未检测到有效摘要内容（文件仍为占位且未收到助手回复）".to_string())?;
-                    let _ = fs::write(&summary_path, &content);
                     let sha = sha256_hex(content.as_bytes());
+                    if record.archive_sha256.as_ref().is_some_and(|saved| saved != &sha) {
+                        return Err("已确认的摘要文件发生变化，请先恢复原文件".into());
+                    }
+                    if record.pending_summary.is_some() || from_file.is_none() {
+                        save_summary(&summary_path, &content, record.summary_placeholder_sha256.as_deref())?;
+                    }
                     let (mut next, changed) = self.with_repo(|repo| {
                         repo.apply_idempotent_action(
                             operation_id,
@@ -2089,6 +2190,8 @@ impl Runtime {
                             expected_revision,
                             |rec| {
                                 rec.phase = HandoffPhase::SummaryReady;
+                                rec.archive_sha256 = Some(sha.clone());
+                                rec.pending_summary = None;
                                 rec.status_message = "用户已确认摘要写完，准备投递".into();
                                 Ok("用户手动确认摘要完成".into())
                             },
@@ -2104,74 +2207,74 @@ impl Runtime {
                         raw_receipt: None,
                     });
                 }
-                "mark_delivered" => {
+                "mark_delivered" | "retry_send" => {
                     if record.phase != HandoffPhase::DeliveryUnknown {
-                        return Err("只有投递结果未知的任务可以手动标记已送达".into());
+                        return Err("只有投递结果未知的任务可以手动核对".into());
                     }
+                    // An acknowledgement can arrive between viewing the task
+                    // and confirming a retry. In that case never send it again.
+                    let retry = if action == "retry_send" {
+                        let backend = self.backend().ok_or("投递后端尚未初始化")?;
+                        !matches!(
+                            backend.reconcile_delivery(
+                                store, wait, &record.target_id, &record.current_delivery_id(),
+                                record.current_chunk().unwrap_or(""),
+                            ),
+                            ReconcileCheck::ConfirmedSent { .. }
+                        )
+                    } else {
+                        false
+                    };
                     let (next, changed) = self.with_repo(|repo| {
                         repo.apply_idempotent_action(
                             operation_id,
                             handoff_id,
-                            "manual_mark_delivered",
+                            operation_kind,
                             expected_revision,
                             |rec| {
                                 rec.error = None;
-                                rec.status_message = "用户已核对确认目标会话已收到".into();
-                                Ok("用户核对确认已送达".into())
+                                rec.waiting_since_revision = None;
+                                if retry {
+                                    let previous = rec.current_delivery_id();
+                                    rec.chunk_retry = rec.chunk_retry.checked_add(1).ok_or("重试次数已达上限")?;
+                                    rec.phase = HandoffPhase::WaitingTarget;
+                                    rec.status_message = "用户确认未送达，重新投递中".into();
+                                    return Ok(format!("用户已核对未送达，重试 {previous}"));
+                                }
+                                // Record acknowledgement and progress atomically.
+                                // A crash after confirmation may only resume the
+                                // following part or source cleanup.
+                                if rec.chunk_index + 1 < rec.chunks.len() {
+                                    rec.advance_chunk();
+                                    rec.status_message = format!(
+                                        "已确认第 {}/{} 段，等待发送下一段",
+                                        rec.chunk_index, rec.chunks.len()
+                                    );
+                                } else {
+                                    rec.phase = HandoffPhase::Delivered;
+                                    rec.status_message = "已确认送达，正在收尾源会话".into();
+                                }
+                                Ok(rec.status_message.clone())
                             },
                         )
                     })?;
-                    let final_rec = if changed {
-                        if next.chunk_index + 1 < next.chunks.len() {
-                            let mut adv = next;
-                            let rev = adv.revision;
-                            adv.chunk_index += 1;
-                            adv.phase = HandoffPhase::WaitingTarget;
-                            adv = self.with_repo(|repo| {
-                                repo.update(rev, &mut adv, Some("chunk_confirmed"), "继续发送下一段")
-                            })?;
-                            self.attempt_deliver(store, wait, adv)?
+                    let final_rec = if !changed {
+                        next
+                    } else if next.phase == HandoffPhase::Delivered {
+                        let _guard = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let current = self.with_repo(|repo| repo.get(handoff_id))?.ok_or("转移记录已不存在")?;
+                        if current.phase == HandoffPhase::Delivered {
+                            self.finalize_delivered(store, wait, current)?
                         } else {
-                            let _guard = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-                            self.finalize_delivered(store, wait, next)?
+                            current
                         }
                     } else {
-                        next
-                    };
-                    return Ok(ReconcileOutcome {
-                        handoff: final_rec,
-                        status: "confirmed_sent".into(),
-                        detail: "已按人工核对结果完成收尾".into(),
-                        raw_receipt: None,
-                    });
-                }
-                "retry_send" => {
-                    if record.phase != HandoffPhase::DeliveryUnknown {
-                        return Err("只有核对后的未知投递允许显式重试".into());
-                    }
-                    let (next, changed) = self.with_repo(|repo| {
-                        repo.apply_idempotent_action(
-                            operation_id,
-                            handoff_id,
-                            "manual_retry_send",
-                            expected_revision,
-                            |rec| {
-                                rec.phase = HandoffPhase::WaitingTarget;
-                                rec.error = None;
-                                rec.status_message = "用户确认未送达，重新投递中".into();
-                                Ok("用户确认目标未收到，发起重试".into())
-                            },
-                        )
-                    })?;
-                    let final_rec = if changed {
                         self.attempt_deliver(store, wait, next)?
-                    } else {
-                        next
                     };
                     return Ok(ReconcileOutcome {
+                        detail: final_rec.status_message.clone(),
                         handoff: final_rec,
-                        status: "retried".into(),
-                        detail: "已重新发起投递".into(),
+                        status: if retry { "retried" } else { "confirmed_sent" }.into(),
                         raw_receipt: None,
                     });
                 }
@@ -2190,6 +2293,9 @@ impl Runtime {
                         .ok_or_else(|| "缺少已归档的上下文或摘要文件，请重新发起转移".to_string())?;
                     let saved_content = fs::read_to_string(&saved_path)
                         .map_err(|e| format!("无法读取已保存的交接文件：{e}"))?;
+                    if record.archive_sha256.as_ref().is_some_and(|hash| sha256_hex(saved_content.as_bytes()) != *hash) {
+                        return Err("交接文件内容已变更，请重新发起转移".into());
+                    }
                     if saved_content.trim().is_empty() {
                         return Err("已保存的交接文件为空，请重新发起转移".into());
                     }
@@ -2200,6 +2306,9 @@ impl Runtime {
                             "retry_create_target",
                             expected_revision,
                             |rec| {
+                                if rec.phase != HandoffPhase::Failed || !rec.target_create_failed || !rec.target_id.is_empty() {
+                                    return Err("当前任务无需重试创建目标会话".into());
+                                }
                                 rec.phase = HandoffPhase::SummaryReady;
                                 rec.target_create_failed = false;
                                 rec.error = None;
@@ -2294,9 +2403,7 @@ impl Runtime {
                 let final_rec = if record.chunk_index + 1 < record.chunks.len() {
                     let mut adv = record;
                     let rev = adv.revision;
-                    adv.chunk_index += 1;
-                    adv.phase = HandoffPhase::WaitingTarget;
-                    adv.error = None;
+                    adv.advance_chunk();
                     adv.status_message = format!("{detail}，继续发送下一段");
                     adv = self.with_repo(|repo| {
                         repo.update(rev, &mut adv, Some("reconcile_sent"), &detail)
@@ -2307,9 +2414,9 @@ impl Runtime {
                     self.finalize_delivered(store, wait, record)?
                 };
                 Ok(ReconcileOutcome {
+                    detail: final_rec.status_message.clone(),
                     handoff: final_rec,
                     status: "confirmed_sent".into(),
-                    detail,
                     raw_receipt: raw,
                 })
             }
@@ -2324,9 +2431,9 @@ impl Runtime {
                 })?;
                 let delivered = self.attempt_deliver(store, wait, next)?;
                 Ok(ReconcileOutcome {
+                    detail: delivered.status_message.clone(),
                     handoff: delivered,
                     status: "confirmed_not_sent".into(),
-                    detail,
                     raw_receipt: raw,
                 })
             }
@@ -2361,8 +2468,16 @@ impl Runtime {
                 "cancel",
                 expected_revision,
                 |rec| {
+                    if rec.phase == HandoffPhase::Cancelled {
+                        return Ok("已取消转移".into());
+                    }
                     if rec.phase.is_terminal() {
-                        return Ok("任务已结束".into());
+                        return Err("任务已结束，无法取消".into());
+                    }
+                    if matches!(rec.phase, HandoffPhase::Delivering | HandoffPhase::Delivered)
+                        || (rec.phase == HandoffPhase::Exporting && rec.summary_path.is_some())
+                    {
+                        return Err("已开始投递，无法撤回。请等待回执后核对结果".into());
                     }
                     if rec.phase == HandoffPhase::DeliveryUnknown && !force {
                         return Err("投递结果未知，请先核对目标会话或强制取消".into());
@@ -2388,7 +2503,8 @@ impl Runtime {
     ) -> Result<Value> {
         let mut migrated = Vec::new();
         let mut skipped = Vec::new();
-        for item in items {
+        let mut migrated_indices = Vec::new();
+        for (index, item) in items.into_iter().enumerate() {
             let fingerprint = sha256_hex(
                 format!(
                     "{}|{}|{}|{}",
@@ -2401,6 +2517,7 @@ impl Runtime {
             );
             let op_id = format!("legacy-restore:{}", &fingerprint[..24]);
             if let Some(existing) = self.with_repo(|repo| repo.get_by_operation(&op_id))? {
+                migrated_indices.push(index);
                 migrated.push(existing);
                 continue;
             }
@@ -2453,12 +2570,16 @@ impl Runtime {
                 },
                 delivery_format: DeliveryFormat::FileRef,
                 delivery_id: format!("handoff:{id}"),
+                chunk_retry: 0,
+                waiting_since_revision: None,
+                summary_min_signal: 0,
                 summary_delivery_id: None,
                 export_dir: None,
                 archive_path: None,
                 archive_sha256: None,
                 summary_path: None,
                 summary_placeholder_sha256: None,
+                pending_summary: None,
                 summary_via_file: source_caps.summary_via_file,
                 transcript_source: Some("旧版待发队列迁移".into()),
                 transcript_segment_count: 1,
@@ -2486,12 +2607,14 @@ impl Runtime {
             } else {
                 saved
             };
+            migrated_indices.push(index);
             migrated.push(saved);
         }
         self.notify_worker();
         Ok(json!({
             "ok": true,
             "migrated": migrated,
+            "migratedIndices": migrated_indices,
             "skipped": skipped,
         }))
     }
@@ -2518,7 +2641,7 @@ impl Runtime {
                     let has_wait = !wait.pending_request_ids(&record.target_id).is_empty()
                         && !wait.only_parked_waits(&record.target_id);
                     if has_wait || !wait.is_replying(&record.target_id) {
-                        let _ = self.attempt_deliver(store, wait, record);
+                        let _ = self.deliver_when_ready(store, wait, record, !has_wait);
                     }
                 }
                 HandoffPhase::Delivered => {
@@ -2544,6 +2667,7 @@ impl Runtime {
         }
     }
 
+    #[cfg(test)]
     pub fn on_turn_signal_with(
         &self,
         store: &Store,
@@ -2551,6 +2675,15 @@ impl Runtime {
         session_id: &str,
         reply_body: Option<&str>,
     ) {
+        self.process_turn_signal(store, wait, TurnSignal {
+            sequence: self.next_signal.fetch_add(1, Ordering::SeqCst),
+            session_id: session_id.to_owned(),
+            body: reply_body.map(str::to_owned),
+        });
+    }
+
+    fn process_turn_signal(&self, store: &Store, wait: &WaitState, signal: TurnSignal) {
+        let session_id = signal.session_id.as_str();
         let active = match self.with_repo(|repo| repo.list_active()) {
             Ok(list) => list,
             Err(err) => {
@@ -2559,8 +2692,17 @@ impl Runtime {
             }
         };
         for record in active {
+            if record.source_id == session_id && record.phase == HandoffPhase::Exporting
+                && record.summary_path.is_some()
+            {
+                // A fast reply can arrive before the platform call returns.
+                self.enqueue_signal(signal);
+                return;
+            }
             if record.source_id == session_id && record.phase == HandoffPhase::SummaryRequested {
-                let _ = self.check_summary_progress(store, wait, record, reply_body, true);
+                if signal.sequence >= record.summary_min_signal {
+                    let _ = self.check_summary_progress(store, wait, record, signal.body.as_deref(), true);
+                }
             } else if record.target_id == session_id
                 && matches!(record.phase, HandoffPhase::WaitingTarget | HandoffPhase::SummaryReady)
             {
@@ -2857,5 +2999,159 @@ pub fn handle_request(app: &AppHandle, body: Value, from_mobile: bool) -> Result
             runtime.migrate_legacy_with(&store, &wait, items)
         }
         other => Err(format!("不支持的转移操作：{other}")),
+    }
+}
+
+#[cfg(test)]
+mod dispatch_safety {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    // This backend never inserts or mutates a real target. A bad create result
+    // and a late receipt must both stop a further platform submission.
+    struct Probe {
+        created_id: &'static str,
+        sends: AtomicUsize,
+        closes: AtomicUsize,
+    }
+
+    impl DeliveryBackend for Probe {
+        fn create_target_session(
+            &self,
+            _: &Store,
+            _: &WaitState,
+            spec: &TargetCreateSpec,
+        ) -> Result<CreatedTarget> {
+            Ok(CreatedTarget {
+                session_id: self.created_id.into(),
+                title: "目标".into(),
+                engine: spec.engine.clone(),
+                workspace: spec.workspace.clone(),
+            })
+        }
+
+        fn send_message(&self, _: &Store, _: &WaitState, _: &str, _: &str, _: &str) -> DeliveryOutcome {
+            self.sends.fetch_add(1, Ordering::SeqCst);
+            DeliveryOutcome::Unknown("未确认".into())
+        }
+
+        fn reconcile_delivery(&self, _: &Store, _: &WaitState, _: &str, _: &str, _: &str) -> ReconcileCheck {
+            ReconcileCheck::ConfirmedSent {
+                detail: "迟到的回执".into(),
+                raw: None,
+            }
+        }
+
+        fn close_source(&self, _: &Store, _: &WaitState, _: &HandoffRecord) -> Result<()> {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn fixture(dir: &Path, created_id: &'static str) -> (Store, Runtime, Arc<Probe>) {
+        let store = Store::load(dir.join("data"));
+        store
+            .mutate_sessions(|data| {
+                for id in ["chatgpt-source", "chatgpt-target"] {
+                    data.sessions.push(
+                        serde_json::from_value(json!({
+                            "id": id, "title": id, "platform": "chatgpt"
+                        }))
+                        .unwrap(),
+                    );
+                }
+            })
+            .unwrap();
+        store
+            .op_append_message("chatgpt-source", "user".into(), "测试消息".into(), true)
+            .unwrap();
+        let runtime = Runtime::open(dir);
+        let probe = Arc::new(Probe {
+            created_id,
+            sends: 0.into(),
+            closes: 0.into(),
+        });
+        runtime.set_backend(probe.clone());
+        (store, runtime, probe)
+    }
+
+    #[test]
+    fn invalid_new_target_does_not_resume_dispatch() {
+        for id in ["", "chatgpt-source"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (store, runtime, probe) = fixture(dir.path(), id);
+            let workspace = normalize_path_str(&dir.path().to_string_lossy());
+            let spec = TargetCreateSpec {
+                engine: "antigravity".into(),
+                workspace: Some(workspace.clone()),
+                ..Default::default()
+            };
+            let result = runtime.start_with_create(
+                &store,
+                &WaitState::default(),
+                "bad-create",
+                "chatgpt-source",
+                HandoffTargetMode::CreateNew,
+                None,
+                Some(spec),
+                HandoffMode::ContextFile,
+                Some(&workspace),
+                false,
+                None,
+                false,
+                None,
+                false,
+                &CreateEnvironment::default(),
+            );
+            assert!(result.is_err());
+            let saved = runtime
+                .with_repo(|repo| repo.get_by_operation("bad-create"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.phase, HandoffPhase::Failed);
+            assert!(saved.target_create_failed && !saved.source_closed && saved.target_id.is_empty());
+            assert_eq!(probe.sends.load(Ordering::SeqCst), 0);
+            assert_eq!(probe.closes.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn late_receipt_wins_over_an_explicit_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, runtime, probe) = fixture(dir.path(), "");
+        let wait = WaitState::default();
+        let (record, _) = runtime
+            .start_with(
+                &store,
+                &wait,
+                "late",
+                "chatgpt-source",
+                "chatgpt-target",
+                HandoffMode::ContextFile,
+                Some(&dir.path().to_string_lossy()),
+                false,
+                None,
+                false,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(record.phase, HandoffPhase::DeliveryUnknown);
+        for _ in 0..2 {
+            let result = runtime
+                .reconcile_with(
+                    &store,
+                    &wait,
+                    &record.id,
+                    Some("checked"),
+                    Some(record.revision),
+                    Some("retry_send"),
+                )
+                .unwrap();
+            assert_eq!(result.handoff.phase, HandoffPhase::Completed);
+            assert_eq!(result.handoff.current_delivery_id(), record.current_delivery_id());
+        }
+        assert_eq!(probe.sends.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.closes.load(Ordering::SeqCst), 1);
     }
 }

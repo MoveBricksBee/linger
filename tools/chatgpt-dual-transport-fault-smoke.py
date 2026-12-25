@@ -6,6 +6,7 @@ approval's command. Requires a newly built debug Linger with the test hook.
 """
 import argparse
 import base64
+from contextlib import closing
 import hashlib
 import importlib.util
 import json
@@ -13,6 +14,7 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -90,6 +92,18 @@ rl.on("line",line=>{
     const r=JSON.parse(line),p=r.params||{};
     if(!r.method){log({event:"decision-response",id:r.id,result:r.result,error:r.error});if(pending&&r.id===pending.id)finish(pending.turn);return;}
     log({event:"request",method:r.method,id:r.id,keys:Object.keys(p)});
+    if(config.mode==="quota-resume"){
+      const flag=name=>fs.existsSync(path.join(cwd,name+".flag"));
+      if(r.method==="account/rateLimits/read"){
+        reply(r,{accountId:"fixture",rateLimits:{primary:{usedPercent:flag("funded")?10:100}}});return;
+      }
+      if(r.method==="thread/turns/list"&&flag("newer")){
+        reply(r,{data:[{id:"another-turn",status:"completed"}],nextCursor:null});return;
+      }
+      if(r.method==="turn/start"&&flag("reject")){
+        emit({id:r.id,error:{code:-32000,message:"fixture rejected before start"}});return;
+      }
+    }
     if(quotaSwitch){
       if(r.method==="account/read"){
         reply(r,{account:{type:"chatgpt"},requiresOpenaiAuth:true,
@@ -154,8 +168,13 @@ rl.on("line",line=>{
           finish(turn);reply(r,{turn:{id:turn.id,status:"completed"}});break;
         }
         reply(r,{turn:{id:turn.id,status:"inProgress"}});event("turn/started",{turn:{id:turn.id,status:"inProgress"}});
-        if(quotaSwitch&&state.turns.length===1){
+        if((quotaSwitch||config.mode==="quota-resume")&&state.turns.length===1){
           setTimeout(()=>finish(turn,"failed",quotaError),20);
+        }else if(config.mode==="quota-resume"&&state.turns.length===2){
+          // The quota can run out again between the live read and acceptance.
+          turn.error=quotaError;
+          event("error",{turnId:turn.id,willRetry:false,error:quotaError});
+          finish(turn,"failed");
         }else if(config.mode==="hold"&&state.turns.length===1){
           releaseTimer=setInterval(()=>{if(fs.existsSync(path.join(cwd,"release.flag")))finish(turn);},40);
         }else if(config.mode==="late-mcp"){
@@ -266,6 +285,9 @@ def run(args):
     binary=Path(args.binary).resolve()
     assert binary.is_file(),'fresh debug binary is required'
     output=Path(args.output).resolve()/('run-'+uuid.uuid4().hex[:10]);output.mkdir(parents=True)
+    fixture_home=output/'codex-home'
+    fixture_home.mkdir()
+    os.environ.update(CODEX_HOME=str(fixture_home),LINGER_LICENSE_SKIP='1')
     os.environ['LINGER_TEST_NATIVE_EXECUTABLE']=str(node)
     os.environ['LINGER_TEST_SHARED_OWNER_PIPE']=load_helpers('chatgpt-shared-owner-smoke.py').owner_pipe()
     # Benign, process-local sentinels prove the native spawn scrubs caller task
@@ -835,6 +857,64 @@ def run(args):
                     old_job.close()
         if os.name=='nt' or sys.platform=='darwin':
             checked(RESTART_CASE,restart_sessions)
+        # Seed the single-thread fixture index only after the other protocol cases.
+        def quota_resume_button():
+            cwd,session=fixture('quota-resume','quota-resume')
+            # The phone checks the native thread is still indexed and unarchived.
+            thread=host.call('prepare',sessionId=session)['threadId']
+            rollout=cwd/'fake-rollout.jsonl'
+            rollout.write_text(json.dumps({'type':'session_meta','payload':{'id':thread,'cwd':str(cwd)}})+'\n',encoding='utf-8')
+            with closing(sqlite3.connect(fixture_home/'state_5.sqlite')) as db:
+                db.execute('CREATE TABLE threads(id TEXT PRIMARY KEY, cwd TEXT, archived INTEGER, rollout_path TEXT)')
+                db.execute('INSERT INTO threads VALUES(?,?,0,?)',(thread,str(cwd),str(rollout)))
+                db.commit()
+            original='finish the original task'
+            assert host.call('send',sessionId=session,text=original,deliveryId='quota-original') is True
+            settled(session,'failed')
+            state=row(session)
+            marker=state['chatgptPausedTurn']
+            assert marker['reason']=='usageLimitExceeded' and marker['phase']=='paused'
+            assert marker['turnId']==state['chatgptNativeReceipt']['turnId']
+            assert marker['warningId']==state['messages'][-1]['id']
+            def resume(check=False):
+                return host.mobile('/api/chatgpt/resume',{'sessionId':session,'pauseId':marker['id'],'checkOnly':check})
+            code,result=resume(True)
+            assert code==200 and result.get('ready') is True,(code,result)
+            assert not any(r['method']=='account/rateLimits/read' for r in logs(cwd,'request'))
+            code,result=resume()
+            assert code==409 and result.get('deliveryRejected') and '额度尚未恢复' in result['error'],result
+            (cwd/'funded.flag').touch()
+            (cwd/'newer.flag').touch()
+            code,result=resume()
+            assert code==409 and '已变化' in result['error'],result
+            (cwd/'newer.flag').unlink()
+            assert sum(r['method']=='turn/start' for r in logs(cwd,'request'))==1
+            (cwd/'reject.flag').touch()
+            code,result=resume()
+            assert code==409 and 'fixture rejected' in result['error'],result
+            (cwd/'reject.flag').unlink()
+            assert row(session)['chatgptNativeReceipt']==state['chatgptNativeReceipt']
+            code,result=resume()
+            assert code==200 and result.get('resumed') is True,result
+            settled(session,'failed')
+            again=row(session)
+            assert again['messages'][-1]['body']==state['messages'][-1]['body']
+            assert again['chatgptPausedTurn']['id']!=marker['id']
+            assert again['chatgptPausedTurn']['phase']=='paused'
+            assert resume()[0]==409,'previous pause must not submit the new turn'
+            marker=again['chatgptPausedTurn']
+            for _ in range(2):
+                code,result=resume()
+                assert code==200 and result.get('resumed') is True,result
+            settled(session)
+            starts=logs(cwd,'turn/start')
+            assert len(starts)==3 and starts[0]['text']==original
+            assert all('从中断处继续' in r['text'] and r['imageCount']==0 for r in starts[1:])
+            assert message_count(session,'user',original)==1
+            assert row(session)['chatgptThreadId']==state['chatgptThreadId']
+            assert row(session)['chatgptPausedTurn']['phase']=='resumed'
+            return {'sameThread':True,'resubmittedOriginal':False,'quotaPauses':2,'continuationsPerPause':1}
+        checked('quota resume button rechecks limits and sends one continuation per pause',quota_resume_button)
         report['passed']=all(check['passed'] for check in report['checks'])
         if not report['passed']:
             raise AssertionError(str(sum(not check['passed'] for check in report['checks']))+' protocol fault checks failed')

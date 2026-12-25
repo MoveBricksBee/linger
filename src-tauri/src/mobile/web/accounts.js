@@ -601,7 +601,7 @@
     page.replaceChildren();
     const controller = new AbortController();
     const dispose = window.lingerClientAccounts?.mountManagement(page, request =>
-      context.api('/api/client-accounts', request, { signal: controller.signal }));
+      context.api('/api/client-accounts', request, { signal: controller.signal, background: request.action === 'readCurrentQuota' }));
     disposeClientAccounts = () => {
       context.life.signal.removeEventListener('abort', stopClientAccounts);
       controller.abort();

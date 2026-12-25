@@ -74,14 +74,53 @@
     return Math.round(value * 10) / 10 + "%";
   }
 
-  function usageWindow(period, index) {
-    const duration = period.windowDurationMins;
-    const label = duration > 0 ? windowName(duration) : index === 0 ? "当前周期" : "长期周期";
-    const used = Number.isFinite(period.usedPercent) ? Math.max(0, Math.min(100, period.usedPercent)) : null;
+  // The short and long subscription windows are independent. Preserve their
+  // readings, but make a confirmed exhausted window visible in both surfaces.
+  function usageNotice(snapshot = {}) {
+    if (snapshot.authMode === "apiKey") return null;
+    const periods = [snapshot.primary, snapshot.secondary];
+    const exhausted = periods.map((period, index) => ({ period, index }))
+      .filter(({ period }) => Number.isFinite(period?.usedPercent) && period.usedPercent >= 100);
+    if (!exhausted.length && !snapshot.limitReason) return null;
+    const labels = exhausted.map(({ period, index }) => period.windowDurationMins > 0
+      ? windowName(period.windowDurationMins) : index === 0 ? "当前周期" : "长期周期");
+    const credits = snapshot.rawLimits?.codex?.credits;
+    const extra = !snapshot.limitReason && !snapshot.error && (credits?.unlimited === true || credits?.hasCredits === true);
+    const stale = !!snapshot.error;
+    const resetAt = exhausted.length && exhausted.every(({ period }) =>
+      Number.isFinite(period.resetsAt) && period.resetsAt > 0)
+        ? Math.max(...exhausted.map(({ period }) => period.resetsAt)) : null;
+    const detail = labels.length ? labels.join("、") + "额度已耗尽" : "客户端报告额度限制";
+    return {
+      detail, resetAt, blocked: !stale && !extra, stale, extra,
+      summary: stale ? "额度待刷新" : extra ? "订阅额度耗尽" : "额度受限",
+      description: stale ? "上次读取：" + detail + "，当前状态待确认。"
+        : detail + (extra ? "；检测到额外额度，实际可用性以客户端为准。" : "；其他周期即使仍有余额，也可能无法发送。"),
+    };
+  }
+
+  function usageAlertIcon(size = 22) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    for (const [key, value] of Object.entries({ viewBox: "0 0 22 22", width: size, height: size,
+      "aria-hidden": "true", class: "linger-usage-alert-icon", fill: "none", stroke: "currentColor",
+      "stroke-width": "1.75", "stroke-linecap": "round" })) svg.setAttribute(key, String(value));
+    const circle = document.createElementNS(ns, "circle");
+    circle.setAttribute("cx", "11"); circle.setAttribute("cy", "11"); circle.setAttribute("r", "8");
+    const line = document.createElementNS(ns, "path");
+    line.setAttribute("d", "M11 7v5 M11 15h.01");
+    svg.appendChild(circle); svg.appendChild(line);
+    return svg;
+  }
+
+  function renderUsageWindow({ label, usedPercent, detailLeft, resetsAtMs, resetText, restricted = false, ariaLabel }) {
+    const used = typeof usedPercent === "number" && Number.isFinite(usedPercent)
+      ? Math.max(0, Math.min(100, usedPercent)) : null;
     const remaining = used == null ? null : 100 - used;
     const value = remaining == null ? "—" : usagePercent(remaining);
     const row = el("li", "linger-usage-window");
     row.dataset.tone = used == null ? "unknown" : used >= 100 ? "full" : used >= 80 ? "low" : "normal";
+    if (restricted && used != null && used < 100) row.dataset.restricted = "true";
 
     const headline = el("div", "linger-usage-window-header");
     const amount = el("span", "linger-usage-amount");
@@ -91,7 +130,7 @@
     const meter = el("div", "linger-usage-meter");
     if (remaining != null) {
       meter.setAttribute("role", "meter");
-      meter.setAttribute("aria-label", label + "剩余额度");
+      meter.setAttribute("aria-label", ariaLabel || (label + "剩余额度"));
       meter.setAttribute("aria-valuemin", "0");
       meter.setAttribute("aria-valuemax", "100");
       meter.setAttribute("aria-valuenow", String(remaining));
@@ -101,10 +140,120 @@
       meter.setAttribute("aria-hidden", "true");
     }
     const details = el("div", "linger-usage-window-details");
-    details.append(el("span", "", used == null ? "暂未取得用量" : "已用 " + usagePercent(used)),
-      usageTime("重置于", period.resetsAt * 1000) || el("span", "", "暂无重置时间"));
+    const leftText = detailLeft != null ? detailLeft
+      : used == null ? "暂未取得用量" : "已用 " + usagePercent(used);
+    let rightNode = null;
+    if (Number.isFinite(resetsAtMs) && resetsAtMs > 0) {
+      rightNode = resetsAtMs <= Date.now()
+        ? el("span", "", "重置后等待刷新")
+        : usageTime("重置于", resetsAtMs);
+    }
+    if (!rightNode) {
+      rightNode = el("span", "", resetText || "暂无重置时间");
+    }
+    details.append(el("span", "", leftText), rightNode);
     row.append(headline, meter, details);
     return row;
+  }
+
+  function usageWindow(period, index, notice) {
+    const duration = period.windowDurationMins;
+    const label = duration > 0 ? windowName(duration) : index === 0 ? "当前周期" : "长期周期";
+    return renderUsageWindow({
+      label,
+      usedPercent: period.usedPercent,
+      resetsAtMs: Number.isFinite(period.resetsAt) && period.resetsAt > 0 ? period.resetsAt * 1000 : null,
+      restricted: !!notice?.blocked,
+    });
+  }
+
+  function renderProviderUsage(panel, spec = {}) {
+    panel.classList.add("linger-chatgpt-usage-popover");
+    const header = el("div", "linger-usage-header");
+    const title = el("div", "linger-usage-title");
+    title.append(el("strong", "", spec.title || "额度"));
+    if (spec.plan) title.append(el("span", "linger-usage-plan", spec.plan));
+    header.append(title);
+    if (spec.account) header.append(el("p", "linger-usage-account", spec.account));
+    panel.append(header);
+
+    if (spec.alert) {
+      const alert = el("div", "linger-usage-alert");
+      alert.dataset.tone = spec.alert.tone || "warning";
+      const body = el("div", "linger-usage-alert-copy");
+      body.append(el("strong", "", spec.alert.summary || "额度受限"));
+      if (spec.alert.description) body.append(el("span", "", spec.alert.description));
+      if (Number.isFinite(spec.alert.resetAt) && spec.alert.resetAt > 0) {
+        const reset = usageTime(spec.alert.resetAt * 1000 > Date.now() ? "预计恢复" : "重置后待刷新", spec.alert.resetAt * 1000);
+        if (reset) body.append(reset);
+      }
+      alert.append(usageAlertIcon(19), body);
+      panel.append(alert);
+    }
+
+    let renderedWindows = false;
+    if (Array.isArray(spec.groups) && spec.groups.length) {
+      const groupsWrap = el("div", "linger-usage-groups");
+      spec.groups.forEach(group => {
+        if (!group || !Array.isArray(group.windows) || !group.windows.length) return;
+        const section = el("section", "linger-usage-group");
+        if (group.label) section.append(el("h4", "linger-usage-group-title", group.label));
+        const list = el("ul", "linger-usage-windows");
+        group.windows.forEach(item => {
+          list.append(renderUsageWindow({
+            ...item,
+            ariaLabel: (group.label ? group.label + " " : "") + item.label + "剩余额度",
+          }));
+        });
+        section.append(list);
+        groupsWrap.append(section);
+      });
+      if (groupsWrap.childElementCount) {
+        panel.append(groupsWrap);
+        renderedWindows = true;
+      }
+    } else if (Array.isArray(spec.windows) && spec.windows.length) {
+      const list = el("ul", "linger-usage-windows");
+      spec.windows.forEach(item => {
+        if (item) list.append(renderUsageWindow(item));
+      });
+      if (list.childElementCount) {
+        panel.append(list);
+        renderedWindows = true;
+      }
+    }
+
+    if (!renderedWindows) {
+      panel.append(el("p", "linger-usage-message", spec.emptyMessage || "暂未取得额度数据"));
+    }
+
+    if (Array.isArray(spec.details) && spec.details.length) {
+      const detailsWrap = el("div", "linger-usage-details-list");
+      spec.details.forEach(([label, value]) => {
+        const row = el("div", "linger-usage-detail-row");
+        row.append(el("span", "", label), el("span", "", value));
+        detailsWrap.append(row);
+      });
+      panel.append(detailsWrap);
+    }
+
+    if (Array.isArray(spec.notes)) {
+      spec.notes.filter(Boolean).forEach(note => {
+        panel.append(el("p", "linger-usage-note", note));
+      });
+    }
+
+    if (!spec.hideUpdatedAt || spec.stale) {
+      const metadata = el("div", "linger-usage-meta");
+      if (!spec.hideUpdatedAt) {
+        metadata.append(usageTime("更新于", spec.updatedAt) || el("span", "", "尚未更新"));
+      }
+      if (spec.stale && panel.querySelector('[role="meter"]')) {
+        metadata.append(el("span", "linger-usage-stale", spec.staleText || "上次成功读取的数据"));
+      }
+      if (metadata.childElementCount) panel.append(metadata);
+    }
+    if (spec.error) panel.append(el("p", "linger-usage-error", spec.error));
   }
 
   function renderUsage(panel, snapshot = {}, { preview = false } = {}) {
@@ -118,11 +267,22 @@
     header.append(title);
     if (snapshot.email && !apiKey) header.append(el("p", "linger-usage-account", snapshot.email));
 
+    const notice = usageNotice(snapshot);
     const periods = el("ul", "linger-usage-windows");
     if (!apiKey) [snapshot.primary, snapshot.secondary].forEach((period, index) => {
-      if (period) periods.append(usageWindow(period, index));
+      if (period) periods.append(usageWindow(period, index, notice));
     });
     panel.append(header);
+    if (notice) {
+      const alert = el("div", "linger-usage-alert");
+      alert.dataset.tone = notice.blocked ? "danger" : "warning";
+      const body = el("div", "linger-usage-alert-copy");
+      body.append(el("strong", "", notice.summary), el("span", "", notice.description));
+      const reset = !notice.stale && notice.resetAt && usageTime(notice.resetAt * 1000 > Date.now() ? "预计恢复" : "重置后待刷新", notice.resetAt * 1000);
+      if (reset) body.append(reset);
+      alert.append(usageAlertIcon(19), body);
+      panel.append(alert);
+    }
     if (periods.childElementCount) panel.append(periods);
     else panel.append(el("p", "linger-usage-message", apiKey
       ? snapshot.quotaNote || "按量计费。客户端未提供订阅额度，请在服务商控制台查看用量。"
@@ -513,5 +673,5 @@
     return { update, show };
   }
 
-  window.lingerChatgptReset = { create, renderUsage };
+  window.lingerChatgptReset = { create, renderUsage, renderProviderUsage, usageNotice, usageAlertIcon };
 })();

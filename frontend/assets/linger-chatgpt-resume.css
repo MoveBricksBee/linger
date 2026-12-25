@@ -1,29 +1,200 @@
 .linger-task-resume-host[hidden] { display: none !important; }
 .linger-task-resume {
-  --resume-accent: var(--linger-ui-accent, var(--accent, #7c6ff7));
-  display: flex; align-items: center; gap: 10px; min-width: 0;
-  padding: 10px 12px; margin: 0 0 8px; border-radius: 12px;
-  border: 1px solid color-mix(in srgb, var(--resume-accent) 23%, transparent);
-  background: color-mix(in srgb, var(--resume-accent) 7%, transparent);
-  color: var(--linger-ui-text, var(--text, #e8ecf8)); font: inherit;
+  --resume-accent: var(--linger-ui-primary, var(--linger-ui-accent, var(--accent, #5b6cf9)));
+  --resume-good: var(--linger-ui-success, var(--good, #16a373));
+  --resume-warn: var(--linger-ui-warning, var(--warn, #d9822b));
+  --resume-danger: var(--linger-ui-danger, var(--danger, #df5c5c));
+  --resume-text: var(--linger-ui-text, var(--text, #e8ecf8));
+  --resume-muted: var(--linger-ui-text-muted, var(--muted, #8b94ad));
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  min-width: 0;
+  padding: 12px 14px;
+  margin: 0 0 10px;
+  border-radius: 14px;
+  background:
+    radial-gradient(120% 140% at 0% 0%, color-mix(in srgb, var(--resume-accent) 14%, transparent), transparent 60%),
+    color-mix(in srgb, var(--linger-ui-surface-elevated, var(--surface, #161922)) 90%, var(--resume-accent) 4%);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--resume-accent) 26%, transparent),
+    inset 0 1px 0 color-mix(in srgb, #fff 14%, transparent),
+    0 10px 26px -14px rgb(0 0 0 / 42%);
+  backdrop-filter: blur(12px);
+  color: var(--resume-text);
+  font: inherit;
+  transition: box-shadow 180ms ease-out, background-color 180ms ease-out;
 }
-.linger-task-resume__icon { color: var(--resume-accent); font-size: 18px; font-weight: 600; flex: 0 0 24px; text-align: center; }
-.linger-task-resume__body { display: grid; gap: 3px; min-width: 0; flex: 1; }
-.linger-task-resume__body strong { font-size: 13px; font-weight: 600; line-height: 1.4; }
-.linger-task-resume__note { color: var(--linger-ui-text-muted, var(--muted, #8b94ad)); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
-.linger-task-resume[data-state="error"] .linger-task-resume__note { color: var(--linger-ui-danger, var(--danger, #df7168)); }
+.linger-task-resume[data-state="running"],
+.linger-task-resume[data-state="completed"] {
+  --resume-accent: var(--resume-good);
+}
+.linger-task-resume[data-state="unknown"] {
+  --resume-accent: var(--resume-warn);
+}
+.linger-task-resume[data-state="error"] {
+  --resume-accent: var(--resume-danger);
+}
+.linger-task-resume__icon {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--resume-accent) 16%, transparent);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--resume-accent) 30%, transparent),
+    inset 0 1px 0 color-mix(in srgb, #fff 16%, transparent);
+  color: var(--resume-accent);
+}
+.linger-task-resume__icon.is-pulsing::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 12px;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--resume-good) 45%, transparent);
+  animation: linger-resume-beacon 2s cubic-bezier(.2, .8, .2, 1) infinite;
+}
+.linger-task-resume__glyph {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.linger-task-resume__icon.is-spinning .linger-task-resume__glyph {
+  animation: linger-resume-spin 1.4s linear infinite;
+}
+@keyframes linger-resume-spin { to { transform: rotate(360deg); } }
+@keyframes linger-resume-beacon {
+  0% { opacity: .85; transform: scale(.96); }
+  70% { opacity: 0; transform: scale(1.14); }
+  100% { opacity: 0; transform: scale(1.14); }
+}
+.linger-task-resume__body {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.linger-task-resume__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+  min-width: 0;
+}
+.linger-task-resume__body strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -.01em;
+  line-height: 1.35;
+}
+.linger-task-resume__meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.linger-task-resume__pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--resume-text) 9%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--resume-text) 12%, transparent);
+  color: var(--resume-text);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.linger-task-resume__pill.is-timer {
+  background: color-mix(in srgb, var(--resume-accent) 16%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--resume-accent) 30%, transparent);
+  color: var(--resume-accent);
+}
+.linger-task-resume__pill.is-chain {
+  background: color-mix(in srgb, var(--resume-good) 14%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--resume-good) 28%, transparent);
+}
+.linger-task-resume__pill.is-account {
+  background: color-mix(in srgb, var(--resume-warn) 14%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--resume-warn) 30%, transparent);
+}
+.linger-task-resume__note {
+  color: var(--resume-muted);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.linger-task-resume[data-state="error"] .linger-task-resume__note {
+  color: var(--resume-danger);
+}
+.linger-task-resume__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-inline-start: auto;
+}
 .linger-task-resume__action {
-  min-height: 40px; min-width: 104px; flex-shrink: 0; padding: 8px 14px;
-  border: 1px solid transparent; border-radius: 8px; background: color-mix(in srgb, var(--resume-accent) 82%, #000);
-  color: #fff; font: inherit; font-size: 13px; font-weight: 600; line-height: 1.4;
-  cursor: pointer; transition: opacity 140ms ease-out, transform 140ms ease-out;
+  min-height: 36px;
+  min-width: 84px;
+  flex-shrink: 0;
+  padding: 7px 14px;
+  border: 0;
+  border-radius: 9px;
+  background-color: var(--accent-fill, color-mix(in srgb, var(--resume-accent) 86%, #000));
+  background-image: linear-gradient(180deg, rgb(255 255 255 / 14%), transparent);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--resume-accent) 55%, transparent),
+    inset 0 1px 0 rgb(255 255 255 / 24%),
+    0 4px 12px -4px color-mix(in srgb, var(--resume-accent) 55%, transparent);
+  color: var(--on-accent, #fff);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: transform 140ms ease-out, box-shadow 160ms ease-out, opacity 140ms ease-out;
 }
-.linger-task-resume__action:hover:not(:disabled) { opacity: .88; }
+.linger-task-resume__action--secondary {
+  background-color: color-mix(in srgb, var(--resume-text) 7%, transparent);
+  background-image: none;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--resume-text) 16%, transparent);
+  color: var(--resume-text);
+}
+.linger-task-resume__action--danger {
+  background-color: color-mix(in srgb, var(--resume-danger) 14%, transparent);
+  background-image: none;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--resume-danger) 36%, transparent);
+  color: var(--resume-danger);
+}
+.linger-task-resume__action:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
 .linger-task-resume__action:active:not(:disabled) { transform: scale(.96); }
-.linger-task-resume__action:focus-visible { outline: 2px solid var(--resume-accent); outline-offset: 3px; }
-.linger-task-resume__action:disabled { cursor: wait; opacity: .62; }
+.linger-task-resume__action:focus-visible { outline: 2px solid var(--resume-accent); outline-offset: 2px; }
+.linger-task-resume__action:disabled { cursor: wait; opacity: .58; }
+
 @media (pointer: coarse), (max-width: 600px) {
-  .linger-task-resume { padding: 10px; gap: 8px; }
-  .linger-task-resume__action { min-height: 44px; min-width: 104px; }
+  .linger-task-resume { padding: 11px 12px; gap: 8px 10px; }
+  .linger-task-resume__actions { width: 100%; justify-content: flex-end; margin-inline-start: 0; }
+  .linger-task-resume__action { min-height: 44px; min-width: 92px; }
 }
-@media (prefers-reduced-motion: reduce) { .linger-task-resume__action { transition: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .linger-task-resume,
+  .linger-task-resume__action { transition: none; }
+  .linger-task-resume__icon.is-spinning .linger-task-resume__glyph,
+  .linger-task-resume__icon.is-pulsing::after { animation: none; }
+  .linger-task-resume__action:active:not(:disabled) { transform: none; }
+}

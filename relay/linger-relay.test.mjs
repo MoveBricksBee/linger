@@ -888,6 +888,15 @@ test('a pictured first message on /api/compose uses the reply body limit', async
     await desktop(port, 'POST', '/_relay/respond', { id: req.id, status: 204, contentType: 'application/json', body: '' });
     const pictured = await picturedP;
     assert.equal(pictured.status, 204);
+    const autonomyPullP = pull(port);
+    const autonomyP = phoneApi(port, 'POST', '/api/session-autonomy?k=tok', {
+      headers: { 'Content-Type': 'application/json' },
+      body: Buffer.alloc(2 * MiB, 0x61),
+    });
+    const [autonomyReq] = await autonomyPullP;
+    assert.equal(autonomyReq.path, '/api/session-autonomy');
+    await desktop(port, 'POST', '/_relay/respond', { id: autonomyReq.id, status: 204, contentType: 'application/json', body: '' });
+    assert.equal((await autonomyP).status, 204);
     const plain = await phone(port, 'POST', '/api/grok/create?k=tok', {
       headers: { 'Content-Type': 'application/json' },
       body: Buffer.alloc(2 * MiB, 0x61),

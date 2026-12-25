@@ -506,6 +506,7 @@ mod tests {
                     runtime_files: vec![],
                     excluded: vec![],
                     isolated_repair: false,
+                    isolated_execute: false,
                 },
             }
         }

@@ -62,13 +62,13 @@
     },
     {
       "id": "cursor",
-      "name": "Cursor",
-      "sessionPicker": { "name": "Cursor", "vendor": "Cursor", "order": 0 },
+      "name": "Grok Build",
+      "sessionPicker": { "name": "Grok Build", "vendor": "xAI", "order": 0 },
       "variants": [
         {
           "id": "cursor-desktop",
           "kind": "desktop",
-          "name": "Cursor",
+          "name": "Grok Build",
           "engine": "cursor"
         },
         {

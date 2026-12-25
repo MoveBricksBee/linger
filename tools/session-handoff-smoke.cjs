@@ -268,6 +268,27 @@ function samplePreview(overrides = {}) {
 }
 
 (async () => {
+  // Only acknowledged, unchanged items may leave either copy of the outbox.
+  {
+    let finish;
+    const fixture = makeSandbox({desktop:true, invoke:(_, {request}) =>
+      request.op === 'migrate_legacy' ? new Promise(resolve => { finish = resolve; }) : {handoffs:[]}});
+    const key = 'linger.desktopOutbox.v1';
+    const restore = id => ({type:'restore', _key:id, targetHandoff:{currentId:'s', targetId:'t', systemPromptForTarget:id}});
+    const live = {s:[restore('ok'),restore('skipped'),restore('changed'),{draft:'old'},{draft:'withdrawn'}]};
+    const save = () => fixture.localStorage.setItem(key, JSON.stringify(live));
+    save();
+    fixture.window.lingerSessionHandoff.bindDesktop({getOutbox:()=>live,toast(){}});
+    live.s[2].targetHandoff.systemPromptForTarget = 'new prompt';
+    live.s.splice(3,2,{draft:'edited'},{draft:'added'});
+    save();
+    finish({ok:true,migratedIndices:[0,2],migrated:[{},{}],skipped:[{reason:'session_missing'}]});
+    await new Promise(resolve => setImmediate(resolve));
+    const disk = JSON.parse(fixture.localStorage.getItem(key));
+    assert.deepEqual(disk.s.map(row=>row._key || row.draft),['skipped','changed','edited','added']);
+    assert.equal(JSON.stringify(live), JSON.stringify(disk));
+  }
+
   // 1. Desktop test: 7 client groups, disabled target with write_rules, inline preview, legacy migration, auto-jump
   const desktopCalls = [];
   const jumped = [];

@@ -579,7 +579,7 @@ export function createRelay(options = {}) {
       sendJson(res, 404, { ok: false, error: 'not_found' });
       return;
     }
-    const bodyMax = req.method === 'POST' && (path === '/api/reply' || path === '/api/compose' || path === '/api/secure')
+    const bodyMax = req.method === 'POST' && (path === '/api/reply' || path === '/api/compose' || path === '/api/session-autonomy' || path === '/api/secure')
       ? cfg.replyBodyMax
       : cfg.publicBodyMax;
     let body;

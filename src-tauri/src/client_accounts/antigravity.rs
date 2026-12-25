@@ -79,6 +79,45 @@ pub(crate) fn verify(profile: &Profile, value: &Value) -> Result<(), String> {
     managed::verify_identity(Client::Antigravity, profile, parse_identity(value)?)
 }
 
+fn quota_display_from_snapshot(view: &Value) -> Result<Value, String> {
+    let mut windows = Vec::new();
+    if let Some(groups) = view["usageGroups"].as_array() {
+        for group in groups {
+            let Some(label) = group["label"].as_str().filter(|label| !label.is_empty()) else { continue; };
+            let Some(buckets) = group["buckets"].as_array() else { continue; };
+            for bucket in buckets {
+                let Some(bucket_label) = bucket["label"].as_str().filter(|label| !label.is_empty()) else { continue; };
+                if let Some(mut window) = managed::quota_window(&format!("{label} · {bucket_label}"), &bucket["usedPercent"],
+                    bucket["resetsAt"].as_i64(), bucket["windowDurationMins"].as_i64().and_then(|minutes| minutes.checked_mul(60))) {
+                    window["pool"] = serde_json::json!(label);
+                    windows.push(window);
+                }
+            }
+        }
+    }
+    if windows.is_empty() && view["quotaNote"] == "共享额度未返回，仅显示原生模型余量" {
+        if let Some(models) = view["models"].as_array() {
+            for model in models {
+                let Some(label) = model["label"].as_str().filter(|label| !label.is_empty()) else { continue; };
+                if let Some(mut window) = managed::quota_window(label, &model["usedPercent"], model["resetsAt"].as_i64(), None) {
+                    window["pool"] = serde_json::json!(label);
+                    windows.push(window);
+                }
+            }
+        }
+        let mut observation = managed::observed_quota(windows)?;
+        observation["note"] = view["quotaNote"].clone();
+        return Ok(observation);
+    }
+    managed::observed_quota(windows)
+}
+
+pub(crate) fn display_quota(profile: &Profile) -> Result<Value, String> {
+    let snapshot = desktop::registered_quota_display(profile)
+        .map_err(|_| "Antigravity 额度不可用，请打开对应账号的已登录实例并重新检测".to_owned())?;
+    quota_display_from_snapshot(&snapshot)
+}
+
 pub(crate) fn quota(profile: &Profile, query: QuotaQuery<'_>) -> Option<QuotaWindow> {
     let view = desktop::managed_quota(profile, query).ok()?;
     let now = crate::store::now_ms() / 1_000;
@@ -106,4 +145,38 @@ pub(crate) fn quota(profile: &Profile, query: QuotaQuery<'_>) -> Option<QuotaWin
         available: true,
         resets_at: usable_until,
     })
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn grouped_display_preserves_each_verified_window_and_omits_missing_percent() {
+        let fixture = json!({"usageGroups":[{"label":"Gemini","buckets":[
+            {"label":"周额度","usedPercent":12.5,"resetsAt":1798338000,"windowDurationMins":10080},
+            {"label":"5 小时额度","usedPercent":null}]
+        },{"label":"Claude/GPT","buckets":[{"label":"5 小时额度","usedPercent":100,"windowDurationMins":300}]}]});
+        let rows = quota_display_from_snapshot(&fixture).unwrap();
+        assert_eq!(rows["windows"].as_array().unwrap().len(), 2);
+        assert_eq!(rows["windows"][0]["label"], "Gemini · 周额度");
+        assert_eq!(rows["windows"][0]["pool"], "Gemini");
+        assert_eq!(rows["windows"][0]["remainingPercent"], 87.5);
+        assert_eq!(rows["windows"][0]["durationSeconds"], 604800);
+        assert_eq!(rows["windows"][1]["pool"], "Claude/GPT");
+        assert_eq!(rows["windows"][1]["remainingPercent"], 0.0);
+        assert!(quota_display_from_snapshot(&json!({"usageGroups":[]})).is_err());
+
+        let fallback = json!({
+            "quotaNote": "共享额度未返回，仅显示原生模型余量",
+            "models": [
+                {"label": "Gemini Pro", "usedPercent": 20.0, "resetsAt": 1798338000},
+                {"label": "Claude Sonnet", "usedPercent": 100.0, "resetsAt": 1798338000}
+            ]
+        });
+        let fallback_rows = quota_display_from_snapshot(&fallback).unwrap();
+        assert_eq!(fallback_rows["windows"][0]["pool"], "Gemini Pro");
+        assert_eq!(fallback_rows["windows"][1]["pool"], "Claude Sonnet");
+    }
 }

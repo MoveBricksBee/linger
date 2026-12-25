@@ -25,12 +25,14 @@ export function createAntigravityQuotaEnvironment({
     } finally { clearTimeout(timer); }
   }
   function accept(quota) {
-    update({ quota, ...(!quota?.antigravity?.error ? { error: '' } : {}) });
+    if (!quota?.antigravity) return;
+    update({ quota, ...(quota.antigravity.ok === true && !quota.antigravity.error ? { error: '' } : {}) });
   }
   async function refresh() {
     const quota = await request('linger_antigravity_quota_refresh');
-    if (!quota?.antigravity || !Number.isFinite(quota.antigravity.updatedAt) && !quota.antigravity.error) {
-      throw Error('无法确认 Antigravity 额度，请重新修复');
+    if (!quota?.antigravity || !quota.antigravity.error &&
+        (quota.antigravity.ok !== true || !Number.isFinite(quota.antigravity.updatedAt))) {
+      throw Error('未读取到有效 Antigravity 额度，请稍后重试');
     }
     if (!disposed) { accept(quota); publish(quota); }
     return quota.antigravity;
@@ -58,7 +60,7 @@ export function createAntigravityQuotaEnvironment({
           throw Error(status.message || result.error);
         }
       }
-      if (result.error) throw Error(result.error);
+      if (result.error || result.ok !== true) throw Error(result.error || '未读取到有效 Antigravity 额度');
       if (!disposed) notify('Antigravity 额度已恢复', 'success');
     } catch (error) {
       const message = String(error?.message || error);
@@ -75,11 +77,11 @@ export function createAntigravityQuotaEnvironment({
       id: 'antigravity-quota',
       label: 'Antigravity 额度',
       tone: deferredToConnection ? 'idle' : detail || repairing ? 'warn' : 'ok',
-      short: repairing ? '正在修复额度' : detail ? '额度读取失败' : '读取正常',
+      short: repairing ? '正在修复额度…' : error ? '修复未完成，点击重试' : detail ? '额度读取失败' : '读取正常',
       detail,
       disabled: repairing,
       actionable: !deferredToConnection && !!detail && !repairing,
-      actionLabel: '修复',
+      actionLabel: error ? '重试' : '修复',
       onClick: repair
     };
   }

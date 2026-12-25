@@ -1,10 +1,11 @@
-//! An explicit user action resumes one paused desktop turn, with a durable ID
+//! An explicit user action resumes one paused turn, with a durable ID
 //! shared by PC and phone. Unknown deliveries are checked, never replayed.
 use serde_json::{json, Value};
 use crate::{store::{Session, Store}, wait::WaitState};
 use super::chatgpt_desktop::SendOrigin;
 
 pub(crate) const FIELD: &str = "chatgptPausedTurn";
+pub(super) const QUOTA: &str = "usageLimitExceeded";
 const CONTINUE: &str = "继续完成刚才尚未完成的任务，沿用原会话的上下文和要求。先核对已经完成的工作，再从中断处继续。";
 
 fn thread(session: &Session) -> Option<&str> {
@@ -46,6 +47,9 @@ fn marker(store: &Store, session: &str, pause_id: &str) -> Result<Value, String>
     store.read(|data| {
         let s = data.sessions.sessions.iter().find(|s| s.id == session).ok_or("会话不存在")?;
         let p = s.extra.get(FIELD).filter(|p| p["id"] == pause_id).ok_or("暂停状态已更新，请刷新会话")?;
+        if (p["reason"] == QUOTA) != (s.extra.get("chatgptTransport").and_then(Value::as_str) == Some("silent")) {
+            return Err("原会话通道已变化，未继续任务".into());
+        }
         if thread(s) != p["threadId"].as_str() { return Err("原会话绑定已变化，未继续任务".into()); }
         Ok(p.clone())
     })
@@ -61,6 +65,8 @@ fn phase(store: &Store, session: &str, pause_id: &str, value: &str, error: Optio
     store.mutate_sessions_if_dirty(|data| {
         let Some(p) = data.sessions.iter_mut().find(|s| s.id == session)
             .and_then(|s| s.extra.get_mut(FIELD)).filter(|p| p["id"] == pause_id) else { return ((), false); };
+        // A concurrent readback must not demote a completed recovery.
+        if p["phase"] == "resumed" && value != "resumed" { return ((), false); }
         let old = p.clone();
         p["phase"] = json!(value);
         p["error"] = error.map(|e| json!(e.chars().take(500).collect::<String>())).unwrap_or(Value::Null);
@@ -78,6 +84,7 @@ fn idle(snapshot: &Value) -> bool {
 
 pub(crate) fn resume(store: &Store, wait: &WaitState, session: &str, pause_id: &str,
     check_only: bool, origin: SendOrigin) -> Result<Value, String> {
+    crate::session_list::guard_visible(store, session)?;
     resume_with(store, wait, session, pause_id, check_only,
         || super::chatgpt_desktop::resume_snapshot(store, session),
         || {
@@ -92,13 +99,22 @@ fn resume_with(store: &Store, wait: &WaitState, session: &str, pause_id: &str, c
     probe: impl FnOnce() -> Result<Value, String>, send: impl FnOnce() -> Result<Value, String>) -> Result<Value, String> {
     let p = marker(store, session, pause_id)?;
     let delivery = format!("chatgpt-resume-{pause_id}");
-    let status = super::chatgpt_delivery::query_status(store, session, &delivery);
+    let status = if p["reason"] == QUOTA {
+        super::chatgpt_native::delivery_status(store, wait, session, &delivery)
+    } else { None }.or_else(|| super::chatgpt_delivery::query_status(store, session, &delivery));
     if p["phase"] == "resumed" || !same_user(store, session, &p)
         || status.as_ref().is_some_and(|s| s["accepted"] == true) {
         phase(store, session, pause_id, "resumed", None)?;
         return Ok(json!({"ok":true,"resumed":true}));
     }
     if status.as_ref().is_some_and(|s| s["deliveryUnknown"] == true) {
+        phase(store, session, pause_id, "unknown", None)?;
+        return Ok(json!({"ok":true,"pending":true,"deliveryUnknown":true}));
+    }
+    if matches!(p["phase"].as_str(), Some("resuming" | "unknown"))
+        && !status.as_ref().is_some_and(|s| s["deliveryRejected"] == true) {
+        // Losing or pruning a receipt is not proof that no send happened.
+        // A crashed process could have dispatched and lost the acknowledgement.
         phase(store, session, pause_id, "unknown", None)?;
         return Ok(json!({"ok":true,"pending":true,"deliveryUnknown":true}));
     }
@@ -115,9 +131,16 @@ fn resume_with(store: &Store, wait: &WaitState, session: &str, pause_id: &str, c
             return Err("原会话正在执行或等待处理，请先查看当前状态".into());
         }
         phase(store, session, pause_id, "resuming", None)?;
-        if !idle(&probe()?) { return Err("暂时无法确认原会话已暂停，请检查客户端连接后重试".into()); }
-        if !same_user(store, session, &current) { return Err("原会话已有新消息，未发送继续指令".into()); }
-        match send()? {
+        let sent = if current["reason"] == QUOTA {
+            // The silent owner checks its own turn history and quota. Never
+            // navigate or submit through a desktop window for this session.
+            super::chatgpt_native::submit_quota_resume(store, wait, session, CONTINUE, &delivery, pause_id)?
+        } else {
+            if !idle(&probe()?) { return Err("暂时无法确认原会话已暂停，请检查客户端连接后重试".into()); }
+            if !same_user(store, session, &current) { return Err("原会话已有新消息，未发送继续指令".into()); }
+            send()?
+        };
+        match sent {
             Value::Bool(false) => Err("客户端暂时繁忙，继续指令尚未发送，请稍后重试".into()),
             value => Ok(value),
         }
@@ -176,6 +199,14 @@ mod tests {
         for check in [false,true] { assert_eq!(lab.run(check,||panic!(),||panic!("unknown must not resend"))["deliveryUnknown"],true); }
         lab.store.op_append_message("chatgpt-resume-test","user".into(),CONTINUE.into(),false).unwrap();
         assert_eq!(lab.run(true,||panic!(),||panic!())["resumed"],true);
+    }
+
+    #[test]
+    fn resume_button_missing_receipt_after_interrupted_dispatch_is_not_replayed() {
+        let lab = Lab::new("lost-receipt");
+        phase(&lab.store,"chatgpt-resume-test",&lab.pause,"resuming",None).unwrap();
+        assert_eq!(lab.run(true,||panic!(),||panic!())["deliveryUnknown"],true);
+        assert_eq!(lab.run(false,||panic!(),||panic!("missing receipt is not proof of non-delivery"))["deliveryUnknown"],true);
     }
 
     #[test]

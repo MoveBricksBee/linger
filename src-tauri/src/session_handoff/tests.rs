@@ -13,6 +13,8 @@ use super::types::*;
 use crate::store::{Message, Session, Store};
 use crate::wait::{WaitRequest, WaitState};
 
+mod reliability;
+
 struct TestEnv {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -1015,9 +1017,12 @@ fn p4_legacy_outbox_restore_migration_is_idempotent() {
         allow_empty_source_messages: true,
     };
 
+    let mut missing = item.clone();
+    missing.target_id = "missing".into();
     let first = runtime
-        .migrate_legacy_with(&env.store, &env.wait, vec![item.clone()])
+        .migrate_legacy_with(&env.store, &env.wait, vec![missing, item.clone()])
         .unwrap();
+    assert_eq!(first["migratedIndices"], json!([1]));
     assert_eq!(first["migrated"].as_array().unwrap().len(), 1);
     assert_eq!(backend.sends().len(), 1);
 
@@ -1025,6 +1030,7 @@ fn p4_legacy_outbox_restore_migration_is_idempotent() {
     let second = runtime
         .migrate_legacy_with(&env.store, &env.wait, vec![item])
         .unwrap();
+    assert_eq!(second["migratedIndices"], json!([0]));
     assert_eq!(second["migrated"].as_array().unwrap().len(), 1);
     assert_eq!(backend.sends().len(), 1);
 }
@@ -1255,6 +1261,10 @@ fn grok_handoff_rejects_signed_out_targets_and_only_defaults_to_eligible_clients
 
     // A verified browser login keeps Grok available for genuine cross-client transfers.
     create_env.grok_login_blocker = None;
+    let invalid = preview(&create_env, Some(TargetCreateSpec {
+        engine: "grok".into(), effort: Some("high".into()), ..Default::default()
+    }), false);
+    assert!(!invalid.selected_create_available);
     let allowed = preview(&create_env, None, false);
     assert_eq!(allowed.selected_create_spec.unwrap().engine, "grok");
     assert!(allowed.selected_create_available);

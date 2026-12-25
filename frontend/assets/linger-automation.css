@@ -150,9 +150,12 @@ html[data-theme=light] .chat-automation::backdrop { background:rgba(20,32,51,.45
 #chat-automation .chat-automation-amend[open] > summary { margin-bottom:8px; }
 #chat-automation .chat-automation-amend[hidden] { display:none; }
 #chat-automation[data-view=session]:not(.is-compact) {
-  --goal-dialog-height:min(480px,calc(var(--automation-vh,100dvh) - 32px));
+  --goal-dialog-height:min(540px,calc(var(--automation-vh,100dvh) - 32px));
   height:var(--goal-dialog-height);
   top:calc(var(--automation-top,0px) + (var(--automation-vh,100dvh) - var(--goal-dialog-height)) / 2);
+}
+#chat-automation[data-view=session]:not(.is-compact):has(.lsa-attach-strip:not([hidden])) {
+  --goal-dialog-height:min(620px,calc(var(--automation-vh,100dvh) - 32px));
 }
 #chat-automation .chat-automation-tasks { background:var(--surface-2);border:0;border-radius:12px;padding:0 14px; }
 #chat-automation .chat-automation-tasks > summary { min-height:48px; }

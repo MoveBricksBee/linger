@@ -1,95 +1,156 @@
 :is(.linger-client-accounts-page, .linger-client-accounts) {
   --accounts-surface: var(--linger-ui-surface-elevated, var(--surface, #fff));
-  --accounts-panel: var(--accounts-surface);
-  --accounts-text: var(--linger-ui-text, var(--text, #1d2638));
-  --accounts-muted: color-mix(in srgb, var(--linger-ui-text-secondary, var(--muted, #566174)) 88%, var(--accounts-text));
-  --accounts-control: color-mix(in srgb, var(--accounts-text) 7%, var(--accounts-panel));
-  --accounts-hover: color-mix(in srgb, var(--accounts-text) 11%, var(--accounts-panel));
+  --accounts-panel: var(--linger-ui-surface, var(--accounts-surface));
+  --accounts-text: var(--linger-ui-text, var(--text, #17191c));
+  --accounts-muted: var(--linger-ui-text-secondary, var(--muted, #626b7a));
+  --accounts-subtle: color-mix(in srgb, var(--accounts-muted) 78%, transparent);
+  --accounts-border: color-mix(in srgb, var(--accounts-text) 10%, transparent);
+  --accounts-border-strong: color-mix(in srgb, var(--accounts-text) 16%, transparent);
+  --accounts-divider: color-mix(in srgb, var(--accounts-text) 7%, transparent);
+  --accounts-control: color-mix(in srgb, var(--accounts-text) 5%, var(--accounts-panel));
+  --accounts-hover: color-mix(in srgb, var(--accounts-text) 9%, var(--accounts-panel));
   --accounts-accent: var(--linger-ui-primary, var(--accent-fill, var(--accent, #255be9)));
   --accounts-focus: var(--linger-ui-accent, var(--accent-ink, var(--accounts-accent)));
-  --accounts-action: color-mix(in srgb, var(--accounts-text) 73%, var(--accounts-accent));
-  --accounts-success: var(--linger-ui-success, var(--good, #148461));
-  --accounts-warning: var(--linger-ui-warning, var(--warn, #a86014));
-  --accounts-current: color-mix(in srgb, var(--accounts-success) 12%, var(--accounts-panel));
-  --accounts-current-ink: color-mix(in srgb, var(--accounts-success) 60%, var(--accounts-text));
-  --accounts-ease: cubic-bezier(.2, .75, .25, 1);
-  --accounts-motion: 160ms;
+  --accounts-success: var(--linger-ui-success, var(--good, #16805a));
+  --accounts-warning: var(--linger-ui-warning-text, var(--linger-ui-warning, var(--warn, #b26a12)));
+  --accounts-danger: var(--linger-ui-danger-text, var(--linger-ui-danger, var(--danger, #c63737)));
+  --accounts-danger-bg: var(--linger-ui-danger-soft, color-mix(in srgb, var(--accounts-danger) 10%, var(--accounts-panel)));
+  --accounts-current-ink: color-mix(in srgb, var(--accounts-success) 74%, var(--accounts-text));
+  --accounts-ease: cubic-bezier(.2, .8, .2, 1);
+  --accounts-motion: 150ms;
   --accounts-size-text: var(--linger-settings-text-size, var(--linger-ui-font-size-md, 14px));
   --accounts-size-label: var(--accounts-size-text);
   --accounts-size-action: var(--linger-settings-action-size, var(--linger-ui-font-size-sm, 13px));
   --accounts-size-caption: var(--linger-settings-caption-size, var(--linger-ui-font-size-xs, 12px));
   --accounts-size-description: var(--accounts-size-action);
   color: var(--accounts-text);
-  font: var(--accounts-size-text)/1.5 var(--linger-ui-font, "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif);
+  font: var(--accounts-size-text)/1.5 var(--linger-ui-font, "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif);
   text-align: start;
 }
 
 :is(.linger-client-accounts-page, .linger-client-accounts) [hidden] { display: none !important; }
 :is(.linger-client-accounts-page, .linger-client-accounts) :is(h2, h3, h4, p, ul, ol) { margin: 0; }
 
+/* Entry button inside quota popover */
 .linger-client-accounts-entry {
   width: 100%;
-  min-height: 40px;
+  min-height: 34px;
   margin-top: 8px;
-  padding: 8px 12px;
+  padding: 6px 10px;
   border: 0;
-  border-radius: 9px;
+  border-radius: 7px;
   background: var(--linger-ui-control-bg, var(--surface-2, transparent));
   color: inherit;
   font: inherit;
   cursor: pointer;
 }
 
+/* Base controls: crisp, compact, zero glow */
 :is(.linger-client-accounts-page, .linger-client-accounts) button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
-  min-height: 40px;
-  padding: 6px 12px;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 10px;
   border: 0;
-  border-radius: 9px;
+  border-radius: 6px;
   background: transparent;
   color: inherit;
   font: inherit;
   font-size: var(--accounts-size-action);
   font-weight: 500;
-  line-height: 1.35;
+  line-height: 1.3;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
-  transition: background-color var(--accounts-motion) ease, color var(--accounts-motion) ease, transform 120ms var(--accounts-ease);
+  transition: background-color var(--accounts-motion) ease,
+    color var(--accounts-motion) ease,
+    opacity var(--accounts-motion) ease;
 }
 
 :is(.linger-client-accounts-page, .linger-client-accounts) button:disabled {
-  opacity: .53;
+  opacity: .45;
   cursor: default;
-}
-
-:is(.linger-client-accounts-page, .linger-client-accounts) button:enabled:not([aria-disabled="true"]):active {
-  transform: scale(.96);
 }
 
 :is(.linger-client-accounts-page, .linger-client-accounts) :focus-visible,
 .linger-client-accounts-entry:focus-visible {
-  outline: 2px solid var(--accounts-focus, var(--linger-ui-accent, var(--accent, #3974e7)));
+  outline: 2px solid var(--accounts-focus, var(--linger-ui-accent, var(--accent, #255be9)));
   outline-offset: 2px;
 }
 
+/* Single flat primary button (page CTA & explicit save) */
 :is(.linger-client-accounts-page, .linger-client-accounts) .linger-account-primary {
-  background: var(--accounts-action);
-  color: var(--accounts-surface);
-  font-weight: 600;
+  min-height: 30px;
+  padding: 0 12px;
+  background: var(--accounts-accent);
+  color: #fff;
+  font-weight: 500;
 }
 
+/* Crisp neutral secondary control */
 :is(.linger-client-accounts-page, .linger-client-accounts) :is(.linger-account-secondary, .linger-account-select) {
+  min-height: 28px;
+  padding: 0 10px;
   background: var(--accounts-control);
+  box-shadow: inset 0 0 0 1px var(--accounts-border-strong);
+  color: var(--accounts-text);
 }
+
+/* Compact row-level switch action: crisp hairline neutral, never bloated or glowing */
+:is(.linger-client-accounts-page, .linger-client-accounts) .linger-account-switch-btn {
+  position: relative;
+  min-height: 28px;
+  padding: 0 10px;
+  background: color-mix(in srgb, var(--accounts-text) 6%, var(--accounts-panel));
+  box-shadow: inset 0 0 0 1px var(--accounts-border-strong);
+  color: var(--accounts-text);
+  font-weight: 500;
+}
+
+:is(.linger-client-accounts-page, .linger-client-accounts) .linger-account-switch-btn[data-switching="true"] {
+  opacity: 1;
+  cursor: progress;
+  background: color-mix(in srgb, var(--accounts-accent) 11%, var(--accounts-panel));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accounts-accent) 38%, transparent);
+  color: var(--accounts-accent);
+}
+
+/* Quiet ghost secondary action */
+:is(.linger-client-accounts-page, .linger-client-accounts) .linger-account-silent-only {
+  min-height: 28px;
+  padding: 0 8px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--accounts-muted);
+  font-weight: 400;
+}
+
+.linger-account-spinner {
+  display: block;
+  width: 13px;
+  height: 13px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  animation: linger-account-spin 760ms linear infinite;
+}
+
+.linger-account-spinner-track { opacity: .24; }
+.linger-account-spinner-arc {
+  stroke-dasharray: 28 54;
+  stroke-dashoffset: 0;
+}
+
+@keyframes linger-account-spin { to { transform: rotate(360deg); } }
 
 .linger-account-icon,
 .linger-client-icon {
   display: block;
-  width: 17px;
-  height: 17px;
+  width: 15px;
+  height: 15px;
   flex: none;
 }
 
@@ -106,22 +167,23 @@
   mask: var(--accounts-client-mark) center / contain no-repeat;
 }
 
+/* Standalone quick-switch dialog */
 .linger-client-accounts {
-  --accounts-panel: color-mix(in srgb, var(--accounts-text) 5%, var(--accounts-surface));
+  --accounts-panel: color-mix(in srgb, var(--accounts-text) 3%, var(--accounts-surface));
   box-sizing: border-box;
-  width: min(432px, calc(100vw - 24px));
+  width: min(428px, calc(100vw - 24px));
   max-height: min(640px, calc(100dvh - 32px));
   margin: auto;
-  padding: 20px;
+  padding: 18px 20px;
   overflow-y: auto;
   overscroll-behavior: contain;
-  border: 0;
-  border-radius: 18px;
+  border: 1px solid var(--accounts-border);
+  border-radius: 12px;
   background: var(--accounts-surface);
-  box-shadow: 0 20px 60px rgb(0 0 0 / 23%);
+  box-shadow: 0 18px 48px rgb(0 0 0 / 22%);
 }
 
-.linger-client-accounts::backdrop { background: rgb(12 15 24 / 45%); }
+.linger-client-accounts::backdrop { background: rgb(10 12 18 / 45%); }
 
 .linger-client-accounts > header,
 .linger-account-page-head,
@@ -138,36 +200,38 @@
 .linger-client-accounts-page .linger-account-page-title {
   font-size: var(--linger-settings-title-size, 18px);
   font-weight: 600;
-  letter-spacing: -.015em;
+  letter-spacing: -.02em;
   line-height: 1.3;
 }
 
 .linger-client-accounts .linger-account-close {
-  width: 40px;
+  width: 30px;
+  min-height: 30px;
   padding: 0;
-  background: var(--accounts-control);
+  color: var(--accounts-muted);
 }
 
 .linger-client-accounts .linger-account-footer {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 14px;
+  margin-top: 12px;
 }
 
-.linger-client-accounts > .linger-account-scope { margin: 8px 0 14px; }
-.linger-client-accounts > .linger-client-accounts-auto { margin-top: 6px; padding-inline: 4px; }
+.linger-client-accounts > .linger-account-scope { margin: 8px 0 12px; }
+.linger-client-accounts > .linger-client-accounts-auto { margin-top: 8px; padding: 8px 2px; }
 
 .linger-ui-drawer.settings-drawer.linger-client-accounts-drawer .linger-ui-drawer__footer { display: none; }
 
+/* Page shell */
 .linger-account-content {
   max-width: 720px;
   margin-inline: auto;
   container: linger-accounts / inline-size;
 }
 
-.linger-account-page-head { margin-bottom: 20px; }
-.linger-account-context { justify-content: flex-start; }
+.linger-account-page-head { margin-bottom: 16px; }
+.linger-account-context { justify-content: flex-start; gap: 10px; }
 
 .linger-client-accounts-page .linger-account-host {
   display: inline-flex;
@@ -178,7 +242,7 @@
   white-space: nowrap;
 }
 
-.linger-account-host .linger-account-icon { width: 15px; height: 15px; }
+.linger-account-host .linger-account-icon { width: 14px; height: 14px; }
 
 .linger-account-scope,
 .linger-account-desktop-note {
@@ -188,9 +252,10 @@
   overflow-wrap: anywhere;
 }
 
-.linger-client-accounts-page .linger-account-scope { margin-top: 9px; }
-.linger-client-accounts-page .linger-account-desktop-note { margin-top: 14px; }
+.linger-client-accounts-page .linger-account-scope { margin-top: 8px; }
+.linger-client-accounts-page .linger-account-desktop-note { margin-top: 12px; }
 
+/* Client picker */
 .linger-account-picker {
   position: relative;
   z-index: 2;
@@ -199,22 +264,24 @@
 
 .linger-client-accounts-page .linger-account-picker-trigger {
   justify-content: flex-start;
-  min-height: 46px;
-  padding: 8px 12px;
-  gap: 9px;
+  min-height: 36px;
+  padding: 6px 10px;
+  gap: 8px;
+  border-radius: 8px;
   background: var(--accounts-panel);
+  box-shadow: inset 0 0 0 1px var(--accounts-border);
   font-size: var(--accounts-size-label);
   font-weight: 600;
   letter-spacing: -.01em;
 }
 
-.linger-account-picker-trigger .linger-client-icon { width: 20px; height: 20px; }
+.linger-account-picker-trigger .linger-client-icon { width: 18px; height: 18px; }
 
 .linger-account-picker-trigger .linger-account-icon,
 .linger-account-import-trigger .linger-account-icon:last-child {
-  width: 15px;
-  height: 15px;
-  margin-inline-start: 3px;
+  width: 14px;
+  height: 14px;
+  margin-inline-start: 2px;
   color: var(--accounts-muted);
   transition: transform var(--accounts-motion) var(--accounts-ease);
 }
@@ -223,28 +290,28 @@
 .linger-account-import-trigger[aria-expanded="true"] .linger-account-icon:last-child { transform: rotate(180deg); }
 
 .linger-account-picker-menu {
-  --accounts-menu-offset: -5px;
+  --accounts-menu-offset: -4px;
   position: absolute;
-  inset: calc(100% + 6px) auto auto 0;
+  inset: calc(100% + 5px) auto auto 0;
   display: none;
   box-sizing: border-box;
-  width: 246px;
-  padding: 6px;
+  width: 236px;
+  padding: 4px;
   overflow: auto;
   overscroll-behavior: contain;
-  border-radius: 14px;
+  border-radius: 10px;
   background: var(--accounts-surface);
-  box-shadow: 0 3px 8px rgb(0 0 0 / 9%), 0 14px 38px rgb(0 0 0 / 20%);
+  box-shadow: 0 0 0 1px var(--accounts-border-strong), 0 10px 30px rgb(0 0 0 / 18%);
   opacity: 0;
-  transform: translateY(var(--accounts-menu-offset)) scale(.98);
+  transform: translateY(var(--accounts-menu-offset));
   transform-origin: top left;
   transition: opacity var(--accounts-motion) var(--accounts-ease),
     transform var(--accounts-motion) var(--accounts-ease), display var(--accounts-motion) allow-discrete;
 }
 
 .linger-account-picker[data-above] .linger-account-picker-menu {
-  --accounts-menu-offset: 5px;
-  inset: auto auto calc(100% + 6px) 0;
+  --accounts-menu-offset: 4px;
+  inset: auto auto calc(100% + 5px) 0;
   transform-origin: bottom left;
 }
 
@@ -257,7 +324,7 @@
 @starting-style {
   .linger-account-picker[data-open] .linger-account-picker-menu {
     opacity: 0;
-    transform: translateY(var(--accounts-menu-offset)) scale(.98);
+    transform: translateY(var(--accounts-menu-offset));
   }
 }
 
@@ -265,10 +332,10 @@
   display: flex;
   justify-content: flex-start;
   width: 100%;
-  min-height: 40px;
-  padding: 6px 10px;
-  gap: 9px;
-  border-radius: 8px;
+  min-height: 34px;
+  padding: 5px 8px;
+  gap: 8px;
+  border-radius: 6px;
   text-align: start;
 }
 
@@ -279,76 +346,226 @@
 
 .linger-account-picker-item .linger-account-icon { margin-inline-start: auto; color: var(--accounts-current-ink); }
 .linger-client-accounts-page .linger-account-picker-item[aria-disabled="true"] { color: var(--accounts-muted); cursor: default; }
-.linger-account-picker-item[aria-disabled="true"] .linger-client-icon { opacity: .66; }
+.linger-account-picker-item[aria-disabled="true"] .linger-client-icon { opacity: .6; }
 .linger-client-accounts-page .linger-account-picker-item:focus-visible { outline-offset: -2px; }
 .linger-client-accounts-page .linger-account-picker-heading {
-  margin: 9px 10px 3px;
+  margin: 8px 8px 2px;
   color: var(--accounts-muted);
   font-size: var(--accounts-size-caption);
   font-weight: 600;
 }
 
+/* Sections */
 .linger-account-section { margin-top: 22px; }
-.linger-account-section-head { margin-bottom: 6px; }
+.linger-account-section-head { margin-bottom: 8px; }
+
 .linger-account-list-actions,
 .linger-account-detection {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
 }
+
 .linger-client-accounts-page .linger-account-detection .linger-account-scope { margin: 0; }
 .linger-account-detection .linger-account-scope:empty { display: none; }
-.linger-account-detection:has(.linger-account-scope:not(:empty)) { margin: 6px 0 10px; }
-.linger-client-accounts-page :is(.linger-account-list-heading, .linger-account-section-title) {
+.linger-account-current-identity {
+  flex: 1 0 100%;
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
   font-size: var(--accounts-size-label);
+}
+.linger-account-current-identity[hidden] { display: none; }
+.linger-account-current-quota {
+  flex: 1 0 100%;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--accounts-panel);
+  box-shadow: inset 0 0 0 1px var(--accounts-border);
+}
+.linger-account-current-quota[hidden] { display: none; }
+.linger-account-detection:has(.linger-account-scope:not(:empty)) { margin: 6px 0 10px; }
+
+.linger-client-accounts-page :is(.linger-account-list-heading, .linger-account-section-title) {
+  color: var(--accounts-muted);
+  font-size: var(--accounts-size-action);
   font-weight: 600;
   line-height: 1.4;
 }
 
-.linger-client-accounts-page .linger-account-section-title { margin-bottom: 10px; }
+.linger-client-accounts-page .linger-account-section-title { margin-bottom: 8px; }
+
 .linger-account-count {
-  margin-inline-start: 9px;
-  color: var(--accounts-muted);
+  margin-inline-start: 6px;
+  color: var(--accounts-subtle);
   font-size: var(--accounts-size-caption);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
 
 :is(.linger-client-accounts-page, .linger-client-accounts) .linger-account-refresh {
-  padding-inline: 9px;
+  min-height: 26px;
+  padding: 0 7px;
   color: var(--accounts-muted);
+  font-weight: 400;
 }
 
+/* Grouped flat cards: crisp 1px border, hairline dividers, zero glow */
 .linger-account-list,
 .linger-account-preferences {
-  border-radius: 14px;
+  border-radius: 10px;
   background: var(--accounts-panel);
+  box-shadow: 0 0 0 1px var(--accounts-border);
+  overflow: hidden;
 }
 
 :is(.linger-client-accounts-page, .linger-client-accounts) .linger-account-list {
   display: grid;
-  gap: 3px;
-  padding: 5px;
+  gap: 0;
+  padding: 0;
   list-style: none;
 }
 
 :is(.linger-client-accounts-page, .linger-client-accounts) .linger-account-list:empty { display: none; }
 
 .linger-account-list > li {
+  position: relative;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  min-height: 56px;
-  padding: 7px 10px;
-  gap: 10px;
-  border-radius: 9px;
-  transition: background-color var(--accounts-motion) ease;
+  min-height: 52px;
+  padding: 12px 14px;
+  gap: 8px 12px;
+  border-radius: 0;
+  transition: background-color var(--accounts-motion) ease, opacity 180ms ease;
 }
 
-.linger-account-list > li > .linger-account-icon { color: var(--accounts-muted); }
-.linger-account-list > li[data-desktop-current] { background: var(--accounts-current); }
-.linger-account-list > li[data-desktop-current] :is(.linger-account-icon, .linger-account-priority) { color: var(--accounts-current-ink); }
+.linger-account-list > li + li {
+  border-top: 1px solid var(--accounts-divider);
+}
+
+.linger-account-list[data-switching-active="true"] > li:not([data-switching="true"]) {
+  opacity: .56;
+}
+
+.linger-account-list > li[data-switching="true"] {
+  background: color-mix(in srgb, var(--accounts-accent) 4%, var(--accounts-panel));
+}
+
+.linger-account-list > li[data-switching="true"] > .linger-account-icon {
+  color: var(--accounts-accent);
+  background: color-mix(in srgb, var(--accounts-accent) 10%, var(--accounts-panel));
+}
+
+/* Subtle top progress bar while switching (no glowing pulse) */
+.linger-account-switch-beam {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 2px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--accounts-accent) 12%, transparent);
+  pointer-events: none;
+}
+
+.linger-account-switch-beam::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: var(--accounts-accent);
+  animation: linger-account-beam-sweep 1.15s cubic-bezier(.4, 0, .2, 1) infinite;
+}
+
+@keyframes linger-account-beam-sweep {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(240%); }
+}
+
+.linger-account-switch-live {
+  grid-column: 2 / -1;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--accounts-muted);
+  font-size: var(--accounts-size-caption);
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.linger-account-switch-live .linger-account-spinner {
+  width: 12px;
+  height: 12px;
+  color: var(--accounts-accent);
+}
+
+.linger-account-switch-live-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.linger-account-switch-inline {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 8px;
+  margin-top: 2px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accounts-warning) 10%, var(--accounts-panel));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accounts-warning) 24%, transparent);
+}
+
+.linger-account-list > li.linger-account-switch-complete {
+  animation: linger-account-complete-flash 650ms var(--accounts-ease);
+}
+
+@keyframes linger-account-complete-flash {
+  0% { background: color-mix(in srgb, var(--accounts-success) 10%, var(--accounts-panel)); }
+  100% { background: transparent; }
+}
+
+/* Account row icon & active state (restrained, no green wash) */
+.linger-account-list > li > .linger-account-icon {
+  width: 15px;
+  height: 15px;
+  padding: 6.5px;
+  border-radius: 7px;
+  background: var(--accounts-control);
+  color: var(--accounts-muted);
+}
+
+.linger-account-list > li[data-desktop-current] {
+  background: color-mix(in srgb, var(--accounts-text) 2.2%, var(--accounts-panel));
+}
+
+.linger-account-list > li[data-desktop-current] > .linger-account-icon {
+  background: color-mix(in srgb, var(--accounts-success) 12%, var(--accounts-panel));
+  color: var(--accounts-current-ink);
+}
+
+.linger-account-list > li[data-desktop-current] .linger-account-priority {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: fit-content;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accounts-success) 11%, transparent);
+  color: var(--accounts-current-ink);
+  font-weight: 500;
+}
+
+.linger-account-list > li[data-desktop-current] .linger-account-priority::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accounts-success);
+}
+
 .linger-account-current-enter { animation: linger-account-current-enter var(--accounts-motion) var(--accounts-ease); }
 
 @keyframes linger-account-current-enter {
@@ -366,6 +583,7 @@
 .linger-account-identity strong {
   font-size: var(--accounts-size-label);
   font-weight: 600;
+  letter-spacing: -.01em;
 }
 
 .linger-account-priority {
@@ -378,48 +596,122 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  min-height: 26px;
-  padding: 3px 8px;
-  border-radius: 7px;
+  min-height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
   background: var(--accounts-control);
   color: var(--accounts-text);
   font-size: var(--accounts-size-caption);
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
 }
 
-.linger-account-list .is-current .linger-account-icon { width: 14px; height: 14px; stroke-width: 2; }
+.linger-account-list .is-current .linger-account-icon { width: 12px; height: 12px; stroke-width: 2.2; }
 .linger-account-list .linger-account-select { white-space: nowrap; }
-.linger-account-row-actions { display: flex; align-items: center; gap: 4px; }
-.linger-account-row-actions .linger-account-remove { color: var(--accounts-muted); white-space: nowrap; }
 
-/* A drawer can be narrow even on a wide desktop. Do not reserve most of
-   the row for the two buttons at the expense of the account identity. */
-@container linger-accounts (max-width: 320px) {
+.linger-account-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.linger-account-row-actions .linger-account-remove {
+  min-height: 28px;
+  padding: 0 8px;
+  color: var(--accounts-muted);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.linger-account-row-actions .linger-account-remove[aria-expanded="true"],
+.linger-account-row-actions .linger-account-remove:focus-visible {
+  color: var(--accounts-danger);
+  background: var(--accounts-danger-bg);
+}
+
+.linger-account-remove-confirm-box {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--accounts-danger-bg);
+}
+
+.linger-account-alignment-box {
+  background: var(--accounts-control);
+  box-shadow: inset 0 0 0 1px var(--accounts-border);
+}
+
+.linger-account-row-error {
+  grid-column: 1 / -1;
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accounts-warning) 12%, var(--accounts-panel));
+  color: var(--accounts-text);
+  font-size: var(--accounts-size-action);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.linger-account-remove-copy {
+  color: var(--accounts-text);
+  font-size: var(--accounts-size-action);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.linger-account-remove-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+:is(.linger-client-accounts-page, .linger-client-accounts) .linger-account-danger {
+  min-height: 28px;
+  padding: 0 10px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accounts-danger) 30%, transparent);
+  background: color-mix(in srgb, var(--accounts-danger) 14%, var(--accounts-panel));
+  color: var(--accounts-danger);
+  font-weight: 500;
+}
+
+/* Narrow drawer/phone: never crush account identity beside row buttons */
+@container linger-accounts (max-width: 520px) {
   .linger-account-list > li:has(> .linger-account-row-actions) {
     grid-template-columns: auto minmax(0, 1fr);
-    gap: 6px 10px;
+    gap: 8px 10px;
   }
   .linger-account-row-actions {
-    grid-column: 2 / -1;
+    grid-column: 1 / -1;
+    justify-content: flex-end;
     flex-wrap: wrap;
+    gap: 4px 6px;
+  }
+  .linger-account-switch-live {
+    grid-column: 1 / -1;
   }
 }
-.linger-account-select .linger-account-icon { width: 15px; height: 15px; }
+
 .linger-account-list > .linger-account-empty {
   grid-template-columns: auto minmax(0, 1fr);
-  min-height: 68px;
+  min-height: 58px;
   color: var(--accounts-muted);
 }
 
+/* Status feedback bar */
 :is(.linger-client-accounts-page, .linger-client-accounts) .linger-account-feedback {
   display: flex;
   align-items: baseline;
   gap: 8px;
   margin-top: 8px;
-  padding: 8px 11px;
-  border-radius: 9px;
+  padding: 8px 12px;
+  border-radius: 8px;
   background: var(--accounts-panel);
+  box-shadow: inset 0 0 0 1px var(--accounts-border);
   overflow-wrap: anywhere;
   font-size: var(--accounts-size-action);
 }
@@ -435,23 +727,28 @@
 }
 
 :is(.linger-client-accounts-page, .linger-client-accounts) .linger-account-feedback[data-tone="saved"] {
-  background: color-mix(in srgb, var(--accounts-success) 8%, var(--accounts-panel));
+  background: color-mix(in srgb, var(--accounts-success) 7%, var(--accounts-panel));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accounts-success) 20%, transparent);
 }
 
 :is(.linger-client-accounts-page, .linger-client-accounts) .linger-account-feedback[data-tone="warning"] {
-  background: color-mix(in srgb, var(--accounts-warning) 15%, var(--accounts-panel));
+  background: color-mix(in srgb, var(--accounts-warning) 10%, var(--accounts-panel));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accounts-warning) 22%, transparent);
 }
 
 .linger-account-feedback[data-tone="saved"]::before { background: var(--accounts-success); }
 .linger-account-feedback[data-tone="warning"]::before { background: var(--accounts-warning); }
 
-.linger-account-import { margin-top: 7px; }
+/* Import existing config disclosure */
+.linger-account-import { margin-top: 6px; }
 
 :is(.linger-client-accounts-page, .linger-client-accounts) .linger-account-import-trigger {
   justify-content: flex-start;
   max-width: 100%;
-  padding-inline: 8px;
+  min-height: 30px;
+  padding-inline: 6px;
   color: var(--accounts-muted);
+  font-weight: 400;
   text-align: start;
 }
 
@@ -477,17 +774,18 @@
   align-items: flex-end;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 4px;
-  padding: 12px;
-  border-radius: 12px;
+  margin-top: 6px;
+  padding: 12px 14px;
+  border-radius: 10px;
   background: var(--accounts-panel);
+  box-shadow: inset 0 0 0 1px var(--accounts-border);
 }
 
 .linger-account-import-form label {
   flex: 1 1 180px;
   min-width: 0;
   color: var(--accounts-muted);
-  font-size: var(--accounts-size-action);
+  font-size: var(--accounts-size-caption);
   overflow-wrap: anywhere;
 }
 
@@ -495,41 +793,56 @@
   display: block;
   box-sizing: border-box;
   width: 100%;
-  min-height: 40px;
+  min-height: 34px;
   margin-top: 6px;
-  padding: 7px 10px;
+  padding: 5px 10px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 6px;
   background: var(--accounts-control);
+  box-shadow: inset 0 0 0 1px var(--accounts-border);
   color: var(--accounts-text);
   font: inherit;
   font-size: var(--accounts-size-text);
 }
 
-.linger-account-preferences { padding: 5px 13px 11px; }
+/* Preferences card ("额度与切换"): clean divided settings rows */
+.linger-account-preferences { padding: 0; }
+
+.linger-account-preferences > .linger-client-accounts-auto,
+.linger-account-preferences > .linger-account-task-resume,
+.linger-account-preferences > .linger-account-order {
+  padding: 12px 14px;
+}
+
+.linger-account-preferences > :not([hidden]) ~ :not([hidden]) {
+  border-top: 1px solid var(--accounts-divider);
+}
+
 .linger-client-accounts-auto {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  min-height: 54px;
-  font-weight: 600;
-}
-
-.linger-client-accounts-auto:has(input:enabled) { cursor: pointer; }
-.linger-account-auto-copy { display: grid; gap: 2px; }
-.linger-account-auto-help {
-  color: var(--accounts-muted);
-  font-size: var(--accounts-size-caption);
+  gap: 12px;
+  min-height: 36px;
   font-weight: 500;
 }
 
+.linger-client-accounts-auto:has(input:enabled) { cursor: pointer; }
+.linger-account-auto-copy { display: grid; gap: 2px; min-width: 0; }
+.linger-account-auto-help {
+  color: var(--accounts-muted);
+  font-size: var(--accounts-size-caption);
+  font-weight: 400;
+  line-height: 1.4;
+}
+
+/* Crisp compact switch (no neon glow) */
 .linger-account-toggle {
   position: relative;
   display: grid;
   place-items: center;
-  width: 44px;
-  height: 44px;
+  width: 36px;
+  height: 32px;
   flex: none;
 }
 
@@ -548,57 +861,229 @@
   display: flex;
   align-items: center;
   box-sizing: border-box;
-  width: 40px;
-  height: 24px;
-  padding: 3px;
+  width: 34px;
+  height: 20px;
+  padding: 2px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--accounts-text) 48%, var(--accounts-panel));
+  background: color-mix(in srgb, var(--accounts-text) 24%, var(--accounts-panel));
   transition: background-color var(--accounts-motion) var(--accounts-ease), opacity var(--accounts-motion) ease;
 }
 
 .linger-account-switch-track::after {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   border-radius: 50%;
   background: #fff;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 22%);
   content: "";
-  transition: transform var(--accounts-motion) var(--accounts-ease), background-color var(--accounts-motion) ease;
+  transition: transform var(--accounts-motion) var(--accounts-ease);
 }
 
-.linger-account-toggle input:checked + .linger-account-switch-track { background: var(--accounts-action); }
-.linger-account-toggle input:checked + .linger-account-switch-track::after {
-  transform: translateX(16px);
-  background: var(--accounts-surface);
+.linger-account-toggle input:checked + .linger-account-switch-track {
+  background: var(--accounts-accent);
 }
-.linger-account-toggle input:disabled + .linger-account-switch-track { opacity: .59; }
+
+.linger-account-toggle input:checked + .linger-account-switch-track::after {
+  transform: translateX(14px);
+}
+
+.linger-account-toggle input:disabled + .linger-account-switch-track { opacity: .45; }
 .linger-account-toggle input:focus-visible + .linger-account-switch-track {
   outline: 2px solid var(--accounts-focus);
-  outline-offset: 3px;
+  outline-offset: 2px;
 }
 
+/* Task resume progressive-disclosure tray */
+.linger-account-task-resume {
+  display: grid;
+  gap: 0;
+}
+
+.linger-account-task-resume-body {
+  display: grid;
+  gap: 12px;
+  margin-top: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--accounts-divider);
+}
+
+.linger-account-field-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.linger-account-field-label {
+  color: var(--accounts-text);
+  font-size: var(--accounts-size-caption);
+  font-weight: 500;
+}
+
+.linger-account-field-hint {
+  color: var(--accounts-muted);
+  font-size: var(--accounts-size-caption);
+}
+
+.linger-account-task-resume-group,
+.linger-account-task-resume-workspaces {
+  display: grid;
+  gap: 6px;
+}
+
+.linger-account-task-resume-accounts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.linger-account-task-resume-choice {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 2px 10px 2px 7px;
+  border-radius: 6px;
+  background: var(--accounts-control);
+  box-shadow: inset 0 0 0 1px var(--accounts-border);
+  font-size: var(--accounts-size-caption);
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color var(--accounts-motion) ease;
+}
+
+.linger-account-task-resume-choice input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+}
+
+.linger-account-choice-check {
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--accounts-border-strong);
+  color: transparent;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.linger-account-choice-check .linger-account-icon { width: 10px; height: 10px; stroke-width: 2.5; }
+
+.linger-account-task-resume-choice[data-checked="true"],
+.linger-account-task-resume-choice:has(input:checked) {
+  background: color-mix(in srgb, var(--accounts-accent) 10%, var(--accounts-panel));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accounts-accent) 36%, transparent);
+  color: var(--accounts-text);
+}
+
+.linger-account-task-resume-choice[data-checked="true"] .linger-account-choice-check,
+.linger-account-task-resume-choice:has(input:checked) .linger-account-choice-check {
+  background: var(--accounts-accent);
+  box-shadow: none;
+  color: #fff;
+}
+
+.linger-account-task-resume-choice:has(input:focus-visible) {
+  outline: 2px solid var(--accounts-focus);
+  outline-offset: 2px;
+}
+
+.linger-account-workspace-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.linger-account-workspace-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--accounts-control);
+  box-shadow: inset 0 0 0 1px var(--accounts-border);
+  font-size: var(--accounts-size-caption);
+}
+
+.linger-account-workspace-chip .linger-account-icon { width: 12px; height: 12px; color: var(--accounts-muted); }
+.linger-account-workspace-chip code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.linger-account-task-resume-workspaces textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--accounts-control);
+  box-shadow: inset 0 0 0 1px var(--accounts-border);
+  color: var(--accounts-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.linger-account-task-resume-workspaces textarea:focus {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--accounts-accent);
+}
+
+.linger-account-task-resume-footer {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+
+:is(.linger-client-accounts-page, .linger-client-accounts) .linger-account-task-resume-save {
+  min-height: 28px;
+  padding: 0 12px;
+}
+
+/* Backup order row */
 .linger-account-order-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px 10px;
+  gap: 8px 12px;
 }
 
-.linger-client-accounts-page .linger-account-order { margin-top: 5px; }
-.linger-client-accounts-page .linger-account-order h4 { font-size: inherit; font-weight: 600; }
-.linger-client-accounts-page .linger-account-adjust { color: var(--accounts-muted); padding-inline: 9px; }
+.linger-client-accounts-page .linger-account-order h4 {
+  font-size: inherit;
+  font-weight: 500;
+}
+
+.linger-client-accounts-page .linger-account-adjust {
+  min-height: 26px;
+  padding: 0 8px;
+  color: var(--accounts-muted);
+  font-weight: 400;
+}
 
 .linger-account-order .linger-account-preview {
   margin-top: 2px;
-  padding-bottom: 3px;
   color: var(--accounts-muted);
-  font-size: var(--accounts-size-action);
+  font-size: var(--accounts-size-caption);
   overflow-wrap: anywhere;
 }
 
 .linger-account-order ol {
   display: grid;
-  gap: 3px;
-  padding: 7px 0 0;
+  gap: 4px;
+  padding: 8px 0 0;
   list-style: none;
 }
 
@@ -607,22 +1092,23 @@
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
-  min-height: 48px;
-  padding: 4px 5px 4px 10px;
-  border-radius: 9px;
+  min-height: 36px;
+  padding: 3px 4px 3px 10px;
+  border-radius: 7px;
   background: var(--accounts-control);
   overflow-wrap: anywhere;
 }
 
-.linger-account-order li > span { font-size: var(--accounts-size-label); }
+.linger-account-order li > span { font-size: var(--accounts-size-action); }
 .linger-account-order-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
 .linger-account-order > div > .linger-account-order-actions { margin-top: 10px; gap: 6px; }
 
-.linger-client-accounts-page .linger-account-move { width: 40px; padding: 0; }
-.linger-client-accounts-page .linger-account-move:disabled { opacity: .29; }
+.linger-client-accounts-page .linger-account-move { width: 28px; min-height: 28px; padding: 0; }
+.linger-client-accounts-page .linger-account-move:disabled { opacity: .28; }
 
+/* Mobile sheet tokens */
 #client-accounts-page {
-  --accounts-panel: color-mix(in srgb, var(--accounts-text) 5%, var(--menu-sheet-bg, var(--accounts-surface)));
+  --accounts-panel: color-mix(in srgb, var(--accounts-text) 3.5%, var(--menu-sheet-bg, var(--accounts-surface)));
   --accounts-size-text: var(--account-sheet-text-size, 14px);
   --accounts-size-label: var(--account-sheet-label-size, 15px);
   --accounts-size-action: var(--account-sheet-action-size, 13px);
@@ -635,24 +1121,180 @@
 #mobile-account-panel.is-client-accounts .account-sheet-body { flex: 1 1 auto; }
 #mobile-account-panel.is-client-accounts .account-sheet-header { border: 0; }
 
-@media (hover: hover) {
-  .linger-client-accounts-entry:hover { background: var(--linger-ui-control-bg-hover, var(--surface-2, transparent)); }
-  :is(.linger-client-accounts-page, .linger-client-accounts) button:enabled:not([aria-disabled="true"]):hover {
-    background: var(--accounts-hover);
-  }
-  :is(.linger-client-accounts-page, .linger-client-accounts) button.linger-account-primary:enabled:hover {
-    background: color-mix(in srgb, var(--accounts-action) 88%, var(--accounts-surface));
-  }
-  .linger-account-list > li:not([data-desktop-current], .linger-account-empty):hover {
-    background: color-mix(in srgb, var(--accounts-text) 3%, var(--accounts-panel));
+/* Quota inline strip inside each account row */
+.linger-account-list > li:has(> .linger-account-quota) {
+  row-gap: 6px;
+  padding-block: 11px;
+}
+
+.linger-account-quota {
+  grid-column: 2 / -1;
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--accounts-size-caption);
+  line-height: 1.35;
+}
+
+.linger-account-quota-head,
+.linger-account-quota-value {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.linger-account-quota-title { color: var(--accounts-muted); font-weight: 500; }
+.linger-account-quota-updated { color: var(--accounts-subtle); font-variant-numeric: tabular-nums; }
+.linger-account-quota-state { color: var(--accounts-muted); }
+.linger-account-quota[data-failed] .linger-account-quota-state { color: var(--accounts-warning); }
+
+:is(.linger-client-accounts-page, .linger-client-accounts) .linger-account-quota-refresh {
+  min-height: 24px;
+  padding: 0 6px;
+  gap: 4px;
+  margin-inline-start: auto;
+  color: var(--accounts-muted);
+  font-size: var(--accounts-size-caption);
+  font-weight: 400;
+}
+
+.linger-account-quota-refresh .linger-account-icon { width: 12px; height: 12px; }
+.linger-account-quota-refresh[aria-busy="true"] .linger-account-icon {
+  animation: linger-account-quota-turn 900ms linear infinite;
+}
+.linger-account-quota-refresh[aria-busy="true"] { cursor: progress; }
+@keyframes linger-account-quota-turn { to { transform: rotate(360deg); } }
+
+.linger-account-quota-windows {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));
+  gap: 8px 20px;
+}
+
+.linger-account-quota-window {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.linger-account-quota-value { flex-wrap: nowrap; justify-content: space-between; }
+.linger-account-quota-value > span { color: var(--accounts-muted); }
+.linger-account-quota-value strong {
+  color: var(--accounts-text);
+  font-size: var(--accounts-size-caption);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.linger-account-quota-track {
+  height: 3px;
+  overflow: hidden;
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--accounts-text) 10%, transparent);
+}
+
+.linger-account-quota-track > span {
+  display: block;
+  height: 100%;
+  background: var(--accounts-success);
+  border-radius: inherit;
+  transition: width 180ms var(--accounts-ease), background-color var(--accounts-motion) ease;
+}
+
+.linger-account-quota-note {
+  color: var(--accounts-subtle);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.linger-account-quota-warning {
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--accounts-danger-bg);
+  color: var(--accounts-danger);
+  font-weight: 500;
+}
+
+.linger-account-quota-warning[data-tone="partial"] {
+  background: color-mix(in srgb, var(--accounts-warning) 12%, transparent);
+  color: var(--accounts-warning);
+}
+
+.linger-account-quota-window[data-low] .linger-account-quota-track > span { background: var(--accounts-warning); }
+.linger-account-quota-window[data-exhausted] strong { color: var(--accounts-danger); }
+.linger-account-quota-window[data-muted] .linger-account-quota-track > span { background: var(--accounts-muted); opacity: .45; }
+
+@container linger-accounts (min-width: 600px) {
+  .linger-account-list > li:has(> .linger-account-quota) .linger-account-identity {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 2px 8px;
   }
 }
 
+@container linger-accounts (max-width: 420px) {
+  .linger-account-quota { grid-column: 1 / -1; }
+  .linger-account-quota-updated { white-space: normal; }
+}
+
+/* Hover states */
+@media (hover: hover) {
+  .linger-client-accounts-entry:hover { background: var(--linger-ui-control-bg-hover, var(--surface-2, transparent)); }
+
+  :is(.linger-client-accounts-page, .linger-client-accounts) button:enabled:not([aria-disabled="true"]):hover {
+    background: var(--accounts-hover);
+  }
+
+  :is(.linger-client-accounts-page, .linger-client-accounts) button.linger-account-primary:enabled:hover {
+    background: var(--accounts-accent);
+    filter: brightness(1.07);
+  }
+
+  :is(.linger-client-accounts-page, .linger-client-accounts) button.linger-account-switch-btn:enabled:hover {
+    background: color-mix(in srgb, var(--accounts-text) 11%, var(--accounts-panel));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accounts-text) 24%, transparent);
+  }
+
+  :is(.linger-client-accounts-page, .linger-client-accounts) button.linger-account-silent-only:enabled:hover,
+  :is(.linger-client-accounts-page, .linger-client-accounts) button.linger-account-quota-refresh:enabled:hover,
+  :is(.linger-client-accounts-page, .linger-client-accounts) button.linger-account-refresh:enabled:hover,
+  :is(.linger-client-accounts-page, .linger-client-accounts) button.linger-account-adjust:enabled:hover {
+    background: var(--accounts-control);
+    color: var(--accounts-text);
+  }
+
+  :is(.linger-client-accounts-page, .linger-client-accounts) button.linger-account-remove:enabled:hover {
+    background: var(--accounts-danger-bg);
+    color: var(--accounts-danger);
+  }
+
+  :is(.linger-client-accounts-page, .linger-client-accounts) button.linger-account-danger:enabled:hover {
+    background: color-mix(in srgb, var(--accounts-danger) 20%, var(--accounts-panel));
+  }
+
+  .linger-account-list > li:not([data-desktop-current], .linger-account-empty):hover {
+    background: color-mix(in srgb, var(--accounts-text) 2.2%, var(--accounts-panel));
+  }
+}
+
+/* Touch targets on mobile/coarse pointers */
 @media (pointer: coarse) {
   .linger-client-accounts-entry,
-  :is(.linger-client-accounts-page, .linger-client-accounts) button { min-height: 44px; }
+  :is(.linger-client-accounts-page, .linger-client-accounts) button,
+  :is(.linger-client-accounts-page, .linger-client-accounts) .linger-account-quota-refresh {
+    min-height: 44px;
+  }
+  .linger-account-list > li .linger-account-row-actions button {
+    min-height: 34px;
+    padding: 0 10px;
+  }
   .linger-client-accounts .linger-account-close,
   .linger-client-accounts-page .linger-account-move { width: 44px; }
+  .linger-account-toggle { width: 44px; height: 44px; }
 }
 
 @media (max-width: 599px) {
@@ -673,8 +1315,8 @@
     margin-inline-end: 50px;
     text-align: center;
   }
-  #client-accounts-page .linger-account-section { margin-top: 17px; }
-  #client-accounts-page .linger-account-list > li { min-height: 60px; }
+  #client-accounts-page .linger-account-section { margin-top: 18px; }
+  #client-accounts-page .linger-account-list > li { min-height: 56px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -683,7 +1325,12 @@
     .linger-account-picker-trigger .linger-account-icon, .linger-account-import-reveal,
     .linger-account-import-trigger .linger-account-icon, .linger-account-switch-track
   ),
-  .linger-account-switch-track::after { transition: none; }
-  .linger-account-current-enter { animation: none; }
-  :is(.linger-client-accounts-page, .linger-client-accounts) button:enabled:not([aria-disabled="true"]):active { transform: none; }
+  .linger-account-switch-track::after,
+  .linger-account-quota-track > span { transition: none; }
+  .linger-account-current-enter,
+  .linger-account-switch-beam::after,
+  .linger-account-list > li.linger-account-switch-complete,
+  .linger-account-quota-refresh[aria-busy="true"] .linger-account-icon { animation: none; }
+  .linger-account-spinner { animation-duration: 1.8s; }
+  .linger-account-switch-beam::after { width: 100%; transform: none; }
 }

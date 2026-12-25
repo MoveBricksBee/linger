@@ -34,6 +34,19 @@ pub(super) enum Observed<P> {
         id: String,
         label: String,
     },
+    /// The native login is verified but cannot be registered without changing
+    /// an existing configuration or the routing policy. Display it only.
+    Visible {
+        label: String,
+        message: String,
+    },
+    /// A native current-login observation may carry a read-only quota without
+    /// creating a registry entry or a routing identity.
+    VisibleQuota {
+        label: String,
+        message: String,
+        quota: Value,
+    },
     Candidate {
         profile: P,
         digest: String,
@@ -115,6 +128,14 @@ pub(super) fn handle<S: Registry, G>(
                 discovery.ticket = None;
                 json!({"status":"registered","currentId":id,"label":label,"revision":revision})
             }
+            Ok(Observed::Visible { label, message }) => {
+                discovery.ticket = None;
+                json!({"status":"observedOnly","label":label,"message":message,"revision":revision})
+            }
+            Ok(Observed::VisibleQuota { label, message, quota }) => {
+                discovery.ticket = None;
+                json!({"status":"observedOnly","label":label,"message":message,"currentQuota":quota,"revision":revision})
+            }
             Ok(Observed::Candidate {
                 digest,
                 source,
@@ -150,9 +171,9 @@ pub(super) fn handle<S: Registry, G>(
                 });
                 result
             }
-            Ok(_) => {
+            Ok(Observed::Candidate { label, .. }) => {
                 discovery.ticket = None;
-                json!({"status":"unavailable","message":"已达到账号数量上限","revision":revision})
+                json!({"status":"observedOnly","label":label,"message":"已达到账号数量上限，当前登录仅显示","revision":revision})
             }
             Err(message) => {
                 discovery.ticket = None;

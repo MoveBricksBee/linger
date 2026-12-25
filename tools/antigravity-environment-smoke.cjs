@@ -161,6 +161,11 @@ const vm = require('node:vm');
   assert.deepEqual(filter('chatgpt', items).map(x => x.id), ['chatgpt-connection', 'chatgpt-quota']);
   assert.deepEqual(filter('cursor', items).map(x => x.id), ['rules', 'mcp', 'patch']);
   assert.deepEqual(filter('grok', items).map(x => x.id), []);
+  for (const engine of ['cursor','grok','grok-bot','kiro']) {
+    const scoped = [...items, { id:'provider-quota', engine }];
+    assert.ok(filter(engine, scoped).some(item=>item.id==='provider-quota'));
+    assert.ok(!filter('antigravity', scoped).some(item=>item.id==='provider-quota'));
+  }
 
   // Antigravity quota controller deduplication & chained repair.
   const connError = 'Antigravity 本机连接不可用，请在顶部环境检测中修复连接后重试。';
@@ -203,6 +208,14 @@ const vm = require('node:vm');
   assert.equal(nonConn.controller.row().actionable, true);
   await nonConn.controller.repair();
   assert.equal(nonConn.calls.length, 1, 'non-connection quota errors do not restart Antigravity');
+  assert.equal(nonConn.controller.row().actionLabel, '重试');
+  assert.match(nonConn.controller.row().short, /修复未完成/);
+  nonConn.controller.accept({ chatgpt: { ok: true } });
+  assert.match(nonConn.controller.row().detail, /未登录/);
+  const malformed = quotaFixture({ snapshots: [{ antigravity: { ok: false, updatedAt: 42 } }] });
+  await malformed.controller.repair();
+  assert.match(malformed.controller.row().detail, /未读取到有效/);
+  assert.equal(malformed.notices[0][1], 'error');
 
   // Connection error repair from quota row restarts when confirmed and refreshes quota.
   const quotaRestart = quotaFixture({ snapshots: [quotaConnDown, quotaOk] });

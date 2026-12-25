@@ -84,11 +84,24 @@ pub fn session_engine(session: &crate::store::Session) -> Option<&'static str> {
         && platform.filter(|p| !p.is_empty()).is_none_or(|p| p == *engine))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeliveryFailure {
+    QuotaExhausted {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reset_at_ms: Option<i64>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryReceipt {
     Busy,
     Accepted { turn_id: String },
     Rejected { reason: String },
+    QuotaRejected { reason: String, reset_at_ms: Option<i64> },
     Unknown { reason: String },
 }
 
@@ -130,6 +143,8 @@ pub struct ClientEvent {
     pub verification: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub review_page_interrupted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<DeliveryFailure>,
 }
 
 impl ClientEvent {
@@ -142,6 +157,9 @@ impl ClientEvent {
 pub enum DeliveryObservation {
     /// The adapter has positively established that no send occurred.
     NotSent,
+    /// Exact legacy Review config rejection with a pristine original draft.
+    /// The original dispatch can be requeued once without human attestation.
+    LegacyReviewConfigNotSent { dispatch_id: String },
     Accepted {
         turn_id: String,
     },

@@ -77,6 +77,27 @@ pub(super) fn reset_account() -> Option<Account> {
     snapshot.reset_account.clone()
 }
 
+/// Clear cached quota and reset metadata when the account identity changes so
+/// stale observations from account A are never attributed to account B and no
+/// reset credit is ever redeemed implicitly.
+pub(super) fn invalidate_and_refresh_for_switch(expected_user_id: Option<&str>, expected_account_id: Option<&str>) {
+    {
+        let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        let matches = expected_user_id.is_some_and(|u| guard.user_id.as_deref() == Some(u))
+            && expected_account_id.is_some_and(|a| guard.account_id.as_deref() == Some(a));
+        if !matches {
+            *guard = Snapshot::default();
+        }
+    }
+    crate::bridge::request_state_push();
+    #[cfg(not(test))]
+    {
+        let _ = std::thread::Builder::new()
+            .name("chatgpt-switch-quota-refresh".into())
+            .spawn(refresh_now);
+    }
+}
+
 fn window(value: &Value) -> Option<Window> {
     if !value.is_object() {
         return None;
@@ -187,12 +208,37 @@ pub(super) fn refresh_now() {
     }
 }
 
+fn should_retry_identity_soon(snapshot: &Snapshot) -> bool {
+    snapshot.identity_stamp.is_none()
+        && snapshot.auth_mode.as_deref() != Some("apiKey")
+        && snapshot.error.as_deref().is_some_and(|error| {
+            !error.contains("未登录")
+                && !error.contains("登录已失效")
+                && error != super::chatgpt_native::ACCOUNT_CHANGED
+        })
+}
+
 pub(super) fn spawn_refresh() {
     std::thread::Builder::new()
         .name("chatgpt-quota-refresh".into())
-        .spawn(|| loop {
-            refresh_now();
-            std::thread::sleep(Duration::from_secs(60));
+        .spawn(|| {
+            let mut attempt = 0u32;
+            loop {
+                refresh_now();
+                let retry_soon = cache()
+                    .lock()
+                    .ok()
+                    .is_some_and(|snapshot| should_retry_identity_soon(&snapshot));
+                let delay = if retry_soon {
+                    let secs = [5, 10, 20, 40, 60][attempt.min(4) as usize];
+                    attempt = attempt.saturating_add(1);
+                    secs
+                } else {
+                    attempt = 0;
+                    60
+                };
+                std::thread::sleep(Duration::from_secs(delay));
+            }
         })
         .ok();
 }
@@ -295,5 +341,29 @@ mod tests {
         assert_eq!(next.updated_at, 99);
         assert_eq!(apply(&next, Ok(usage()), 100).auth_mode.as_deref(), Some("chatgpt"));
         assert!(apply(&next, Err("ChatGPT 未登录".into()), 101).auth_mode.is_none());
+    }
+
+    #[test]
+    fn cold_start_transient_failure_retries_identity_before_normal_polling() {
+        let transient = Snapshot {
+            error: Some("ChatGPT 原生额度接口不可用".into()),
+            ..Snapshot::default()
+        };
+        assert!(should_retry_identity_soon(&transient));
+        let logged_out = Snapshot {
+            error: Some("ChatGPT 未登录".into()),
+            ..Snapshot::default()
+        };
+        assert!(!should_retry_identity_soon(&logged_out));
+        let switching = Snapshot {
+            error: Some(super::super::chatgpt_native::ACCOUNT_CHANGED.into()),
+            ..Snapshot::default()
+        };
+        assert!(!should_retry_identity_soon(&switching));
+        let api_key = Snapshot {
+            auth_mode: Some("apiKey".into()),
+            ..Snapshot::default()
+        };
+        assert!(!should_retry_identity_soon(&api_key));
     }
 }

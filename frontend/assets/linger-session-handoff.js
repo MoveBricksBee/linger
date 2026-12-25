@@ -47,6 +47,10 @@
   let currentSessionId = '';
   let modalOpener = null;
   let statusTicket = 0;
+  let statusPending = 0;
+  let statusError = '';
+  const startingSources = new Set();
+  const unconfirmedStarts = new Map();
   const pendingHandoffActions = new Set();
   const focusableControls = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
   const announcedCompleted = new Set();
@@ -94,71 +98,99 @@
   }
 
   async function callBackend(payload) {
+    let result;
     if (isDesktop()) {
-      return window.__TAURI_INTERNALS__.invoke('session_handoff_request', { request: payload });
+      result = await window.__TAURI_INTERNALS__.invoke('session_handoff_request', { request: payload });
+    } else if (phoneHooks?.request) {
+      result = await phoneHooks.request(payload);
+    } else {
+      throw new Error('会话转移服务暂不可用');
     }
-    if (phoneHooks?.request) {
-      return phoneHooks.request(payload);
-    }
-    throw new Error('会话转移服务暂不可用');
+    if (result?.ok === false) throw new Error(result.error || result.detail || '请求未成功，请稍后重试');
+    return result;
+  }
+
+  // Delivery metadata may be added by the desktop store while hydrating an old queue.
+  function legacyRowKey(sessionId, row) {
+    if (!row || (row.type !== 'restore' && !row.targetHandoff)) return null;
+    return JSON.stringify([sessionId, row._key, row.draft, row.targetHandoff]);
   }
 
   function extractLegacyRestoreItems(rawJson) {
-    if (!rawJson) return { items: [], cleaned: null };
+    const items = [], keys = [];
     let parsed;
-    try {
-      parsed = JSON.parse(rawJson);
-    } catch {
-      return { items: [], cleaned: null };
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { items: [], cleaned: null };
-    }
-    const items = [];
-    const cleaned = {};
-    let changed = false;
+    try { parsed = JSON.parse(rawJson); } catch { return { items, keys }; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { items, keys };
     for (const [sessionId, rows] of Object.entries(parsed)) {
       if (!Array.isArray(rows)) continue;
-      const kept = [];
       for (const row of rows) {
-        if (row && (row.type === 'restore' || row.targetHandoff)) {
-          changed = true;
-          const th = row.targetHandoff || {};
-          items.push({
-            key: row._key ? String(row._key) : null,
-            sourceId: String(th.currentId || sessionId || ''),
-            targetId: String(th.targetId || ''),
-            systemPromptForTarget: String(th.systemPromptForTarget || ''),
-            requiresSourceWait: !!th.requiresSourceWait,
-            deleteSourceAfterHandoff: !!th.deleteSourceAfterHandoff,
-            skipSourceLingerClose: th.skipSourceLingerClose !== false,
-            allowEmptySourceMessages: !!th.allowEmptySourceMessages,
-          });
-        } else {
-          kept.push(row);
-        }
+        const key = legacyRowKey(sessionId, row);
+        if (!key) continue;
+        const th = row.targetHandoff || {};
+        keys.push(key);
+        items.push({
+          key: row._key ? String(row._key) : null,
+          sourceId: String(th.currentId || sessionId || ''),
+          targetId: String(th.targetId || ''),
+          systemPromptForTarget: String(th.systemPromptForTarget || ''),
+          requiresSourceWait: !!th.requiresSourceWait,
+          deleteSourceAfterHandoff: !!th.deleteSourceAfterHandoff,
+          skipSourceLingerClose: th.skipSourceLingerClose !== false,
+          allowEmptySourceMessages: !!th.allowEmptySourceMessages,
+        });
       }
-      if (kept.length) cleaned[sessionId] = kept;
     }
-    return { items, cleaned: changed ? cleaned : null };
+    return { items, keys };
   }
 
-  async function migrateLegacyOutbox(storage = typeof localStorage !== 'undefined' ? localStorage : null) {
-    if (legacyMigrated || !isDesktop() || !storage) return;
-    legacyMigrated = true;
+  function pruneMigratedRows(queues, keys) {
+    if (!queues || typeof queues !== 'object' || Array.isArray(queues)) return false;
+    const remaining = new Map();
+    for (const key of keys) remaining.set(key, (remaining.get(key) || 0) + 1);
+    let changed = false;
+    for (const [id, rows] of Object.entries(queues)) {
+      if (!Array.isArray(rows)) continue;
+      const kept = rows.filter(row => {
+        const key = legacyRowKey(id, row);
+        const count = remaining.get(key);
+        if (!count) return true;
+        remaining.set(key, count - 1);
+        return false;
+      });
+      if (kept.length === rows.length) continue;
+      changed = true;
+      if (kept.length) queues[id] = kept;
+      else delete queues[id];
+    }
+    return changed;
+  }
+
+  async function migrateLegacyOutbox() {
+    if (legacyMigrated || !isDesktop()) return;
     try {
+      // Access to the property itself can throw for a restricted origin.
+      const storage = typeof localStorage === 'undefined' ? null : localStorage;
+      if (!storage) return;
+      legacyMigrated = true;
       const raw = storage.getItem(OUTBOX_STORAGE_KEY);
-      const { items, cleaned } = extractLegacyRestoreItems(raw);
+      const { items, keys } = extractLegacyRestoreItems(raw);
       if (!items.length) return;
       const res = await callBackend({ op: 'migrate_legacy', items });
       if (res?.ok) {
-        if (cleaned && Object.keys(cleaned).length > 0) {
-          storage.setItem(OUTBOX_STORAGE_KEY, JSON.stringify(cleaned));
-        } else {
-          storage.removeItem(OUTBOX_STORAGE_KEY);
+        // Older hosts only report totals. Never guess which rows a partial migration accepted.
+        const accepted = Array.isArray(res.migratedIndices)
+          ? res.migratedIndices.filter(i => Number.isInteger(i) && i >= 0 && i < keys.length).map(i => keys[i])
+          : res.migrated?.length === items.length && !res.skipped?.length ? keys : [];
+        const latest = JSON.parse(storage.getItem(OUTBOX_STORAGE_KEY) || '{}');
+        if (pruneMigratedRows(latest, accepted)) {
+          if (Object.keys(latest).length) storage.setItem(OUTBOX_STORAGE_KEY, JSON.stringify(latest));
+          else storage.removeItem(OUTBOX_STORAGE_KEY);
         }
+        pruneMigratedRows(desktopHooks?.getOutbox?.(), accepted);
+        if (res.skipped?.length) showToast('有 ' + res.skipped.length + ' 条旧转移未迁移，已保留在待发队列', 'info');
         if (Array.isArray(res.migrated) && res.migrated.length > 0) {
           showToast('已将 ' + res.migrated.length + ' 条旧转移任务迁移至后端执行', 'info');
+          await refreshStatus();
         }
       }
     } catch (err) {
@@ -175,12 +207,13 @@
     return PHASE_LABELS[phase] || phase || '未知';
   }
 
-  function jumpToTarget(handoff) {
+  async function jumpToTarget(handoff) {
     if (!handoff?.targetId) return;
-    if (desktopHooks?.openTarget) {
-      desktopHooks.openTarget(handoff.targetId, handoff.targetEngine, handoff.targetTitle);
-    } else if (phoneHooks?.openTarget) {
-      phoneHooks.openTarget(handoff.targetId, handoff.targetEngine, handoff.targetTitle);
+    const hooks = desktopHooks || phoneHooks;
+    try {
+      await hooks?.openTarget?.(handoff.targetId, handoff.targetEngine, handoff.targetTitle);
+    } catch (err) {
+      showToast('打开目标会话失败，请从转移记录重试。' + actionError(err), 'error');
     }
   }
 
@@ -284,8 +317,9 @@
       container.append(btn);
     };
 
-    if (handoff.phase === 'summary_requested' || handoff.phase === 'summary_needs_confirm') {
-      addBtn('我已确认写完', 'lsh-btn--primary', () =>
+    if ((handoff.phase === 'summary_requested' || handoff.phase === 'summary_needs_confirm')
+        && !handoff.error?.startsWith('pending_summary_send:')) {
+      addBtn(handoff.pendingSummary ? '重试保存摘要' : '我已确认写完', 'lsh-btn--primary', () =>
         runReconcile(handoff, 'confirm_summary_ready')
       );
     }
@@ -299,13 +333,15 @@
         runReconcile(handoff, 'retry_create_target')
       );
     }
-    if (handoff.phase === 'completed' && handoff.targetId) {
+    if ((handoff.phase === 'completed' || (handoff.phase === 'cancelled' && handoff.targetCreated)) && handoff.targetId) {
       addBtn('前往目标会话', 'lsh-btn--primary', () => {
         closeModal();
         jumpToTarget(handoff);
       });
     }
-    if (!isTerminalPhase(handoff.phase)) {
+    const inFlight = ['delivering', 'delivered'].includes(handoff.phase) ||
+      handoff.phase === 'exporting' && handoff.summaryPath;
+    if (!inFlight && !isTerminalPhase(handoff.phase)) {
       addBtn(handoff.phase === 'delivery_unknown' ? '强制取消' : '取消', 'lsh-btn--danger', () =>
         runCancel(handoff, handoff.phase === 'delivery_unknown')
       );
@@ -313,6 +349,7 @@
   }
 
   async function runReconcile(handoff, confirmAction) {
+    const scope = phoneHooks;
     try {
       const res = await callBackend({
         op: 'reconcile',
@@ -321,21 +358,23 @@
         expectedRevision: handoff.revision,
         confirmAction: confirmAction || undefined,
       });
-      const updated = res?.handoff;
-      if (updated) {
-        upsertHandoff(updated);
-        handleCompletionTransition(updated);
+      if (scope !== phoneHooks) return;
+      if (!res?.handoff?.id) throw new Error(res?.error || '未收到核对结果');
+      const updated = upsertHandoff(res.handoff);
+      if (updated.phase === 'completed') {
+        handleCompletionTransition(updated, true);
+      } else {
+        notifyPhase(updated, res.detail);
       }
-      if (!completedWithSourceWarning(updated)) {
-        showToast(res?.detail || '已更新转移状态', updated?.phase === 'completed' ? 'success' : 'info');
-      }
-      await refreshStatus();
     } catch (err) {
-      showToast('核对失败：' + (err?.message || String(err)), 'error');
+      if (scope === phoneHooks) showToast('核对失败：' + actionError(err), 'error');
+    } finally {
+      if (scope === phoneHooks) await refreshStatus();
     }
   }
 
   async function runCancel(handoff, force) {
+    const scope = phoneHooks;
     try {
       const res = await callBackend({
         op: 'cancel',
@@ -344,21 +383,76 @@
         expectedRevision: handoff.revision,
         force: !!force,
       });
-      if (res?.handoff) upsertHandoff(res.handoff);
-      showToast('已取消转移任务', 'info');
-      await refreshStatus();
+      if (scope !== phoneHooks) return;
+      if (!res?.handoff?.id) throw new Error(res?.error || '未收到取消结果');
+      const updated = upsertHandoff(res.handoff);
+      if (updated.phase === 'cancelled') showToast(updated.statusMessage || '已取消转移任务', 'info');
+      else if (updated.phase === 'completed') handleCompletionTransition(updated, true);
+      else notifyPhase(updated);
     } catch (err) {
-      showToast('取消失败：' + (err?.message || String(err)), 'error');
+      if (scope === phoneHooks) showToast('取消失败：' + actionError(err), 'error');
+    } finally {
+      if (scope === phoneHooks) await refreshStatus();
+    }
+  }
+
+  function actionError(err) {
+    const message = err?.message || String(err);
+    return message.includes('handoff_revision_conflict') ? '任务进度已变化，请按最新状态重试' : message;
+  }
+
+  function notifyPhase(handoff, detail) {
+    const kind = handoff.phase === 'failed' ? 'error'
+      : ['delivery_unknown', 'summary_needs_confirm'].includes(handoff.phase) ? 'warning' : 'info';
+    showToast(handoff.statusMessage || handoff.error || detail || formatPhase(handoff.phase), kind);
+  }
+
+  function newestRecord(previous, incoming) {
+    if (!previous) return incoming;
+    if (previous.revision > incoming.revision) return previous;
+    if (previous.revision === incoming.revision && isTerminalPhase(previous.phase) && !isTerminalPhase(incoming.phase)) {
+      return previous;
+    }
+    return incoming;
+  }
+
+  function historyLabel() {
+    const count = activeHandoffs.filter(h => !isTerminalPhase(h.phase)).length;
+    return '转移进度与记录' + (count ? ' (' + count + ')' : '');
+  }
+
+  function renderStatus() {
+    renderBanner();
+    schedulePolling();
+    if (!openState) return;
+    if (openState.tab === 'history') {
+      renderModal();
+      return;
+    }
+    // A status poll must not replace a live picker, an IME composition or
+    // text being read/selected. Only the count and availability may change.
+    const tab = dialog?.querySelector?.('[data-role=handoff-history-tab]');
+    const label = historyLabel();
+    if (tab && tab.textContent !== label) tab.textContent = label;
+    const submit = dialog?.querySelector?.('.lsh-footer .lsh-btn--primary');
+    if (submit) {
+      submit.disabled = !canStartTransfer(openState);
+      updateFooterHint(openState);
     }
   }
 
   function upsertHandoff(item) {
     if (!item?.id) return;
     const idx = activeHandoffs.findIndex(h => h.id === item.id);
-    if (idx >= 0) activeHandoffs[idx] = item;
-    else activeHandoffs.unshift(item);
-    renderBanner();
-    if (openState) renderModal();
+    const previous = activeHandoffs[idx];
+    const newest = newestRecord(previous, item);
+    if (previous && newest === previous) return previous;
+    // An older snapshot may predate the entire task, not just its revision.
+    ++statusTicket;
+    if (idx >= 0) activeHandoffs[idx] = newest;
+    else activeHandoffs.unshift(newest);
+    renderStatus();
+    return newest;
   }
 
   function completedWithSourceWarning(handoff) {
@@ -366,52 +460,64 @@
   }
 
   function handleCompletionTransition(handoff, autoSwitch = false) {
-    if (!handoff || handoff.phase !== 'completed') return;
-    if (announcedCompleted.has(handoff.id)) return;
+    if (!handoff || handoff.phase !== 'completed' || announcedCompleted.has(handoff.id)) return;
     announcedCompleted.add(handoff.id);
     if (completedWithSourceWarning(handoff)) {
-      showToast(handoff.statusMessage || '已投递，但源会话未完成收尾；无需重发', 'warning');
+      showToast(handoff.statusMessage || '已投递，但源会话未完成收尾，无需重发', 'warning');
     } else {
       showToast('会话已成功转移至「' + handoff.targetTitle + '」', 'success');
     }
-    if (autoSwitch && handoff.sourceId === currentSessionId) {
+    if (autoSwitch && handoff.sourceId === currentSessionId && handoff.targetId) {
+      if (openState?.sourceId === handoff.sourceId) closeModal();
       jumpToTarget(handoff);
     }
   }
 
   async function refreshStatus() {
     const ticket = ++statusTicket;
+    statusPending = ticket;
     try {
       const res = await callBackend({ op: 'status', limit: 30 });
       if (ticket !== statusTicket) return;
-      if (Array.isArray(res?.handoffs)) {
-        const prevMap = new Map(activeHandoffs.map(h => [h.id, h]));
-        activeHandoffs = res.handoffs.map(h => {
-          const previous = prevMap.get(h.id);
-          return previous && previous.revision > h.revision ? previous : h;
-        });
-        for (const h of activeHandoffs) {
-          const prev = prevMap.get(h.id);
-          if (prev && !isTerminalPhase(prev.phase) && h.phase === 'completed') {
-            handleCompletionTransition(h, true);
-          }
+      if (!Array.isArray(res?.handoffs)) throw new Error(res?.error || '未收到转移记录');
+      const prevMap = new Map(activeHandoffs.map(h => [h.id, h]));
+      const next = res.handoffs.map(h => newestRecord(prevMap.get(h.id), h));
+      const changed = statusError || next.length !== activeHandoffs.length || next.some((h, i) => {
+        const old = activeHandoffs[i];
+        return old.id !== h.id || old.revision !== h.revision || old.phase !== h.phase ||
+          old.statusMessage !== h.statusMessage || old.targetId !== h.targetId || old.targetTitle !== h.targetTitle;
+      });
+      statusError = '';
+      activeHandoffs = next;
+      for (const h of next) {
+        const prev = prevMap.get(h.id);
+        if (prev && !isTerminalPhase(prev.phase) && h.phase === 'completed') {
+          handleCompletionTransition(h, true);
         }
-        renderBanner();
-        if (openState) renderModal();
-        schedulePolling();
       }
-    } catch {
-      // 静默容忍离线抖动
+      if (changed) renderStatus();
+      else schedulePolling();
+    } catch (err) {
+      if (ticket !== statusTicket) return;
+      const message = actionError(err);
+      if (message !== statusError) {
+        statusError = message;
+        if (openState?.tab === 'history') renderModal();
+      }
+      schedulePolling();
+    } finally {
+      if (statusPending === ticket) statusPending = 0;
     }
   }
 
   function schedulePolling() {
     const hasActive = activeHandoffs.some(h => !isTerminalPhase(h.phase));
-    if (hasActive && !pollTimer) {
+    const needed = hasActive || !!statusError && !!openState;
+    if (needed && !pollTimer) {
       pollTimer = setInterval(() => {
-        refreshStatus();
+        if (!statusPending) refreshStatus();
       }, 2500);
-    } else if (!hasActive && !openState && pollTimer) {
+    } else if (!needed && pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
     }
@@ -427,11 +533,10 @@
           const h = ev?.payload?.handoff;
           if (!h) return;
           const prev = activeHandoffs.find(item => item.id === h.id);
-          upsertHandoff(h);
-          if (prev && !isTerminalPhase(prev.phase) && h.phase === 'completed') {
-            handleCompletionTransition(h, true);
+          const updated = upsertHandoff(h);
+          if (prev && !isTerminalPhase(prev.phase) && updated?.phase === 'completed') {
+            handleCompletionTransition(updated, true);
           }
-          schedulePolling();
         });
       }
     } catch {
@@ -477,7 +582,9 @@
   }
 
   function closeModal() {
-    closePicker(false);
+    if (!openState) return;
+    closePicker(false, true);
+    phoneHooks?.hideChatPanel?.('handoff');
     openState = null;
     if (overlay) overlay.hidden = true;
     const opener = modalOpener;
@@ -601,7 +708,9 @@
   async function loadPreview() {
     if (!openState) return;
     const state = openState;
+    state.previewError = '';
     const ticket = ++state.ticket;
+    const requestedSpec = state.targetCreate;
     openState.loading = true;
     openState.error = '';
     renderModal();
@@ -617,13 +726,22 @@
       };
       const preview = await callBackend(payload);
       if (openState !== state || state.ticket !== ticket) return;
+      if (!Array.isArray(preview?.modes) || !Array.isArray(preview?.groups) ||
+          preview.groups.some(g => !Array.isArray(g?.sessions))) {
+        throw new Error(preview?.error || '未收到完整的会话预览');
+      }
+      if (preview.sourceId && preview.sourceId !== state.sourceId) throw new Error('源会话已变化');
+      if (payload.targetId && preview.selectedTargetId && preview.selectedTargetId !== payload.targetId) {
+        throw new Error('目标会话已变化，请重新选择');
+      }
       openState.preview = preview;
       openState.mode = preview.selectedMode || openState.mode;
       openState.targetMode = preview.targetMode || openState.targetMode || 'existing';
-      if (openState.targetMode === 'existing' && preview.selectedTargetId) {
-        openState.targetId = preview.selectedTargetId;
+      if (openState.targetMode === 'existing') {
+        openState.targetId = preview.selectedTargetId || '';
       }
-      if (openState.targetMode === 'create_new') {
+      // Advanced edits replace the spec without starting another preview.
+      if (openState.targetMode === 'create_new' && state.targetCreate === requestedSpec) {
         openState.targetCreate = preview.selectedCreateSpec || null;
       }
       openState.loading = false;
@@ -633,9 +751,10 @@
       }
     } catch (err) {
       if (openState !== state || state.ticket !== ticket) return;
-      openState.loading = false;
-      openState.error = err?.message || String(err);
-      renderModal();
+      state.loading = false;
+      // Retain the controls for recovery but invalidate all delivery content.
+      state.previewError = actionError(err);
+      renderModal(true);
     }
   }
 
@@ -683,6 +802,15 @@
     }
   }
 
+  function changeTargetWorkspace(state, workspace) {
+    const current = state.targetCreate || {};
+    if (workspace === current.workspace) return;
+    state.targetCreate = { ...current, workspace, model: '', mode: '', effort: '', maxMode: false, modelParams: [] };
+    state.modelCatalogKey = '';
+    state.modelCatalog = null;
+    return loadPreview();
+  }
+
   async function pickTargetWorkspaceDir() {
     if (!isDesktop() || !openState) return;
     const state = openState;
@@ -693,13 +821,7 @@
         startDir,
       });
       if (!picked || openState !== state) return;
-      state.targetCreate = {
-        ...(openState.targetCreate || {}),
-        workspace: picked,
-      };
-      openState.modelCatalogKey = '';
-      openState.modelCatalog = null;
-      await loadPreview();
+      await changeTargetWorkspace(state, picked);
     } catch (err) {
       const msg = err?.message || String(err);
       if (!/cancel/i.test(msg)) showToast('选择目录失败：' + msg, 'error');
@@ -712,21 +834,36 @@
       client.accountBlocked && client.defaultEngine === engine));
   }
 
+  function canStartTransfer(state) {
+    const preview = state?.preview;
+    if (!preview?.sourceAvailable || state.loading || state.previewError || state.submitting || state.writingRules ||
+        startingSources.has(state.sourceId) || state.sourceId !== currentSessionId) return false;
+    if (!preview.modes?.some(option => option.mode === state.mode && option.available)) return false;
+    if (activeHandoffs.some(h => !isTerminalPhase(h.phase) &&
+        (h.sourceId === state.sourceId || h.targetId === state.sourceId))) return false;
+    if (state.targetMode === 'create_new') {
+      return !!(preview.selectedCreateAvailable && state.targetCreate?.engine && !isAccountBlocked(state));
+    }
+    return !state.selectionHidden && !!state.targetId && state.targetId === preview.selectedTargetId &&
+      preview.groups.some(g => g.sessions.some(t => t.id === state.targetId && t.available)) &&
+      !activeHandoffs.some(h => !isTerminalPhase(h.phase) &&
+        (h.sourceId === state.targetId || h.targetId === state.targetId));
+  }
+
   async function handleStartTransfer() {
     const state = openState;
-    if (!state?.preview || state.loading || state.submitting) return;
+    if (!canStartTransfer(state)) return;
+    const scope = phoneHooks;
     const isCreateNew = state.targetMode === 'create_new';
-    if (!isCreateNew && !state.targetId) return;
-    if (isCreateNew && (!state.preview.selectedCreateAvailable || !state.targetCreate?.engine || isAccountBlocked(state))) return;
     const payload = {
       op: 'start',
-      operationId: genOpId('handoff-start'),
       sourceId: state.sourceId,
       targetMode: isCreateNew ? 'create_new' : 'existing',
       targetId: isCreateNew ? undefined : state.targetId,
       targetCreate: isCreateNew ? buildCreateSpecPayload(state) : undefined,
       mode: state.mode,
     };
+    startingSources.add(state.sourceId);
     state.submitting = true;
     state.error = '';
     renderModal();
@@ -736,21 +873,40 @@
         exportDir = await nativePickFolder(null);
         if (!exportDir || openState !== state) return;
       }
-      const res = await callBackend({ ...payload, exportDir: exportDir || undefined });
-      const handoff = res?.handoff;
-      if (!handoff) throw new Error('未收到转移任务状态，请先到转移记录核对');
-      upsertHandoff(handoff);
+      if (openState !== state || scope !== phoneHooks || currentSessionId !== state.sourceId) return;
+      payload.exportDir = exportDir || undefined;
+      // A lost HTTP reply is not evidence that the backend rejected the
+      // start. Replay the same operation only for the identical request.
+      const key = JSON.stringify(payload);
+      const previous = unconfirmedStarts.get(state.sourceId);
+      const operationId = previous?.key === key ? previous.operationId : genOpId('handoff-start');
+      unconfirmedStarts.set(state.sourceId, { key, operationId });
+      let record;
+      try {
+        const res = await callBackend({ ...payload, operationId });
+        record = res?.handoff;
+        if (!record?.id || (record.operationId && record.operationId !== operationId) ||
+            (record.sourceId && record.sourceId !== state.sourceId)) {
+          throw new Error(res?.error || '未收到本次转移状态，请先到转移记录核对');
+        }
+      } catch (err) {
+        if (scope !== phoneHooks) return;
+        await refreshStatus();
+        record = activeHandoffs.find(h => h.operationId === operationId && h.sourceId === state.sourceId);
+        if (!record) throw err;
+      }
+      if (scope !== phoneHooks) return;
+      unconfirmedStarts.delete(state.sourceId);
+      const handoff = upsertHandoff(record);
       if (handoff.phase === 'completed') {
-        const current = openState === state;
-        if (current) closeModal();
-        handleCompletionTransition(handoff, current);
+        handleCompletionTransition(handoff, openState === state);
         return;
       }
-      showToast(handoff.statusMessage || '转移任务已创建', 'success');
+      notifyPhase(handoff);
       if (openState === state) state.tab = 'history';
-      schedulePolling();
     } catch (err) {
-      const message = err?.message || String(err);
+      if (scope !== phoneHooks) return;
+      const message = actionError(err);
       // The backend rechecks Grok on submit. Refresh its card when that
       // check rejects a preview made before logout or an account switch.
       if (openState === state && payload.targetCreate?.engine === 'grok') {
@@ -759,18 +915,28 @@
       if (openState === state) state.error = message;
       if (!/cancel/i.test(message)) showToast('转移失败：' + message, 'error');
     } finally {
+      if (scope === phoneHooks) startingSources.delete(state.sourceId);
       state.submitting = false;
-      if (openState === state) renderModal();
+      if (openState === state) renderModal(state.tab === 'history');
+      else if (openState?.sourceId === state.sourceId) renderStatus();
     }
   }
 
   async function handleWriteTargetRules(workspace) {
+    const state = openState;
+    if (!state || state.submitting || state.writingRules) return;
+    state.writingRules = workspace;
+    renderModal();
     try {
       await callBackend({ op: 'write_rules', workspace });
+      if (openState !== state) return;
       showToast('已写入目标工作区 Linger 规则', 'success');
-      await loadPreview();
+      if (!state.submitting) await loadPreview();
     } catch (err) {
-      showToast('写入规则失败：' + (err?.message || String(err)), 'error');
+      if (openState === state) showToast('写入规则失败：' + actionError(err), 'error');
+    } finally {
+      state.writingRules = '';
+      if (openState === state) renderModal();
     }
   }
 
@@ -799,7 +965,7 @@
     return svg;
   }
 
-  function closePicker(restore = true) {
+  function closePicker(restore = true, keepHistory = false) {
     if (!activePicker) return;
     const { tray, trigger, siblings } = activePicker;
     activePicker = null;
@@ -807,6 +973,7 @@
     for (const [node, wasInert] of siblings) node.inert = wasInert;
     trigger.setAttribute('aria-expanded', 'false');
     trigger.removeAttribute?.('aria-controls');
+    if (!keepHistory) phoneHooks?.hideChatPanel?.('handoff-picker');
     if (restore) trigger.focus?.({ preventScroll: true });
   }
 
@@ -814,7 +981,7 @@
     const restored = Boolean(snapshot);
     snapshot ||= {};
     if (!openState || trigger.disabled || !trigger.isConnected) return;
-    closePicker(false);
+    closePicker(false, true);
     const { label, items, value, icon, onPick, searchable } = field;
     const tray = make('div', 'lsh-picker-tray' + (restored ? '' : ' is-entering'));
     const panel = make('div', 'lsh-picker-panel');
@@ -852,6 +1019,7 @@
     for (const [node] of siblings) node.inert = true;
     dialog.append(tray);
     activePicker = { trigger, tray, siblings, state: openState, search };
+    phoneHooks?.showChatPanel?.('handoff-picker', closePicker);
     trigger.setAttribute('aria-expanded', 'true');
     trigger.setAttribute('aria-controls', panel.id);
     tray.addEventListener('click', e => { if (e.target === tray) closePicker(); });
@@ -951,7 +1119,7 @@
     el.setAttribute('aria-labelledby', caption.id + ' ' + title.id);
     el.title = [shown?.label, shown?.detail].filter(Boolean).join(' · ');
     el.append(badge, copy, pickerIcon('chevron', 'lsh-picker-chevron'));
-    el.lshOpenPicker = snapshot => openPicker(el, { label, icon, items, value: shown?.value, onPick, searchable }, snapshot);
+    el.lshOpenPicker = snapshot => openPicker(el, { label, icon, items, value, onPick, searchable }, snapshot);
     el.addEventListener('click', () => el.lshOpenPicker());
     el.addEventListener('keydown', e => {
       if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
@@ -959,6 +1127,25 @@
       el.lshOpenPicker();
     });
     return el;
+  }
+
+  function updateFooterHint(state) {
+    const hint = dialog.querySelector?.('.lsh-footer__hint');
+    if (!hint) return;
+    const create = state.targetMode === 'create_new';
+    const target = create ? state.preview?.newClients?.find(c => c.defaultEngine === state.targetCreate?.engine ||
+      c.variants?.some(v => v.engine === state.targetCreate?.engine))?.label
+      : state.preview?.groups.flatMap(g => g.sessions).find(t => t.id === state.targetId)?.title;
+    const busy = activeHandoffs.some(h => !isTerminalPhase(h.phase) && (h.sourceId === state.sourceId || h.targetId === state.sourceId));
+    const text = state.submitting ? '可关闭后查看进度' : state.loading ? '正在更新预览…'
+      : state.previewError ? '请重试预览' : busy ? '已有转移进行中'
+      : !create && state.selectionHidden ? '请重新选择会话'
+      : target || (create ? '请选择客户端' : '请选择目标会话');
+    const showPreview = !state.submitting && !busy && !!dialog.querySelector('.lsh-preview:not([hidden])');
+    const label = showPreview ? '预览 · ' + text : text;
+    hint.disabled = !showPreview;
+    hint.title = label;
+    if (hint.textContent !== label) hint.textContent = label;
   }
 
   function renderModal(resetScroll = false) {
@@ -972,7 +1159,7 @@
       focus: active === oldPicker.search ? 'search'
         : active?.classList?.contains('lsh-picker-close') ? 'close' : 'option',
     } : null;
-    closePicker(false);
+    closePicker(false, !!pickerSnapshot);
     const focused = oldPicker?.trigger || active;
     const keepFocus = dialog.contains?.(focused);
     const targetFocus = focused?.dataset?.targetId;
@@ -984,13 +1171,13 @@
     const header = make('div', 'lsh-header');
     const titleWrap = make('div', 'lsh-header__title-wrap');
     titleWrap.append(
-      make('h3', 'lsh-header__title', '跨客户端会话转移恢复'),
+      make('h3', 'lsh-header__title', '转移会话'),
       make(
         'div',
         'lsh-header__sub',
         preview
-          ? '源会话：' + preview.sourceTitle + '（' + preview.sourceEngineLabel + '）'
-          : '正在加载会话与客户端能力…'
+          ? preview.sourceEngineLabel + '  ·  ' + preview.sourceTitle
+          : state.previewError ? '会话预览不可用' : '正在加载会话与客户端能力…'
       )
     );
     const closeBtn = make('button', 'lsh-close', '×');
@@ -1000,26 +1187,26 @@
     header.append(titleWrap, closeBtn);
 
     const tabs = make('div', 'lsh-tabs');
-    const activeCount = activeHandoffs.filter(h => !isTerminalPhase(h.phase)).length;
     const tabCompose = make('button', 'lsh-tab' + (state.tab === 'compose' ? ' is-active' : ''), '发起转移');
     tabCompose.type = 'button';
     tabCompose.dataset.role = 'handoff-compose-tab';
     tabCompose.setAttribute('aria-pressed', String(state.tab === 'compose'));
     tabCompose.addEventListener('click', () => {
-      if (state.tab === 'compose') return;
+      if (state.tab === 'compose' || state.submitting) return;
       state.tab = 'compose';
       renderModal(true);
+      loadPreview();
     });
     const tabHistory = make(
       'button',
       'lsh-tab' + (state.tab === 'history' ? ' is-active' : ''),
-      '转移进度与记录' + (activeCount ? ' (' + activeCount + ')' : '')
+      historyLabel()
     );
     tabHistory.type = 'button';
     tabHistory.dataset.role = 'handoff-history-tab';
     tabHistory.setAttribute('aria-pressed', String(state.tab === 'history'));
     tabHistory.addEventListener('click', () => {
-      if (state.tab === 'history') return;
+      if (state.tab === 'history' || state.submitting) return;
       state.tab = 'history';
       renderModal(true);
       refreshStatus();
@@ -1029,13 +1216,23 @@
     const body = make('div', 'lsh-body');
 
     function replacePane(footer) {
+      if (state.submitting) {
+        tabs.inert = body.inert = true;
+        for (const host of [tabs, body]) {
+          for (const btn of host.querySelectorAll?.('button') || []) btn.disabled = true;
+        }
+      }
+      dialog.setAttribute('aria-busy', String(state.submitting || state.loading));
       dialog.replaceChildren(header, tabs, body, ...(footer ? [footer] : []));
       if (!resetScroll) {
         body.scrollTop = bodyScroll;
         const groups = body.querySelector?.('.lsh-groups');
         if (groups) groups.scrollTop = groupScroll;
       }
-      if (!keepFocus) return;
+      if (!keepFocus) {
+        if (pickerSnapshot) phoneHooks?.hideChatPanel?.('handoff-picker');
+        return;
+      }
       const candidates = [...(dialog.querySelectorAll?.(focusableControls) || [])].filter(el => el.tabIndex >= 0);
       const actionId = focused?.dataset?.lshHandoffId;
       const action = focused?.dataset?.lshAction;
@@ -1047,18 +1244,37 @@
         return el.tagName === focused.tagName && el.className === focused.className && el.textContent === focused.textContent;
       });
       if (pickerSnapshot && replacement?.lshOpenPicker) replacement.lshOpenPicker(pickerSnapshot);
-      else (focused === dialog ? dialog : replacement || closeBtn).focus?.({ preventScroll: true });
+      else {
+        if (pickerSnapshot) phoneHooks?.hideChatPanel?.('handoff-picker');
+        (focused === dialog ? dialog : replacement || closeBtn).focus?.({ preventScroll: true });
+      }
     }
 
 
-    if (state.error) {
-      body.append(make('div', 'lsh-alert lsh-alert--error', state.error));
+    function readFailure(text, retry) {
+      const alert = make('div', 'lsh-alert lsh-alert--error lsh-read-error');
+      alert.setAttribute('role', 'alert');
+      const action = make('button', 'lsh-btn', '重试');
+      action.type = 'button';
+      action.addEventListener('click', async () => {
+        action.disabled = true;
+        try { await retry(); } finally { action.disabled = false; }
+      });
+      alert.append(make('span', '', text), action);
+      body.append(alert);
+    }
+
+    if (state.tab === 'compose') {
+      if (state.previewError) readFailure('预览失败，暂时无法开始转移。' + state.previewError, loadPreview);
+      else if (state.error) body.append(make('div', 'lsh-alert lsh-alert--error', state.error));
+    } else if (statusError) {
+      readFailure('无法更新转移记录。' + statusError + (activeHandoffs.length ? '，下方为上次获取的进度。' : ''), refreshStatus);
     }
 
     if (state.tab === 'history') {
       const list = make('div', 'lsh-history');
       if (!activeHandoffs.length) {
-        list.append(make('div', 'lsh-empty', '暂无会话转移记录'));
+        if (!statusError) list.append(make('div', 'lsh-empty', '暂无会话转移记录'));
       } else {
         for (const h of activeHandoffs) {
           const card = make('div', 'lsh-history-card');
@@ -1116,84 +1332,21 @@
         body.append(make('div', 'lsh-alert lsh-alert--error', '源会话当前不可转移：' + preview.sourceUnavailableReason));
       }
 
-      // 1. 模式选择
-      const modeTitle = make('p', 'lsh-section-title', '1. 选择接续方式');
-      const modesWrap = make('div', 'lsh-modes');
-      for (const m of preview.modes || []) {
-        const btn = make(
-          'button',
-          'lsh-mode' + (state.mode === m.mode ? ' is-active' : '') + (m.available ? '' : ' is-disabled')
-        );
-        btn.type = 'button';
-        btn.disabled = !m.available;
-        btn.dataset.role = 'handoff-compose-mode-' + m.mode;
-        btn.setAttribute('aria-pressed', String(state.mode === m.mode));
-        const radio = make('span', 'lsh-mode__radio');
-        radio.setAttribute('aria-hidden', 'true');
-        radio.append(pickerIcon('check'));
-        const content = make('div', 'lsh-mode__content');
-        content.append(
-          make('div', 'lsh-mode__title', m.title),
-          make('div', 'lsh-mode__desc', m.description)
-        );
-        if (!m.available && m.reason) {
-          content.append(make('div', 'lsh-mode__reason', m.reason));
-        }
-        btn.append(radio, content);
-        if (m.available) {
-          btn.addEventListener('click', () => {
-            if (state.mode !== m.mode) {
-              state.mode = m.mode;
-              loadPreview();
-            }
-          });
-        }
-        modesWrap.append(btn);
-      }
-      body.append(modeTitle, modesWrap);
-
-      // 2. 固定导出目录（决策 3）
-      const dirTitle = make('p', 'lsh-section-title', '2. 交接存档固定目录');
-      const dirCard = make('div', 'lsh-dir-card');
-      const dirPath = make('div', 'lsh-dir-card__path');
-      if (preview.exportDir && !preview.exportDirIsFallback) {
-        dirPath.textContent = preview.exportDir;
-        dirPath.title = preview.exportDir;
-      } else if (preview.exportDir && preview.exportDirIsFallback) {
-        dirPath.append(make('span', 'lsh-dir-card__placeholder', '电脑未设固定目录，将归档至默认目录：' + preview.exportDir));
-      } else {
-        dirPath.append(make('span', 'lsh-dir-card__placeholder', '未设置固定目录（开始转移时将提示选择文件夹）'));
-      }
-      dirCard.append(dirPath);
-      if (isDesktop()) {
-        const dirActions = make('div', 'lsh-dir-card__actions');
-        const pickBtn = make('button', 'lsh-btn lsh-btn--sm', '选择目录');
-        pickBtn.type = 'button';
-        pickBtn.addEventListener('click', pickFixedExportDir);
-        dirActions.append(pickBtn);
-        if (preview.exportDir && !preview.exportDirIsFallback) {
-          const clrBtn = make('button', 'lsh-btn lsh-btn--sm lsh-btn--danger', '清除');
-          clrBtn.type = 'button';
-          clrBtn.addEventListener('click', clearFixedExportDir);
-          dirActions.append(clrBtn);
-        }
-        dirCard.append(dirActions);
-      }
-      body.append(dirTitle, dirCard);
-
-      // 3. 目标会话选择（支持「选择已有会话」与「自动新建会话」双模式）
+      // 选择已有会话或新建目标。
       const totalExisting = (preview.groups || []).reduce((n, g) => n + g.sessions.length, 0);
       const isCreateNew = state.targetMode === 'create_new';
-      const targetTitle = make('p', 'lsh-section-title');
+      const targetTitle = make('div', 'lsh-section-title lsh-destination');
       const seg = make('div', 'lsh-seg');
-      seg.setAttribute('role', 'tablist');
+      seg.setAttribute('role', 'group');
+      seg.setAttribute('aria-label', '目标类型');
       const segExisting = make(
         'button',
         'lsh-seg__btn' + (!isCreateNew ? ' is-active' : ''),
-        '选择已有会话 (' + totalExisting + ')'
+        '已有会话 (' + totalExisting + ')'
       );
       segExisting.type = 'button';
       segExisting.dataset.targetMode = 'existing';
+      segExisting.setAttribute('aria-pressed', String(!isCreateNew));
       segExisting.addEventListener('click', () => {
         if (state.targetMode !== 'existing') {
           state.targetMode = 'existing';
@@ -1203,10 +1356,11 @@
       const segCreate = make(
         'button',
         'lsh-seg__btn' + (isCreateNew ? ' is-active' : ''),
-        '自动新建会话'
+        '新建会话'
       );
       segCreate.type = 'button';
       segCreate.dataset.targetMode = 'create_new';
+      segCreate.setAttribute('aria-pressed', String(isCreateNew));
       segCreate.addEventListener('click', () => {
         if (state.targetMode !== 'create_new') {
           state.targetMode = 'create_new';
@@ -1214,27 +1368,27 @@
         }
       });
       seg.append(segExisting, segCreate);
-      targetTitle.append(make('span', '', '3. 选择目标（支持跨客户端）'), seg);
+      targetTitle.append(make('span', '', '转移到'), seg);
       body.append(targetTitle);
 
       if (!isCreateNew) {
         const groupsWrap = make('div', 'lsh-groups');
         groupsWrap.setAttribute('role', 'radiogroup');
         groupsWrap.setAttribute('aria-label', '已有目标会话');
-        const availableTargets = (preview.groups || []).flatMap(group => group.sessions).filter(target => target.available);
-        const tabTarget = availableTargets.find(target => target.id === state.targetId) || availableTargets[0];
-        if (!preview.groups?.length) {
+        const targets = [];
+        const groups = [];
+        const availableTargets = () => targets.filter(t => !t.row.hidden && t.available).map(t => t.row);
+        if (!totalExisting) {
           const empty = make('div', 'lsh-empty', '没有其他可用的已有会话');
           groupsWrap.append(empty);
         } else {
           for (const group of preview.groups) {
             const gEl = make('div', 'lsh-group');
             const gHead = make('div', 'lsh-group__head');
-            gHead.append(
-              clientIconNode(group.id),
-              make('span', '', group.label),
-              make('span', 'lsh-group__count', '(' + group.sessions.length + ')')
-            );
+            const count = make('span', 'lsh-group__count');
+            const section = { element: gEl, count, visible: 0 };
+            groups.push(section);
+            gHead.append(clientIconNode(group.id), make('span', '', group.label), count);
             gEl.append(gHead);
             for (const target of group.sessions) {
               const row = make(
@@ -1245,7 +1399,7 @@
               );
               row.dataset.targetId = target.id;
               row.dataset.engine = target.engine;
-              row.tabIndex = tabTarget?.id === target.id ? 0 : -1;
+              row.tabIndex = -1;
               row.setAttribute('role', 'radio');
               row.setAttribute('aria-checked', state.targetId === target.id ? 'true' : 'false');
               row.setAttribute('aria-disabled', target.available ? 'false' : 'true');
@@ -1256,40 +1410,38 @@
 
               const info = make('div', 'lsh-target__info');
               const top = make('div', 'lsh-target__top');
-              top.append(
-                make('span', 'lsh-target__title', target.title),
-                make('span', 'lsh-pill', target.engineLabel),
-                make(
-                  'span',
-                  'lsh-pill' +
-                    (target.statusKind === 'online'
-                      ? ' lsh-pill--online'
-                      : target.statusKind === 'replying'
-                        ? ' lsh-pill--replying'
-                        : ''),
-                  target.statusText
-                ),
-                make(
-                  'span',
-                  'lsh-pill ' + (target.deliveryFormat === 'inline' ? 'lsh-pill--inline' : 'lsh-pill--file'),
-                  target.deliveryFormat === 'inline' ? '已内联' : '文件引用'
-                )
-              );
-              info.append(top);
-              if (target.workspace) {
-                info.append(make('div', 'lsh-target__meta', target.workspace));
+              top.append(make('span', 'lsh-target__title', target.title));
+              if (target.engineLabel && target.engineLabel !== group.label) {
+                top.append(make('span', 'lsh-pill', target.engineLabel));
               }
+              if (target.statusText) {
+                const style = target.statusKind === 'online' ? ' lsh-pill--online'
+                  : target.statusKind === 'replying' ? ' lsh-pill--replying' : '';
+                top.append(make('span', 'lsh-pill' + style, target.statusText));
+              }
+              if (target.deliveryFormat) {
+                const inline = target.deliveryFormat === 'inline';
+                top.append(make('span', 'lsh-pill ' + (inline ? 'lsh-pill--inline' : 'lsh-pill--file'),
+                  inline ? '内联' : '文件引用'));
+              }
+              info.append(top);
+              row.title = [target.title, target.workspace].filter(Boolean).join(' · ');
+              if (target.workspace) info.append(make('div', 'lsh-target__meta', target.workspace));
+              let fixBtn;
               if (!target.available && target.unavailableReason) {
                 const reasonRow = make('div', 'lsh-target__reason');
                 reasonRow.append(make('span', '', target.unavailableReason));
                 if (target.canWriteRules && target.fixableRulesWorkspace) {
-                  const fixBtn = make('button', 'lsh-btn lsh-btn--sm', '写入规则');
+                  const writing = state.writingRules === target.fixableRulesWorkspace;
+                  fixBtn = make('button', 'lsh-btn lsh-btn--sm lsh-repair', writing ? '正在写入…' : '写入规则');
+                  fixBtn.dataset.role = 'write-rules-' + target.id;
+                  fixBtn.title = target.fixableRulesWorkspace;
+                  fixBtn.disabled = !!state.writingRules;
                   fixBtn.type = 'button';
                   fixBtn.addEventListener('click', e => {
                     e.stopPropagation();
                     handleWriteTargetRules(target.fixableRulesWorkspace);
                   });
-                  reasonRow.append(fixBtn);
                 }
                 info.append(reasonRow);
               }
@@ -1313,30 +1465,73 @@
                   const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
                   if (!step) return;
                   e.preventDefault();
-                  const index = availableTargets.indexOf(target);
-                  const next = availableTargets[(index + step + availableTargets.length) % availableTargets.length];
-                  const nextRow = [...groupsWrap.querySelectorAll('[data-target-id]')]
-                    .find(candidate => candidate.dataset.targetId === next.id);
+                  const choices = availableTargets();
+                  const index = choices.indexOf(row);
+                  const nextRow = choices[(index + step + choices.length) % choices.length];
                   if (nextRow && nextRow !== row) {
                     nextRow.focus();
                     nextRow.click();
                   }
                 });
               }
-              gEl.append(row);
+              const container = fixBtn ? make('div', 'lsh-repair-row') : row;
+              if (fixBtn) container.append(row, fixBtn);
+              gEl.append(container);
+              const search = [group.label, row.title, target.engineLabel, target.engine].join(' ').toLocaleLowerCase();
+              targets.push({ row, container, section, search, available: target.available });
             }
             groupsWrap.append(gEl);
           }
         }
-        const switchHint = make('div', 'lsh-switch-hint');
-        const switchBtn = make('button', 'lsh-btn lsh-btn--sm', '自动新建目标会话');
-        switchBtn.type = 'button';
-        switchBtn.addEventListener('click', () => {
-          state.targetMode = 'create_new';
-          loadPreview();
-        });
-        switchHint.append(make('span', '', '想转移到新客户端？可直接自动创建新会话'), switchBtn);
-        body.append(groupsWrap, switchHint);
+        const filterTargets = query => {
+          const term = query.trim().toLocaleLowerCase();
+          for (const section of groups) section.visible = 0;
+          for (const { row, container, section, search } of targets) {
+            row.tabIndex = -1;
+            row.hidden = container.hidden = !!term && !search.includes(term);
+            if (!row.hidden) section.visible++;
+          }
+          for (const { element, count, visible } of groups) {
+            element.hidden = !visible;
+            count.textContent = '(' + visible + ')';
+          }
+          const options = availableTargets();
+          const selected = options.find(row => row.dataset.targetId === state.targetId);
+          const entry = selected || options[0];
+          if (entry) entry.tabIndex = 0;
+          state.selectionHidden = !!(term && state.targetId && !selected);
+        };
+        if (totalExisting > 6) {
+          const filter = make('input', 'lsh-target-filter');
+          filter.type = 'search';
+          filter.dataset.role = 'target-filter';
+          filter.placeholder = '搜索会话、项目或客户端';
+          filter.setAttribute('aria-label', filter.placeholder);
+          filter.value = state.targetFilter || '';
+          const empty = make('div', 'lsh-empty', '没有匹配的会话，试试其他关键词或新建会话');
+          empty.setAttribute('role', 'status');
+          const apply = () => {
+            state.targetFilter = filter.value;
+            filterTargets(filter.value);
+            empty.hidden = groups.some(g => g.visible);
+            groupsWrap.scrollTop = 0;
+          };
+          filter.addEventListener('input', () => {
+            apply();
+            const box = body.querySelector('.lsh-preview');
+            if (box) box.hidden = state.selectionHidden;
+            renderStatus();
+          });
+          filter.addEventListener('keydown', e => {
+            if (e.isComposing || e.key !== 'ArrowDown') return;
+            e.preventDefault();
+            availableTargets().find(el => el.tabIndex === 0)?.focus();
+          });
+          body.append(filter);
+          apply();
+          groupsWrap.append(empty);
+        } else filterTargets('');
+        body.append(groupsWrap);
       } else {
         const newClients = preview.newClients || [];
         const currentSpec = state.targetCreate || preview.selectedCreateSpec || {};
@@ -1469,12 +1664,7 @@
             wsRow.append(renderPicker({
               role: 'target-workspace', label: '目标项目目录', icon: 'folder', items, value: currentWs,
               empty: '暂无已知项目目录', searchable: items.length > 4,
-              onPick: workspace => {
-                state.targetCreate = { ...(state.targetCreate || {}), workspace };
-                state.modelCatalogKey = '';
-                state.modelCatalog = null;
-                loadPreview();
-              },
+              onPick: workspace => changeTargetWorkspace(state, workspace),
             }));
             if (isDesktop()) {
               const pickWsBtn = make('button', 'lsh-btn lsh-btn--sm lsh-folder-button', '浏览目录');
@@ -1559,7 +1749,9 @@
                 }));
                 const chosenModel = cat.models.find(m => m.id === currentSpec.model);
                 const effortChoices = chosenModel?.efforts?.length ? chosenModel.efforts : cat.efforts;
-                if (effortChoices?.length) advGrid.append(renderPicker({
+                if (currentSpec.engine === 'grok' && !chosenModel && effortChoices?.length) {
+                  advGrid.append(make('div', 'lsh-create-hint', '选择具体模型后可设置思考强度'));
+                } else if (effortChoices?.length) advGrid.append(renderPicker({
                   role:'target-effort', label:'思考强度', icon:'effort', value:currentSpec.effort || '',
                   items:optionItems(effortChoices,'沿用默认'),
                   onPick:effort => {
@@ -1578,16 +1770,90 @@
         }
       }
 
-      // 4. 目标消息预览（后端同一函数生成）
+      // 接续内容与存档位置
+      const modeTitle = make('p', 'lsh-section-title', '接续方式');
+      const modesWrap = make('div', 'lsh-modes');
+      modesWrap.setAttribute('role', 'group');
+      modesWrap.setAttribute('aria-label', '接续方式');
+      const modeNames = { native_archive: '原生记录', context_file: '本地记录', context_file_summarize: '助手摘要' };
+      const descriptions = make('div', 'lsh-mode__desc');
+      descriptions.setAttribute('aria-live', 'polite');
+      for (const m of preview.modes || []) {
+        const btn = make(
+          'button',
+          'lsh-mode' + (state.mode === m.mode ? ' is-active' : '') + (m.available ? '' : ' is-disabled')
+        );
+        btn.type = 'button';
+        btn.disabled = !m.available;
+        btn.dataset.role = 'handoff-compose-mode-' + m.mode;
+        btn.setAttribute('aria-pressed', String(state.mode === m.mode));
+        const radio = make('span', 'lsh-mode__radio');
+        radio.setAttribute('aria-hidden', 'true');
+        radio.append(pickerIcon('check'));
+        const name = modeNames[m.mode] || m.title;
+        btn.title = m.available ? m.description : m.reason || m.title;
+        btn.setAttribute('aria-label', m.title);
+        btn.append(radio, make('span', 'lsh-mode__title', name));
+        if (state.mode === m.mode && m.available) {
+          descriptions.append(make('div', '', m.description));
+        }
+        if (!m.available && m.reason && m.reason !== preview.sourceUnavailableReason) {
+          descriptions.append(make('div', 'lsh-mode__reason', name + ' · ' + m.reason));
+        }
+        if (m.available) {
+          btn.addEventListener('click', () => {
+            if (state.mode !== m.mode) {
+              state.mode = m.mode;
+              loadPreview();
+            }
+          });
+        }
+        modesWrap.append(btn);
+      }
+      body.append(modeTitle, modesWrap, descriptions);
+
+      const dirTitle = make('p', 'lsh-section-title', '存档目录');
+      const dirCard = make('div', 'lsh-dir-card');
+      const dirPath = make('div', 'lsh-dir-card__path');
+      if (preview.exportDir && !preview.exportDirIsFallback) {
+        dirPath.textContent = preview.exportDir;
+        dirPath.title = preview.exportDir;
+      } else if (preview.exportDir && preview.exportDirIsFallback) {
+        dirPath.append(make('span', 'lsh-dir-card__placeholder', '电脑未设固定目录，将归档至默认目录：' + preview.exportDir));
+      } else {
+        dirPath.append(make('span', 'lsh-dir-card__placeholder', '未设置固定目录（开始转移时将提示选择文件夹）'));
+      }
+      dirCard.append(dirPath);
+      if (isDesktop()) {
+        const dirActions = make('div', 'lsh-dir-card__actions');
+        const pickBtn = make('button', 'lsh-btn lsh-btn--sm', '选择目录');
+        pickBtn.type = 'button';
+        pickBtn.addEventListener('click', pickFixedExportDir);
+        dirActions.append(pickBtn);
+        if (preview.exportDir && !preview.exportDirIsFallback) {
+          const clrBtn = make('button', 'lsh-btn lsh-btn--sm lsh-btn--danger', '清除');
+          clrBtn.type = 'button';
+          clrBtn.addEventListener('click', clearFixedExportDir);
+          dirActions.append(clrBtn);
+        }
+        dirCard.append(dirActions);
+      }
+      body.append(dirTitle, dirCard);
+
+      // 显示后端生成的实际投递内容。
       const hasPreviewTarget = isCreateNew ? !!preview.selectedCreateSpec && !isAccountBlocked(state) : !!state.targetId;
-      if (hasPreviewTarget && preview.previewPrompt) {
+      if (hasPreviewTarget && preview.previewPrompt && !state.previewError && !state.loading) {
         const prevWrap = make('div', 'lsh-preview');
+        prevWrap.hidden = !isCreateNew && state.selectionHidden;
         const prevTitle = make('p', 'lsh-section-title');
         prevTitle.append(
-          make('span', '', '4. 实际投递消息预览'),
+          make('span', '', '目标消息预览'),
           preview.deliveryBadge ? make('span', 'lsh-pill ' + (preview.deliveryFormat === 'inline' ? 'lsh-pill--inline' : 'lsh-pill--file'), preview.deliveryBadge) : make('span', '', '')
         );
         const meta = make('div', 'lsh-preview__meta');
+        const selected = isCreateNew ? state.targetCreate : preview.groups
+          .flatMap(g => g.sessions).find(t => t.id === state.targetId);
+        if (selected?.workspace) meta.append(make('span', '', '目标项目 · ' + selected.workspace));
         meta.append(
           make('span', '', preview.rulesPath ? '目标规则：' + preview.rulesPath : '目标客户端无需规则文件')
         );
@@ -1604,6 +1870,7 @@
         }
         if (preview.summaryPromptPreview) {
           const sumBox = make('textarea', 'lsh-preview__box');
+          sumBox.setAttribute('aria-label', '源会话摘要指令');
           sumBox.readOnly = true;
           sumBox.value = preview.summaryPromptPreview;
           prevWrap.append(
@@ -1612,6 +1879,7 @@
           );
         }
         const box = make('textarea', 'lsh-preview__box');
+        box.setAttribute('aria-label', '目标消息预览');
         box.readOnly = true;
         box.value = preview.previewPrompt;
         prevWrap.append(prevTitle, meta, box);
@@ -1620,20 +1888,10 @@
     }
 
     const isCreateMode = state.targetMode === 'create_new';
-    const selectedTarget = (preview?.groups || [])
-      .flatMap(g => g.sessions)
-      .find(t => t.id === state.targetId);
-    const targetReady = isCreateMode
-      ? !!preview?.selectedCreateAvailable && !!state.targetCreate?.engine && !isAccountBlocked(state)
-      : !!selectedTarget?.available;
-    const canStart =
-      !!preview?.sourceAvailable &&
-      targetReady &&
-      !state.submitting &&
-      !state.loading;
+    const canStart = canStartTransfer(state);
 
     const footer = make('div', 'lsh-footer');
-    const cancelBtn = make('button', 'lsh-btn', '取消');
+    const cancelBtn = make('button', 'lsh-btn', state.submitting ? '关闭窗口' : '取消');
     cancelBtn.type = 'button';
     cancelBtn.addEventListener('click', closeModal);
     const confirmBtn = make(
@@ -1646,9 +1904,17 @@
     confirmBtn.type = 'button';
     confirmBtn.disabled = !canStart;
     confirmBtn.addEventListener('click', handleStartTransfer);
-    footer.append(cancelBtn, confirmBtn);
-
+    const hint = make('button', 'lsh-footer__hint');
+    hint.type = 'button';
+    hint.setAttribute('aria-live', 'polite');
+    hint.addEventListener('click', () => {
+      const preview = body.querySelector('.lsh-preview:not([hidden])');
+      preview?.scrollIntoView({ block: 'start' });
+      preview?.querySelector('textarea')?.focus({ preventScroll: true });
+    });
+    footer.append(hint, cancelBtn, confirmBtn);
     replacePane(footer);
+    updateFooterHint(state);
   }
 
   async function openForSession(sourceId) {
@@ -1656,8 +1922,10 @@
       showToast('请先选择一个会话', 'warning');
       return;
     }
+    if (openState?.submitting && openState.sourceId === sourceId) return;
     currentSessionId = sourceId;
     ensureModalDom();
+    phoneHooks?.showChatPanel?.('handoff', closeModal);
     if (!openState) modalOpener = document.activeElement;
     if (isDesktop()) {
       ensureDesktopListener();
@@ -1675,6 +1943,9 @@
       exportDir: '',
       tab: 'compose',
       preview: null,
+      previewError: '',
+      selectionHidden: false,
+      targetFilter: '',
       loading: true,
       submitting: false,
       error: '',
@@ -1694,6 +1965,21 @@
     },
     bindPhone(hooks) {
       phoneHooks = hooks;
+      hooks?.signal?.addEventListener('abort', () => {
+        if (phoneHooks !== hooks) return;
+        phoneHooks = null;
+        ++statusTicket;
+        statusPending = 0;
+        statusError = '';
+        activeHandoffs = [];
+        currentSessionId = '';
+        announcedCompleted.clear();
+        startingSources.clear();
+        unconfirmedStarts.clear();
+        pendingHandoffActions.clear();
+        closeModal();
+        renderBanner();
+      }, { once: true });
       const existingMenu = document.getElementById?.('chat-actions-menu');
       if (existingMenu && !existingMenu.querySelector?.('.handoff-menu-entry')) {
         window.lingerSessionHandoff.bindMenu(
@@ -1739,6 +2025,7 @@
     },
     setActiveSession(sessionId) {
       currentSessionId = sessionId || '';
+      if (openState && openState.sourceId !== currentSessionId) closeModal();
       renderBanner();
     },
     open(sourceId) {

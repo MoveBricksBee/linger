@@ -2,6 +2,7 @@
 'use strict';
 const { createHash } = require('node:crypto');
 const { realpathSync } = require('node:fs');
+const { isDeepStrictEqual } = require('node:util');
 const readline = require('node:readline');
 
 const endpoint = new URL(process.argv.at(-2));
@@ -42,6 +43,7 @@ const emit = value => process.stdout.write(JSON.stringify(value) + '\n');
 let sequence = 0;
 let threadId, cwd, rolloutPath, account, timer;
 let polling = false;
+let expectedPermissions, expectedModel;
 const connected = new Promise((resolve, reject) => {
   const deadline = setTimeout(() => reject(Error('连接 ChatGPT 桌面客户端超时')), 3500);
   socket.addEventListener('open', () => { clearTimeout(deadline); resolve(); }, { once: true });
@@ -88,26 +90,33 @@ async function request(method, params = {}, receipt) {
   return response.result;
 }
 
-function verifyThread(thread) {
+function verifyThread(thread, allowUnloaded = false) {
   if (thread?.id !== threadId || thread.modelProvider !== 'openai' || !thread.cwd || !thread.path
       || realpathSync(thread.cwd) !== cwd || rolloutPath && realpathSync(thread.path) !== rolloutPath
-      || !['idle', 'active'].includes(thread.status?.type)) {
+      || !(['idle', 'active'].includes(thread.status?.type) || allowUnloaded && thread.status?.type === 'notLoaded')) {
     throw Error('ChatGPT 桌面未确认原线程、项目目录或写入状态');
   }
   return thread;
 }
 
-async function readThread() {
-  return verifyThread((await request('thread/read', { threadId, includeTurns: false })).thread);
+async function readThread(allowUnloaded = false) {
+  return verifyThread((await request('thread/read', { threadId, includeTurns: false })).thread, allowUnloaded);
 }
 
-async function verifyAccount() {
+async function verifyAccount(expected = account) {
   const login = await request('account/read', { refreshToken: false });
   const digest = id => typeof id === 'string' && id && createHash('sha256').update(id).digest('hex');
   const user = digest(login.userId);
-  const workspace = digest(login.workspaceRouting?.chatgptAccountId);
-  if (login.account?.type !== 'chatgpt' || account
-      && (user !== account.userDigest || account.workspaceDigest && workspace !== account.workspaceDigest)) {
+  let workspace = digest(login.workspaceRouting?.chatgptAccountId);
+  if (login.account?.type === 'chatgpt' && expected?.workspaceDigest && !workspace && user === expected.userDigest) {
+    workspace = digest((await request('account/rateLimits/read')).accountId);
+    const after = await request('account/read', { refreshToken: false });
+    if (after.userId !== login.userId || !isDeepStrictEqual(after.account, login.account)) {
+      throw Error('ChatGPT 桌面账号已变化，未发送');
+    }
+  }
+  if (login.account?.type !== 'chatgpt' || expected
+      && (user !== expected.userDigest || expected.workspaceDigest && workspace !== expected.workspaceDigest)) {
     throw Error('ChatGPT 桌面使用了其他账号，未发送');
   }
 }
@@ -119,10 +128,30 @@ function settings(response) {
 }
 
 async function currentSettings() {
-  // Rejoin the already loaded thread without changing account, model or permissions.
+  // Rejoin the exact thread without overriding account, model or permissions.
   const response = await request('thread/resume', { threadId, excludeTurns: true });
   verifyThread(response.thread);
-  return settings(response);
+  const current = settings(response);
+  if (expectedPermissions) {
+    if (!isDeepStrictEqual(permissions(current), expectedPermissions)) {
+      throw Error('[native_permissions_unconfirmed] 原线程权限已变化，未发送');
+    }
+    if (!isDeepStrictEqual(modelOptions(current), expectedModel)) {
+      throw Error('托管模型或付费选项已变化，未发送');
+    }
+  }
+  return current;
+}
+
+function permissions(current) {
+  return { activePermissionProfile: current.activePermissionProfile ?? null,
+    sandbox: current.sandboxPolicy ?? null, approvalPolicy: current.approvalPolicy ?? null };
+}
+
+function modelOptions(current) {
+  const tier = current.serviceTier;
+  return { model: current.model, effort: current.effort ?? null,
+    serviceTier: tier == null || tier === 'default' ? 'standard' : tier };
 }
 
 function requireFullAccess(current) {
@@ -143,9 +172,16 @@ async function attach(params) {
   cwd = realpathSync(params.cwd);
   rolloutPath = params.rolloutPath ? realpathSync(params.rolloutPath) : null;
   account = params.account;
-  const [thread] = await Promise.all([readThread(), verifyAccount()]);
+  expectedPermissions = params.expectedPermissions;
+  expectedModel = params.expectedModel;
+  // A restarted desktop may not have loaded the original thread. Only an
+  // enrolled task with a verified owner can rejoin it. Plain preflight cannot.
+  const resumeOwner = params.readOnly && params.resumeOwner;
+  let [thread] = await Promise.all([readThread(!!resumeOwner), verifyAccount()]);
+  if (thread.status.type === 'notLoaded') await verifyAccount(resumeOwner);
   const threadSettings = await currentSettings();
-  if (!params.readOnly) requireFullAccess(threadSettings);
+  if (thread.status.type === 'notLoaded') thread = await readThread();
+  if (!params.readOnly && !expectedPermissions) requireFullAccess(threadSettings);
   publish(thread, threadSettings);
   timer = setInterval(async () => {
     if (polling) return;
@@ -158,7 +194,7 @@ async function attach(params) {
       polling = false;
     }
   }, 1000);
-  return { threadId, active: thread.status.type === 'active', threadSettings };
+  return { threadId, cwd, active: thread.status.type === 'active', threadSettings };
 }
 
 async function readTurn(receipt) {
@@ -180,7 +216,7 @@ async function startTurn({ clientUserMessageId, input }) {
     const [thread, queued, current] = await Promise.all([
       readThread(), request('thread/queue/list', { threadId, limit: 1 }), currentSettings(), verifyAccount(),
     ]);
-    requireFullAccess(current);
+    if (!expectedPermissions) requireFullAccess(current);
     if (thread.status.type !== 'idle' || !Array.isArray(queued.data) || queued.data.length) {
       throw Error('[native_busy] 原线程正在执行或已有排队消息');
     }
@@ -226,6 +262,7 @@ async function control(method, params) {
     case 'turn/start': return startTurn(params);
     case 'linger/readTurn': return { threadId, turn: await readTurn(params) };
     case 'thread/settings/update': {
+      if (expectedPermissions) throw Error('托管期间不能修改原线程设置');
       await verifyAccount();
       await readThread();
       requireFullAccess(await currentSettings());
@@ -235,11 +272,15 @@ async function control(method, params) {
       return {};
     }
     case 'linger/probe': {
-      const thread = await readThread();
+      const [thread] = await Promise.all([readThread(), verifyAccount()]);
       const current = await currentSettings();
-      return { threadId, cwd, active: thread.status.type === 'active', modelOptions: current,
-        permissions: { activePermissionProfile: current.activePermissionProfile, sandbox: current.sandboxPolicy,
-          approvalPolicy: current.approvalPolicy } };
+      const active = thread.status.type === 'active';
+      let turnId = null;
+      if (active) {
+        const { data } = await request('thread/turns/list', { threadId, limit: 1, itemsView: 'summary' });
+        if (data?.[0]?.status === 'inProgress') turnId = data[0].id;
+      }
+      return { threadId, cwd, active, turnId, modelOptions: modelOptions(current), permissions: permissions(current) };
     }
     case 'turn/interrupt': {
       await request(method, { threadId, turnId: params.turnId });

@@ -31,6 +31,7 @@ const a = {
 const captureDir = process.env.LINGER_RESET_DIALOG_CAPTURE;
 const quotaCaptureDir = process.env.LINGER_QUOTA_PANEL_CAPTURE;
 const accountSwitch = process.argv.includes('--client-accounts');
+const grokCurrentQuota = process.argv.includes('--grok-current-quota');
 
 async function capture(page, filename, output = captureDir, selector = '.linger-reset-dialog[open]') {
   if (!output) return;
@@ -125,7 +126,29 @@ async function main() {
   let loginOutcome;
   let desktopUnavailable = false;
   let dropAccountReply;
+  let nativeQuotaSupported = true;
+  const nativeQuotaRequests = [];
   function clientAccounts(request, desktop) {
+    if (grokCurrentQuota && ['grok', 'cursor'].includes(request.clientId)) {
+      const clientId = request.clientId;
+      if (request.action === 'list') return {
+        clientId, revision: 0, accounts: [], activeId: null, automatic: false,
+        capabilities: { manual: true, register: true, remove: true, automatic: false, reorder: false },
+        ...(nativeQuotaSupported ? {currentQuotaSupported:true} : {}),
+      };
+      assert.equal(desktop, false);
+      assert.equal(request.action, 'readCurrentQuota');
+      assert.deepEqual(Object.keys(request).sort(), ['action','clientId','revision']);
+      assert.equal(request.revision, 0);
+      assert.equal(nativeQuotaSupported, true);
+      nativeQuotaRequests.push(request);
+      return { clientId, revision: 0, status: 'observedOnly', label: 'verified@example.invalid',
+        message: '核验配对电脑当前原生登录；额度仅展示',
+        currentQuota: { status:'observed', checkedAt:Date.now(), windows:[{
+          label:'共享周额度',remainingPercent:73.5,durationSeconds:604800,resetsAt:Math.floor(Date.now()/1000)+3600,
+        }],note:'Grok Build 与 Grok CLI 共用首方模型周额度；只读展示，不参与账号切换。' }
+      };
+    }
     if (request.clientId === 'claude') {
       if (request.action === 'list') return claudeAccounts;
       if (request.action === 'loginStatus' && desktop) return { state: 'idle' };
@@ -378,6 +401,107 @@ async function main() {
     ]);
     await desktop.bringToFront();
     await desktop.waitForSelector('.linger-quota__btn[aria-expanded="false"]');
+    if (grokCurrentQuota) {
+      // Actual mobile application entry (account menu), real phone shell
+      // assets and authenticated fixture HTTP routing; no production calls.
+      await phone.bringToFront();
+      await phone.waitForSelector('#mobile-account-entry', {visible:true});
+      await phone.tap('#mobile-account-entry');
+      await phone.waitForSelector('#mobile-account-panel[open] #client-accounts-btn', {visible:true});
+      await phone.tap('#client-accounts-btn');
+      const view = '#client-accounts-page';
+      const pick = async name => {
+        await phone.waitForSelector(view + '[aria-busy="false"]');
+        await phone.tap(view + ' .linger-account-picker-trigger');
+        const buttons = await phone.$$(view + ' [role="menuitemradio"]');
+        let found;
+        for (const item of buttons) if (await item.evaluate(n=>n.textContent.trim()) === name) { found=item;break; }
+        assert.ok(found, name);
+        await found.click();
+        await phone.waitForSelector(view + '[aria-busy="false"]');
+      };
+      const quota = view + ' .linger-account-current-quota';
+      for (const [clientId, name] of [['grok', 'Grok CLI'],['cursor', 'Grok Build']]) {
+        await pick(name);
+        await phone.waitForSelector(quota + ' [role="meter"][aria-valuenow="73.5"]', {visible:true});
+        assert.match(await phone.$eval(quota, n=>n.innerText), /共享周额度/);
+        assert.match(await phone.$eval(quota, n=>n.innerText), /更新于/);
+        assert.doesNotMatch(await phone.$eval(quota, n=>n.innerText), /5 小时/);
+        assert.equal(nativeQuotaRequests.at(-1).clientId, clientId);
+        for (const width of [320,390,430]) {
+          await phone.setViewport({width,height:730,isMobile:true,hasTouch:true,deviceScaleFactor:1});
+          assert.ok(await phone.$eval(quota, n=>{
+            const rect=n.getBoundingClientRect();
+            return n.scrollWidth <= n.clientWidth + 1 && rect.left >= 0 && rect.right <= innerWidth + 1;
+          }), 'shared quota fits phone width ' + width);
+        }
+      }
+      // A shell may be updated before an older desktop. Missing capability
+      // means no quota request, no misleading placeholder and no stale meter.
+      const count = nativeQuotaRequests.length;
+      await phone.tap('#account-menu-back');
+      await phone.waitForSelector(view, {hidden:true});
+      nativeQuotaSupported = false;
+      await phone.tap('#client-accounts-btn');
+      await pick('Grok CLI');
+      assert.equal(await phone.$eval(view + ' .linger-account-detection', n=>n.hidden), true);
+      assert.equal(nativeQuotaRequests.length, count);
+      assert.deepEqual(errors, []);
+      console.log('Grok shared quota actual phone shell entry passed (320/390/430px, scoped POST, older desktop graceful degradation); fixture data only');
+      return;
+    }
+    if (process.argv.includes('--quota-warning')) {
+      // Reproduce weekly=0% and 5h=100% without touching a real account.
+      state.primary.usedPercent = 100;
+      state.secondary.usedPercent = 0;
+      const updateDesktop = async () => desktop.evaluate(snapshot => {
+        window.testQuota.chatgpt = snapshot; window.__lingerUpdateQuota(window.testQuota);
+      }, state);
+      await updateDesktop();
+      await desktop.waitForSelector('.linger-quota__btn .linger-usage-alert-icon');
+      assert.equal(await desktop.$eval('.linger-quota__summary', n => n.textContent), '额度受限');
+      await desktop.hover('.linger-quota__btn');
+      await desktop.waitForSelector(panel + ' .linger-usage-alert', { visible: true });
+      async function checkPanel(page) {
+        assert.match(await page.$eval(panel + ' .linger-usage-alert-copy', n => n.textContent), /每周额度已耗尽/);
+        assert.deepEqual(await page.$$eval(panel + ' [role="meter"]', nodes => nodes.map(n =>
+          [n.getAttribute('aria-label'), n.getAttribute('aria-valuenow')])), [['每周剩余额度','0'],['5 小时剩余额度','100']]);
+        assert.equal(await page.$eval(panel + ' [data-restricted="true"] [role="meter"]', n => n.getAttribute('aria-valuenow')), '100');
+        assert.match(await page.$eval(panel + ' .linger-usage-alert-copy', n => n.textContent), /预计恢复/);
+      }
+      await checkPanel(desktop);
+      if (quotaCaptureDir) await capture(desktop, "desktop-warning.png", quotaCaptureDir, panel);
+      await phone.bringToFront();
+      await phone.waitForSelector('#engine-more');
+      await phone.tap('#engine-more');
+      await phone.waitForSelector('#engine-more-menu [data-engine="chatgpt"]', { visible: true });
+      await phone.tap('#engine-more-menu [data-engine="chatgpt"]');
+      pushPhone();
+      await phone.waitForSelector('#quota-bar .quota-icon .linger-usage-alert-icon');
+      await phone.tap('#quota-bar .quota-icon');
+      await phone.waitForSelector(panel + ' .linger-usage-alert', { visible: true });
+      await checkPanel(phone);
+      for (const width of [320,390,430]) {
+        await phone.setViewport({width,height:730,isMobile:true,hasTouch:true,deviceScaleFactor:1});
+        await phone.waitForFunction(selector => {
+          const n = document.querySelector(selector), rect = n.getBoundingClientRect();
+          return rect.left >= 0 && rect.right <= innerWidth + 1 && n.scrollWidth <= n.clientWidth + 1;
+        }, {},panel);
+        await checkPanel(phone);
+        if (quotaCaptureDir && width === 320) await capture(phone, "phone-warning.png", quotaCaptureDir, panel);
+      }
+      // When the weekly allowance actually recovers, the warning is removed.
+      state.primary.usedPercent = 25;
+      await updateDesktop(); pushPhone();
+      await desktop.waitForFunction(() => !document.querySelector('.linger-quota__btn .linger-usage-alert-icon'));
+      await phone.waitForFunction(() => !document.querySelector('#quota-bar .linger-usage-alert-icon'));
+      assert.equal(await desktop.$eval('.linger-quota__summary', n => n.textContent), '剩余 100%');
+      assert.equal(await phone.$eval('#quota-bar .quota-summary-value', n => n.textContent), '100%');
+      assert.equal(uploads.length, 0);
+      assert.deepEqual(errors, []);
+      console.log('Quota warning desktop and mobile passed (weekly 0%, 5h 100%, recovery, 320/390/430px); no real calls');
+      return;
+    }
     if (accountSwitch) {
       const surface = '.linger-client-accounts[open]';
       const automatic = surface + ' input[type="checkbox"]';
@@ -385,7 +509,7 @@ async function main() {
       const importTrigger = ' .linger-account-import-trigger';
       const importForm = ' .linger-account-import[data-open] form';
       const add = surface + ' .linger-account-primary';
-      const row = (id) => surface + ' [aria-label="静默会话切换至 Account ' + id + '"]';
+      const row = (id) => surface + ' [aria-label="新静默会话默认设为 Account ' + id + '"]';
       async function openAccounts(page, trigger) {
         const activate = selector => page === phone ? page.tap(selector) : page.click(selector);
         await activate(trigger);
@@ -569,7 +693,7 @@ async function main() {
       await settings.keyboard.type('fixture-profile-c');
       assert.equal(await settings.$eval(pathInput, node => node.value), 'fixture-profile-c');
       await settings.keyboard.press('Enter');
-      await settings.waitForSelector(settingsPage + ' [aria-label="静默会话切换至 Account C"]:enabled');
+      await settings.waitForSelector(settingsPage + ' [aria-label="新静默会话默认设为 Account C"]:enabled');
       await settings.locator(settingsPage + importTrigger).click();
       await settings.locator(settingsPage + edit).click();
       assert.deepEqual(await orderLabels(settings, settingsPage), ['Account B', 'Account C']);
@@ -643,7 +767,7 @@ async function main() {
       await settings.locator(settingsPage + ' .linger-account-order ::-p-text(取消)').click();
       assert.equal(await settings.$eval(settingsPage + ' .linger-account-preview', el => el.textContent), 'Account C → Account B');
       dropAccountReply = 'select';
-      await settings.locator(settingsPage + ' [aria-label="静默会话切换至 Account B"]').click();
+      await settings.locator(settingsPage + ' [aria-label="新静默会话默认设为 Account B"]').click();
       await settings.waitForFunction(selector => document.querySelector(selector + ' [data-current] strong')
         ?.textContent === 'Account B', {}, settingsPage);
       await settings.waitForSelector(settingsPage + '[aria-busy="false"]');
@@ -651,7 +775,7 @@ async function main() {
       await savedStatus(settings, settingsPage, '新静默会话默认使用 Account B。');
       await capture(settings, 'client-accounts-settings-desktop.png', captureDir, settingsPage);
       const revisionBeforeReadError = registry.revision;
-      const focusedAccount = settingsPage + ' [aria-label="静默会话切换至 Account C"]';
+      const focusedAccount = settingsPage + ' [aria-label="新静默会话默认设为 Account C"]';
       await settings.focus(focusedAccount);
       desktopUnavailable = true;
       const accountStatus = settingsPage + ' [role="status"]';

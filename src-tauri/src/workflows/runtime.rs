@@ -204,6 +204,15 @@ pub fn spawn(app: &AppHandle) {
         });
 }
 pub fn native_latest(session: &str, dispatch: Option<&str>, kind: EvidenceKind) {
+    native_latest_with_failure(session, dispatch, kind, None);
+}
+
+pub fn native_latest_with_failure(
+    session: &str,
+    dispatch: Option<&str>,
+    kind: EvidenceKind,
+    failure: Option<DeliveryFailure>,
+) {
     let Some(app) = APP.get() else {
         return;
     };
@@ -224,14 +233,15 @@ pub fn native_latest(session: &str, dispatch: Option<&str>, kind: EvidenceKind) 
         );
     }
     if kind.completion_candidate() && body.trim().is_empty() {
-        native_turn(
+        native_turn_with_failure(
             session,
             dispatch,
             EvidenceKind::TransportFailed,
             "client_completed_without_current_turn_output",
+            failure,
         );
     } else {
-        native_turn(session, dispatch, kind, &body);
+        native_turn_with_failure(session, dispatch, kind, &body, failure);
     }
 }
 
@@ -248,13 +258,23 @@ fn current_turn_body(messages: &[crate::store::Message]) -> Option<&str> {
 /// logical workflow steps. Resolving that wait carries the next durable user
 /// stamp, while the native thread still holds its original prompt's stamp.
 pub fn native_turn(session: &str, captured: Option<&str>, kind: EvidenceKind, body: &str) {
+    native_turn_with_failure(session, captured, kind, body, None);
+}
+
+pub fn native_turn_with_failure(
+    session: &str,
+    captured: Option<&str>,
+    kind: EvidenceKind,
+    body: &str,
+    failure: Option<DeliveryFailure>,
+) {
     if kind.completion_candidate() {
         crate::session_handoff::on_native_turn_settled(
             session,
             (!body.trim().is_empty()).then_some(body),
         );
     }
-    if captured.is_none() {
+    if captured.is_none() && failure.is_none() {
         return;
     }
     let Some(app) = APP.get() else {
@@ -263,7 +283,9 @@ pub fn native_turn(session: &str, captured: Option<&str>, kind: EvidenceKind, bo
     let store = app.state::<crate::store::Store>();
     let latest = user_dispatch(&store, session);
     if let Some(latest) = latest {
-        native(session, Some(&latest), kind, body);
+        // An older native failure cannot be transferred to a newer prompt.
+        if failure.is_some() && captured.is_some_and(|id| id != latest) { return; }
+        native_with_failure(session, Some(&latest), kind, body, failure);
     } else {
         native(
             session,
@@ -328,7 +350,7 @@ fn tracked_antigravity_dispatch(store: &crate::store::Store, run: &WorkflowRun, 
         )
 }
 
-fn can_restore_antigravity_input(store: &crate::store::Store, run: &WorkflowRun, attempt: &StepAttempt) -> bool {
+pub(super) fn can_restore_antigravity_input(store: &crate::store::Store, run: &WorkflowRun, attempt: &StepAttempt) -> bool {
     tracked_antigravity_dispatch(store, run, attempt)
         || run.definition.steps[attempt.step_index].target.engine == "antigravity"
             && crate::platforms::antigravity_desktop::workflow_turn(
@@ -417,18 +439,28 @@ pub fn managed_message(message: &crate::store::Message) -> bool {
 }
 
 pub fn native(session: &str, dispatch: Option<&str>, kind: EvidenceKind, body: &str) {
-    if let Err(error) = enqueue_observed_turn(session, dispatch, kind, body, false, false) {
+    native_with_failure(session, dispatch, kind, body, None);
+}
+
+pub(super) fn native_with_failure(
+    session: &str,
+    dispatch: Option<&str>,
+    kind: EvidenceKind,
+    body: &str,
+    failure: Option<DeliveryFailure>,
+) {
+    if let Err(error) = enqueue_observed_turn(session, dispatch, kind, body, false, false, failure) {
         eprintln!("[workflow] native ingress: {error}");
     }
 }
 
 pub(super) fn antigravity_native(session: &str, dispatch: &str, kind: EvidenceKind, body: &str) -> Result<()> {
-    enqueue_observed_turn(session, Some(dispatch), kind, body, false, true)
+    enqueue_observed_turn(session, Some(dispatch), kind, body, false, true, None)
 }
 
 /// Called only after the owning SDK reports that the paged Review turn ended.
 pub(crate) fn native_page_interrupted(session: &str, dispatch: Option<&str>, reason: &str) {
-    if let Err(error) = enqueue_observed_turn(session, dispatch, EvidenceKind::TransportFailed, reason, true, false) {
+    if let Err(error) = enqueue_observed_turn(session, dispatch, EvidenceKind::TransportFailed, reason, true, false, None) {
         eprintln!("[workflow] native ingress: {error}");
     }
 }
@@ -440,6 +472,7 @@ fn enqueue_observed_turn(
     body: &str,
     review_page_interrupted: bool,
     antigravity_dispatch_verified: bool,
+    failure: Option<DeliveryFailure>,
 ) -> Result<()> {
     let (Some(app), Some(dispatch)) = (APP.get(), dispatch) else {
         return Ok(());
@@ -453,7 +486,7 @@ fn enqueue_observed_turn(
         ClientEvent {
             dispatch_id: dispatch.into(), session_id: session.into(), turn_id: dispatch.into(),
             kind, body: body.into(), code_snapshot_id: None, code_diff: None, verification: None,
-            review_page_interrupted,
+            review_page_interrupted, failure,
         },
         antigravity_dispatch_verified,
     )
@@ -485,6 +518,15 @@ fn persist_observed_turn(
     }
     if event.kind.completion_candidate() && is_foreign_completion(&event.body, &event.dispatch_id) {
         return Ok(());
+    }
+    if event.kind.completion_candidate() && event.failure.is_some() {
+        // A Claude usage_update can accompany a successfully completed RPC.
+        // Accept a valid result for this dispatch, otherwise retain the rejection.
+        if super::result::parse(&event.body, &event.dispatch_id, run.definition.steps[attempt.step_index].role).is_ok() {
+            event.failure = None;
+        } else {
+            event.kind = EvidenceKind::TransportFailed;
+        }
     }
     let tracked = tracked_antigravity_dispatch(store, &run, attempt);
     if tracked && event.kind.completion_candidate() && !crate::platforms::antigravity_delivery::is_accepted(
@@ -560,7 +602,7 @@ fn antigravity_native_recovery_respects_a_newer_local_user() {
     let late_result = || ClientEvent {
         dispatch_id: attempt.dispatch_id.clone(), session_id: session.clone(), turn_id: attempt.dispatch_id.clone(),
         kind: EvidenceKind::DesktopTurnSettled, body: "old result".into(), code_snapshot_id: None,
-        code_diff: None, verification: None, review_page_interrupted: false,
+        code_diff: None, verification: None, review_page_interrupted: false, failure: None,
     };
     persist_observed_turn(&repo, &store, late_result(), true).unwrap();
     let (inbox, _, event) = repo.native_events().unwrap().remove(0);
@@ -678,7 +720,7 @@ mod permission_tests {
         let root = std::env::temp_dir().join(crate::store::gen_id("linger-review-session-test-"));
         let ws = Workspace {
             root: root.join("run"), source: root.join("project"), source_head: String::new(),
-            baseline: String::new(), branch: Some("main".into()), runtime_files: vec![], excluded: vec![], isolated_repair: false,
+            baseline: String::new(), branch: Some("main".into()), runtime_files: vec![], excluded: vec![], isolated_repair: false, isolated_execute: false,
         };
         let mut review = default_template().steps.pop().unwrap();
         for engine in ["claude", "grok"] {
@@ -763,29 +805,6 @@ pub fn guard_read(session: &str, path: &str) -> Result<()> {
 }
 
 static PREPARATION:Mutex<()>=Mutex::new(());
-struct CommonPreparation{rollback:bool}
-impl Drop for CommonPreparation{fn drop(&mut self){if self.rollback{let _=crate::session_autonomy_runtime::external_release("legacy-workflows",true);}}}
-
-fn claim_preparation(app: &AppHandle, repo: &Repository) -> Result<CommonPreparation> {
-    let mut known_drained = true;
-    for run in repo.runs()? {
-        if !run.status.terminal() || !repo.writers_attested(&run.id)? {
-            known_drained = false;
-            break;
-        }
-    }
-    let fresh = crate::session_autonomy_runtime::claim_workflow_writer(app)?;
-    Ok(CommonPreparation { rollback: fresh && known_drained })
-}
-pub fn restore_writer_admission(app:&AppHandle)->Result<()>{
-    let Some(repo)=app.try_state::<Repository>()else{return Ok(());};
-    let _preparation = PREPARATION.lock().map_err(|_| "workflow_preparation_lock")?;
-    for run in repo.runs()?{
-        if !run.status.terminal() || !repo.writers_attested(&run.id)?{
-            crate::session_autonomy_runtime::external_claim("legacy-workflows")?;break;
-        }
-    }Ok(())
-}
 
 fn review_session_directory(ws: &Workspace, step: &StepDefinition) -> Result<std::path::PathBuf> {
     if uses_review_snapshot(&step.target.engine) {
@@ -839,13 +858,7 @@ pub fn start(
     for step in definition.steps.iter().filter(|step| step.target.session_id.is_some()) {
         existing_step_target(step, &store, &wait, &repo, None)?;
     }
-    if definition
-        .steps
-        .iter()
-        .any(|s| s.target.engine == "chatgpt" && !s.target.session_id.as_deref()
-            .map(|id|crate::platforms::chatgpt_native::is_silent(&app.state::<crate::store::Store>(),id))
-            .unwrap_or(s.target.transport.as_deref()==Some("silent")))
-    {
+    if definition.steps.iter().any(|step| needs_chatgpt_desktop(&step.target, &store)) {
         desktop_preflight()?;
     }
     if definition
@@ -861,7 +874,6 @@ pub fn start(
         )?;
     }
     let runtime = app.state::<Arc<Runtime>>();
-    let mut preparation = claim_preparation(app, &repo)?;
     let code = definition.steps.iter().any(|s| s.role == Role::Execute);
     let launch = |mut definition: WorkflowDefinition, ws: Option<&Workspace>| -> Result<WorkflowRun> {
         let text_dir = definition.workspace.as_deref().map(std::path::PathBuf::from)
@@ -890,16 +902,56 @@ pub fn start(
     };
     let run = if code {
         let source = super::workspace::project_root(Path::new(definition.workspace.as_deref().ok_or("workspace_required")?))?;
-        repo.ensure_workspace_available(&super::workspace::display_path(&source))?;
-        let branch = definition.branch.clone();
-        super::workspace::on_branch(&source, branch.as_deref(), |chosen| {
-            let ws = Workspace::prepare(&source, store.dir(), &definition.runtime_files, chosen)?;
+        let source_busy = repo.runs()?.into_iter().any(|existing| {
+            !existing.status.terminal()
+                && existing.definition.steps.iter().any(|s| s.role == Role::Execute)
+                && existing
+                    .run_workspace
+                    .as_deref()
+                    .or(existing.definition.workspace.as_deref())
+                    .is_some_and(|ws| {
+                        crate::commands::same_workspace(
+                            &crate::commands::workspace::normalize_path(Path::new(ws)),
+                            &crate::commands::workspace::normalize_path(&source),
+                        )
+                    })
+        });
+        let uses_native_open_project = definition.steps.iter().any(|s| {
+            s.role == Role::Execute && matches!(s.target.engine.as_str(), "antigravity" | "cursor")
+        });
+        if source_busy && !uses_native_open_project {
+            let ws = Workspace::prepare_isolated(
+                &source,
+                store.dir(),
+                &definition.runtime_files,
+                definition.branch.as_deref(),
+            )?;
             let result = launch(definition, Some(&ws));
             if result.is_err() { ws.discard_unstarted(); }
-            result
-        })?
+            result?
+        } else if source_busy {
+            // Native IDEs require the open project root; never switch branches under another active run.
+            let current = super::workspace::current_branch(&source)?
+                .ok_or("workflow_branch_detached")?;
+            if let Some(requested) = definition.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if requested != current {
+                    return Err(format!("workflow_branch_busy_on_active_run:{requested}"));
+                }
+            }
+            let ws = Workspace::prepare(&source, store.dir(), &definition.runtime_files, &current)?;
+            let result = launch(definition, Some(&ws));
+            if result.is_err() { ws.discard_unstarted(); }
+            result?
+        } else {
+            let branch = definition.branch.clone();
+            super::workspace::on_branch(&source, branch.as_deref(), |chosen| {
+                let ws = Workspace::prepare(&source, store.dir(), &definition.runtime_files, chosen)?;
+                let result = launch(definition, Some(&ws));
+                if result.is_err() { ws.discard_unstarted(); }
+                result
+            })?
+        }
     } else { launch(definition, None)? };
-    preparation.rollback = false;
     crate::bridge::request_state_push();
     Ok(run)
 }
@@ -977,6 +1029,13 @@ fn workflow_existing_target_preflight_rejects_invalid_reuse_without_writing() {
     assert!(repo.runs().unwrap().is_empty());
 }
 
+fn needs_chatgpt_desktop(target: &Target, store: &crate::store::Store) -> bool {
+    target.engine == "chatgpt" && match target.session_id.as_deref() {
+        Some(id) => !crate::platforms::chatgpt_native::is_silent(store, id),
+        None => target.transport.as_deref() != Some("silent"),
+    }
+}
+
 fn bind_step(
     app: &AppHandle,
     step: &StepDefinition,
@@ -989,10 +1048,10 @@ fn bind_step(
     current_run: Option<&str>,
 ) -> Result<String> {
     // Workflow scheduling must never restart the interactive desktop client.
-    if step.target.engine == "chatgpt" {
-        let silent=step.target.session_id.as_deref().map(|id|crate::platforms::chatgpt_native::is_silent(store,id))
-            .unwrap_or(step.target.transport.as_deref()==Some("silent"));
-        if silent { crate::platforms::chatgpt_native::preflight()?; } else { desktop_preflight()?; }
+    if needs_chatgpt_desktop(&step.target, store) {
+        desktop_preflight()?;
+    } else if step.target.engine == "chatgpt" {
+        crate::platforms::chatgpt_native::preflight()?;
     }
     let cwd = cwd.canonicalize().map_err(|e| e.to_string())?;
     let cwd_display = super::workspace::display_path(&cwd);
@@ -1028,9 +1087,11 @@ fn bind_step(
             "cursor" => super::desktop_clients::create_cursor(store, &app.state::<crate::autochat::LingerBridge>(), cwd_text, step.role == Role::Review)?,
             "grok-bot" => return Err("请先选择已绑定的 Grok Bot Agent 会话".into()),
             "chatgpt" => (if step.role == Role::Review && step.target.transport.as_deref() == Some("silent") {
-                crate::platforms::chatgpt_native::create_workflow_review_session(store, cwd_text)?
+                let binding = crate::client_accounts::binding_for_model(store, step.target.model.as_deref().unwrap_or(""))?;
+                crate::platforms::chatgpt_native::create_workflow_review_session_with_binding(store, cwd_text, binding)?
             } else if step.target.transport.as_deref()==Some("silent") {
-                crate::platforms::chatgpt_native::create_workflow_session(store,cwd_text)?
+                let binding = crate::client_accounts::binding_for_model(store, step.target.model.as_deref().unwrap_or(""))?;
+                crate::platforms::chatgpt_native::create_workflow_session_with_binding(store, cwd_text, binding)?
             }else{crate::platforms::chatgpt_desktop::create_session(&store,cwd_text)?})["sessionId"]
                 .as_str()
                 .ok_or("created_session_missing")?
@@ -1044,16 +1105,20 @@ fn bind_step(
                 .ok_or("created_session_missing")?
                 .into(),
             "grok" => {
+                let model = step.target.model.as_deref().unwrap_or("");
                 let rt = if step.role == Role::Review {
-                    let r = Arc::new(crate::platforms::grok::GrokRuntime::new());
-                    r.set_workflow_readonly();
+                    let profile = crate::client_accounts::managed::profile_for_creation(
+                        store, crate::client_accounts::Client::Grok, cwd_text, model,
+                    )?;
+                    let r = crate::platforms::grok::review_runtime_for_profile(profile)?;
                     r.attach(app.clone(), wait.clone());
                     r
                 } else {
-                    crate::platforms::grok::global()
+                    crate::platforms::grok::runtime_for_creation(store, cwd_text, model)?
                 };
                 let id = rt.create_session(cwd_text)?;
-                crate::platforms::grok::seed_session(
+                crate::platforms::grok::seed_session_on(
+                    &rt,
                     &store,
                     &id,
                     cwd_text,
@@ -1070,14 +1135,22 @@ fn bind_step(
             }
             "claude" | "kiro" | "kiro-ide" => {
                 let spec = crate::platforms::acp_cli::spec_for_engine(&step.target.engine).ok_or("unsupported_workflow_client")?;
+                let model = step.target.model.as_deref().unwrap_or("");
                 let rt = if spec.engine == "kiro-ide" {
                     crate::platforms::acp_cli::runtime_for_creation(spec, &store, cwd_text, "")?
+                } else if step.role == Role::Review && spec.engine == "kiro" {
+                    let profile = crate::client_accounts::managed::profile_for_creation(
+                        store, crate::client_accounts::Client::Kiro, cwd_text, model,
+                    )?;
+                    let r = crate::platforms::acp_cli::kiro_review_runtime(profile)?;
+                    r.attach(app.clone(), wait.clone());
+                    r
                 } else if step.role == Role::Review {
                     let r = Arc::new(crate::platforms::acp_cli::AcpCli::with_spec(spec));
                     r.attach(app.clone(), wait.clone());
                     r
                 } else {
-                    crate::platforms::acp_cli::runtime(spec)
+                    crate::platforms::acp_cli::runtime_for_creation(spec, &store, cwd_text, model)?
                 };
                 let id = rt.create_session(cwd_text)?;
                 crate::platforms::acp_cli::seed_session(
@@ -1136,13 +1209,88 @@ struct NativeAdapter<'a> {
 }
 
 fn desktop_preflight() -> Result<()> {
-    let port = crate::platforms::chatgpt_desktop::cdp_port();
-    std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_millis(300),
-    )
-    .map(|_| ())
-    .map_err(|_| format!("workflow_chatgpt_debug_port_unavailable:{port};请先在客户端连接设置中启用调试连接，工作流不会自动重启当前窗口"))
+    desktop_preflight_on(crate::platforms::chatgpt_desktop::cdp_port())
+}
+
+fn desktop_preflight_on(port: u16) -> Result<()> {
+    if crate::platforms::chatgpt_desktop::debug_window_connected(port) {
+        return Ok(());
+    }
+    Err(format!("workflow_chatgpt_debug_port_unavailable:{port};ChatGPT 桌面未连接。请修复电脑端连接，或为该步骤新建静默后台会话。"))
+}
+
+#[cfg(test)]
+mod chatgpt_start_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener};
+
+    #[test]
+    fn new_workflows_skip_desktop_but_explicit_and_bound_desktop_steps_require_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::load(dir.path().to_owned());
+        let mut definition = default_template();
+        let needs_desktop = |d: &WorkflowDefinition| {
+            d.steps.iter().any(|step| needs_chatgpt_desktop(&step.target, &store))
+        };
+        assert_eq!(definition.steps[0].target.transport.as_deref(), Some("silent"));
+        assert!(!needs_desktop(&definition));
+        assert!(antigravity_text_template().validate_template().is_ok());
+        definition.steps[2].target.engine = "chatgpt".into();
+        definition.steps[2].target.transport = Some("desktop".into());
+        assert!(needs_desktop(&definition));
+        definition.steps[2].target.transport = Some("silent".into());
+        assert!(!needs_desktop(&definition));
+
+        let session = "chatgpt-bound";
+        store.op_upsert_empty_session(session).unwrap();
+        definition.steps[0].target.session_id = Some(session.into());
+        definition.steps[0].target.transport = None;
+        assert!(needs_desktop(&definition));
+        store.mutate_sessions(|data| {
+            data.sessions[0].extra.insert("chatgptTransport".into(), json!("silent"));
+        }).unwrap();
+        assert!(!needs_desktop(&definition));
+    }
+
+    #[test]
+    fn desktop_preflight_checks_the_main_window_on_both_loopback_addresses() {
+        for (ip, url, expected) in [
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), "app://-/index.html", true),
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), "app://-/index.html", true),
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), "about:blank", false),
+        ] {
+            let listener = TcpListener::bind((ip, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let check = std::thread::spawn(move || desktop_preflight_on(port));
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(!check.is_finished() && std::time::Instant::now() < deadline, "{ip}");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut lines = BufReader::new(&stream).lines();
+            assert_eq!(lines.next().unwrap().unwrap(), "GET /json/list HTTP/1.1");
+            for line in lines {
+                if line.unwrap().is_empty() { break; }
+            }
+            let body = json!([{"type":"page","url":url,"webSocketDebuggerUrl":"ws://localhost/page"}]).to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let result = check.join().unwrap();
+            assert_eq!(result.is_ok(), expected, "{ip} {url}");
+            if let Err(error) = result {
+                assert!(error.starts_with(&format!("workflow_chatgpt_debug_port_unavailable:{port};")));
+            }
+        }
+    }
 }
 
 fn editable_step(run: &WorkflowRun, step_id: &str) -> Result<usize> {
@@ -1159,7 +1307,7 @@ fn editable_step(run: &WorkflowRun, step_id: &str) -> Result<usize> {
                 return Err("cannot_edit_an_executed_or_running_step".into());
             }
         }
-        RunStatus::NeedsInput if index == run.current_step && !run.has_in_flight()
+        RunStatus::NeedsInput | RunStatus::WaitingQuota if index == run.current_step && !run.has_in_flight()
             && !run.active_attempt().is_some_and(|a| matches!(a.outbox, OutboxStatus::Dispatching | OutboxStatus::Unknown)) => {}
         _ => return Err("pause_before_editing_pending_steps".into()),
     }
@@ -1182,6 +1330,8 @@ pub(super) fn set_step_binding(run: &mut WorkflowRun, definition: WorkflowDefini
     // create a new intent in engine::answer and must retain its old receipts.
     if run.status == RunStatus::Paused && index == run.current_step {
         refresh_pending_prompt(run)?;
+    } else if run.status == RunStatus::WaitingQuota && index == run.current_step {
+        engine::queue_for_retarget(run, crate::store::now_ms())?;
     }
     Ok(())
 }
@@ -1192,6 +1342,20 @@ fn refresh_pending_prompt(run: &mut WorkflowRun) -> Result<()> {
         return Err("step_already_dispatched".into());
     }
     let session = run.sessions.get(&run.definition.steps[run.current_step].id).ok_or("unresolved_session")?;
+    if attempt.format_corrections > 0 {
+        // Retargeting an unsent correction keeps the original read-only contract.
+        // Rebuilding it as a new task would authorize another execution.
+        if super::context::hash(&attempt.prompt) != attempt.prompt_hash {
+            return Err("prompt_hash_mismatch".into());
+        }
+        let pending = run.attempts.last_mut().ok_or("attempt_missing")?;
+        if &pending.session_id != session {
+            pending.session_id.clone_from(session);
+            pending.auto_review_resume = false;
+            pending.antigravity_delivery_id = None;
+        }
+        return Ok(());
+    }
     let (prompt, inputs, evidence) = super::context::build(run, &attempt.dispatch_id)?;
     let attempt = run.attempts.last_mut().unwrap();
     if &attempt.session_id != session || attempt.review_evidence != evidence {
@@ -1268,23 +1432,70 @@ pub fn retarget(
     crate::bridge::request_state_push();
     Ok(updated)
 }
-/// This one native initialization error occurs before the write-ahead delivery
-/// ledger or turn/start. Require a pristine dedicated owner as independent
-/// corroboration, including when repairing a persisted pre-upgrade receipt.
-pub(crate) fn pristine_review_owner(session: &crate::store::Session) -> bool {
+/// A draft which failed thread/start and an initialized owner have different
+/// identity requirements. Neither may have crossed the durable send boundary.
+fn unused_review_session(session: &crate::store::Session) -> bool {
     let meta = &session.extra;
-    let thread = meta.get("chatgptThreadId").and_then(Value::as_str).filter(|id| !id.is_empty());
     meta.get("chatgptWorkflowReview") == Some(&Value::Bool(true))
         && meta.get("chatgptTransport").and_then(Value::as_str) == Some("silent")
-        && meta.get("chatgptNativeConnection").and_then(Value::as_str) == Some("owned")
         && meta.get("chatgptNativeState").and_then(Value::as_str) == Some("idle")
-        && thread.is_some()
-        && thread == meta.get("chatgptReviewEvidenceThreadId").and_then(Value::as_str)
         && session.messages.is_empty()
         && meta.get("chatgptNativeTurnId").is_none_or(Value::is_null)
         && meta.get("chatgptNativeReceipt").is_none_or(Value::is_null)
         && meta.get("chatgptNativeDeliveries").is_none_or(|ledger|
             ledger.as_object().is_some_and(|entries| entries.is_empty()))
+}
+
+pub(crate) fn pristine_review_owner(session: &crate::store::Session) -> bool {
+    let meta = &session.extra;
+    let thread = meta.get("chatgptThreadId").and_then(Value::as_str).filter(|id| !id.is_empty());
+    unused_review_session(session)
+        && meta.get("chatgptNativeConnection").and_then(Value::as_str) == Some("owned")
+        && thread.is_some()
+        && thread == meta.get("chatgptReviewEvidenceThreadId").and_then(Value::as_str)
+}
+
+fn pristine_review_draft(session: &crate::store::Session) -> bool {
+    let meta = &session.extra;
+    unused_review_session(session) && session.payload.is_none()
+        && meta.get("draft") == Some(&Value::Bool(true))
+        && meta.get("workflowStepSeed") == Some(&Value::Bool(true))
+        && meta.get("platform").and_then(Value::as_str) == Some("chatgpt")
+        && !meta.contains_key("chatgptNativeConnection")
+        && !meta.contains_key("chatgptThreadId")
+        && !meta.contains_key("chatgptReviewEvidenceThreadId")
+        && meta.get("pageThreadId").is_none_or(|id| id == "")
+}
+
+/// Older hosts lost the transport when disabling the CLI-injected server.
+/// Only reconcile the recorded failure for this exact, never-initialized draft.
+/// An error in model output, a restart, or a failed lookup is not proof.
+pub(super) fn legacy_review_config_not_sent(
+    repo: &Repository, store: &crate::store::Store, run: &WorkflowRun, a: &StepAttempt,
+) -> bool {
+    let Some(step) = run.definition.steps.get(run.current_step) else { return false };
+    let Some(reason) = run.reason.as_deref() else { return false };
+    if !reason.split_whitespace().eq("failed to load configuration: invalid transport in `mcp_servers.linger`".split_whitespace())
+        || run.status != RunStatus::NeedsReconcile || run.active_attempt() != Some(a)
+        || a.step_index != run.current_step || a.status != AttemptStatus::Dispatching
+        || a.outbox != OutboxStatus::Unknown || a.turn_id.is_some() || a.artifact_id.is_some()
+        || step.role != Role::Review || step.target.engine != "chatgpt"
+        || step.target.transport.as_deref() != Some("silent") || step.target.session_id.is_some()
+        || run.sessions.get(&step.id) != Some(&a.session_id)
+        || !run.created_sessions.as_ref().is_some_and(|ids| ids.contains(&a.session_id))
+    {
+        return false;
+    }
+    let Ok(events) = repo.events(&run.id, run.revision.saturating_sub(1)) else { return false };
+    let Some(details) = events.last()
+        .filter(|e| e.revision == run.revision && e.kind == "delivery_recorded")
+        .and_then(|e| e.details.as_ref()) else { return false };
+    details.dispatch_id.as_ref() == Some(&a.dispatch_id)
+        && details.status == RunStatus::NeedsReconcile && details.outbox == Some(OutboxStatus::Unknown)
+        && details.reason.as_deref() == Some(reason)
+        && repo.native_events_for_attempt(&a.dispatch_id, &a.session_id).is_ok_and(|events| events.is_empty())
+        && store.read(|data| data.sessions.sessions.iter()
+            .find(|row| row.id == a.session_id).is_some_and(pristine_review_draft))
 }
 
 #[cfg(test)]
@@ -1421,6 +1632,36 @@ fn ended_review_receipt(session: &crate::store::Session, dispatch: &str) -> Opti
     Some((outcome, path, turn.to_owned()))
 }
 
+// Freeze the identity before contacting a client. Persist only identity fields,
+// never authentication material. A late rejection must not adopt a new login.
+fn pin_quota_owner(repo: &Repository, store: &crate::store::Store, run: &WorkflowRun, session: &str) -> Result<()> {
+    use crate::client_accounts::{managed, Client};
+    let owner = match run.definition.steps[run.current_step].target.engine.as_str() {
+        "chatgpt" => crate::platforms::chatgpt_native::session_binding(store, session)
+            .map(|b| json!({"id":b["id"],"accountId":b["accountId"],"userId":b["userId"]}))
+            .unwrap_or_else(|| {
+                let identity = crate::quota::chatgpt_execution_identity();
+                json!({"unregistered":true,"accountId":identity["accountId"],"userId":identity["userId"]})
+            }),
+        "cursor" => json!({"id":crate::quota::cursor_account_key().ok()}),
+        engine @ ("grok" | "kiro" | "antigravity") => {
+            let client = match engine {
+                "grok" => Client::Grok,
+                "kiro" => Client::Kiro,
+                _ => Client::Antigravity,
+            };
+            json!({"id":managed::session_profile(store, client, session)?.map(|p| p.id)})
+        }
+        _ => return Ok(()),
+    };
+    let key = format!("quota-owner:{}:{}", run.id, session);
+    if let Some(expected) = repo.meta(&key)? {
+        if expected != owner { return Err("quota_account_changed".into()); }
+        return Ok(());
+    }
+    repo.put_meta(&key, &owner)
+}
+
 impl WorkflowAdapter for NativeAdapter<'_> {
     fn send(&self, a: &StepAttempt) -> DeliveryReceipt {
         let app = self.app;
@@ -1444,6 +1685,9 @@ impl WorkflowAdapter for NativeAdapter<'_> {
             return DeliveryReceipt::Rejected { reason };
         }
         let step = &run.definition.steps[run.current_step];
+        if let Err(reason) = pin_quota_owner(&app.state::<Repository>(), &store, &run, &a.session_id) {
+            return DeliveryReceipt::Rejected { reason };
+        }
         let question = super::context::transcript_question(&a.prompt, &a.dispatch_id)
             .map(|text| text.into_owned())
             .unwrap_or_else(|| step.instruction.clone());
@@ -1512,8 +1756,10 @@ impl WorkflowAdapter for NativeAdapter<'_> {
                 let rt = if let Some(rt) = cached {
                     rt
                 } else if step.role == Role::Review {
-                    let rt = Arc::new(crate::platforms::grok::GrokRuntime::new());
-                    rt.set_workflow_readonly();
+                    let profile = crate::client_accounts::managed::session_profile(
+                        &store, crate::client_accounts::Client::Grok, &a.session_id,
+                    )?;
+                    let rt = crate::platforms::grok::review_runtime_for_profile(profile)?;
                     rt.attach(app.clone(), wait.inner().clone());
                     runtime
                         .grok_reviews
@@ -1522,7 +1768,7 @@ impl WorkflowAdapter for NativeAdapter<'_> {
                         .insert(a.session_id.clone(), rt.clone());
                     rt
                 } else {
-                    crate::platforms::grok::global()
+                    crate::platforms::grok::runtime_for_session(&store, &a.session_id)?
                 };
                 let acp = crate::platforms::grok::workflow_bind(&rt, &store, &a.session_id)?;
                 rt.configure_workflow(
@@ -1554,6 +1800,18 @@ impl WorkflowAdapter for NativeAdapter<'_> {
                     rt
                 } else if spec.engine == "kiro-ide" {
                     crate::platforms::acp_cli::runtime_for_session(spec, &store, &a.session_id)?
+                } else if step.role == Role::Review && spec.engine == "kiro" {
+                    let profile = crate::client_accounts::managed::session_profile(
+                        &store, crate::client_accounts::Client::Kiro, &a.session_id,
+                    )?;
+                    let rt = crate::platforms::acp_cli::kiro_review_runtime(profile)?;
+                    rt.attach(app.clone(), wait.inner().clone());
+                    runtime
+                        .reviews
+                        .lock()
+                        .map_err(|e| e.to_string())?
+                        .insert(a.session_id.clone(), rt.clone());
+                    rt
                 } else if step.role == Role::Review {
                     let rt = Arc::new(crate::platforms::acp_cli::AcpCli::with_spec(spec));
                     rt.attach(app.clone(), wait.inner().clone());
@@ -1563,6 +1821,8 @@ impl WorkflowAdapter for NativeAdapter<'_> {
                         .map_err(|e| e.to_string())?
                         .insert(a.session_id.clone(), rt.clone());
                     rt
+                } else if spec.engine == "kiro" {
+                    crate::platforms::acp_cli::runtime_for_session(spec, &store, &a.session_id)?
                 } else {
                     crate::platforms::acp_cli::runtime(spec)
                 };
@@ -1652,6 +1912,15 @@ impl WorkflowAdapter for NativeAdapter<'_> {
             Ok(value) if value["deliveryUnknown"] == true => DeliveryReceipt::Unknown {
                 reason: value["error"].as_str().unwrap_or("原提交结果待核对").to_owned(),
             },
+            Ok(value) if value["deliveryRejected"] == true && step.role == Role::Review
+                && step.target.engine == "chatgpt" => {
+                let reason = value["error"].as_str().unwrap_or("原提交结果待核对").to_owned();
+                if value["dispatchId"] == a.dispatch_id && reason.starts_with("review_config_not_sent:") {
+                    DeliveryReceipt::Rejected { reason }
+                } else {
+                    DeliveryReceipt::Unknown { reason }
+                }
+            }
             Ok(_) => {
                 if antigravity {
                     if let Err(reason) =
@@ -1663,6 +1932,14 @@ impl WorkflowAdapter for NativeAdapter<'_> {
                 }
                 DeliveryReceipt::Accepted {
                     turn_id: a.dispatch_id.clone(),
+                }
+            }
+            Err(reason) if antigravity && crate::platforms::antigravity_desktop::delivery_status(
+                &store, &wait, &a.session_id, a.antigravity_delivery_id(),
+            ).is_some_and(|status| status["deliveryRejected"] == true && status["quotaRejected"] == true) => {
+                DeliveryReceipt::QuotaRejected {
+                    reason,
+                    reset_at_ms: None,
                 }
             }
             Err(reason) if crate::platforms::chatgpt_lifecycle::blocked(&reason)
@@ -1714,9 +1991,11 @@ impl WorkflowAdapter for NativeAdapter<'_> {
             let store = self.app.state::<crate::store::Store>();
             if let Ok(Some(owner)) = repo.lease_owner(&a.session_id) {
                 if let Ok(run) = repo.run(&owner) {
+                    if legacy_review_config_not_sent(&repo, &store, &run, a) {
+                        return DeliveryObservation::LegacyReviewConfigNotSent { dispatch_id: a.dispatch_id.clone() };
+                    }
                     if run.status == RunStatus::NeedsReconcile && run.reason.as_deref()
-                        .is_some_and(|reason| review_preflight_not_sent(&store, &run, a, reason))
-                    {
+                        .is_some_and(|reason| review_preflight_not_sent(&store, &run, a, reason)) {
                         return DeliveryObservation::NotSent;
                     }
                     if run.status == RunStatus::NeedsReconcile && run.active_attempt() == Some(a)
@@ -1815,7 +2094,6 @@ fn tick(app: &AppHandle, writer_retries: &mut HashMap<String, WriterRetry>) -> R
         if run.status.terminal() {
             continue;
         }
-        if crate::session_autonomy_runtime::external_claim("legacy-workflows").is_err(){continue;}
         // Idempotently reattach accepted/uncertain native desktop turns, including
         // those that completed while Linger was not running.
         super::antigravity::restore(app, &run)?;
@@ -1836,17 +2114,25 @@ fn tick(app: &AppHandle, writer_retries: &mut HashMap<String, WriterRetry>) -> R
                 }
             }
         }
-        if run.definition.limits.step_timeout_ms.is_some() || run.definition.limits.run_timeout_ms.is_some() {
+        // Reconcile the exact historical configuration rejection automatically.
+        // Do not first turn it into a stopping run on an expired step timer:
+        // the proof establishes there was never a native turn to stop.
+        let known_unsent_review = run.active_attempt().is_some_and(|a|
+            legacy_review_config_not_sent(&repo, &app.state::<crate::store::Store>(), &run, a));
+        if !known_unsent_review && (run.definition.limits.step_timeout_ms.is_some() || run.definition.limits.run_timeout_ms.is_some()) {
             let _ = engine::check_timeout(&repo, &run.id, run.revision, crate::store::now_ms());
         }
         let pending = inbox.iter().find(|(_, id, _)| id == &run.id).cloned();
         let current = repo.run(&run.id)?;
         let ready = current.status == RunStatus::Stopping
+            || known_unsent_review && current.revision == run.revision
             || pending.is_some()
                 && !current
                     .reason
                     .as_deref()
                     .is_some_and(|r| r.starts_with("runtime_error:"))
+            || current.status == RunStatus::WaitingQuota
+                && current.quota_wait.as_ref().is_some_and(|w| w.next_check_at_ms <= crate::store::now_ms())
             || current.status == RunStatus::Running
                 && current.active_attempt().is_some_and(|a| {
                     a.outbox == OutboxStatus::Pending && a.not_before <= crate::store::now_ms()
@@ -1920,7 +2206,7 @@ fn execution_checks(
 ) -> Result<Value> {
     let mut checks = super::verification::run(
         &workspace.execution(), snapshot, &run.definition.verification_commands,
-        run.definition.limits.remaining_ms(run.timing_started_at(), attempt.started_at, crate::store::now_ms())
+        run.remaining_ms(attempt.started_at, crate::store::now_ms())
             .map(Duration::from_millis),
         stop,
     )?;
@@ -1937,8 +2223,10 @@ fn execution_checks(
 pub(super) fn correction_execution_bundle(
     repo: &Repository, run: &WorkflowRun, attempt: &StepAttempt, snapshot: &str,
 ) -> Result<Value> {
-    let original = run.attempts.iter().rev().nth(1)
-        .filter(|original| original.step_index == attempt.step_index && original.format_corrections == 0)
+    let original = run.correction_origin(attempt)
+        .filter(|original| original.artifact_id.as_ref().is_some_and(|id| run.artifacts.iter()
+            .any(|a| &a.id == id && a.dispatch_id == original.dispatch_id
+                && a.code_snapshot_id.as_deref() == Some(snapshot))))
         .ok_or("correction_snapshot_missing")?;
     if let Some(bundle) = repo.meta(&format!("snapshot:{}", original.dispatch_id))? {
         if bundle["snapshot"].as_str() != Some(snapshot) {
@@ -1976,7 +2264,7 @@ pub fn attach_saved_verification(repo: &Repository, id: &str) -> Result<Workflow
     let writer = if attempt.format_corrections == 0 {
         attempt
     } else {
-        attempts.next().filter(|previous| {
+        run.correction_origin(attempt).filter(|previous| {
             previous.step_index == attempt.step_index && previous.format_corrections == 0
                 && attempt.correction_snapshot_id.as_deref() == Some(snapshot)
                 && previous.artifact_id.as_ref().is_some_and(|id| run.artifacts.iter()
@@ -2090,7 +2378,6 @@ fn work(app: &AppHandle, id: &str, pending: Option<(String, String, ClientEvent)
     if run.status.terminal() {
         return Ok(());
     }
-    crate::session_autonomy_runtime::external_claim("legacy-workflows")?;
     let adapter = NativeAdapter { app };
     if let Some((inbox, _, mut event)) = pending {
         if let Some(active) = run
@@ -2188,6 +2475,17 @@ fn work(app: &AppHandle, id: &str, pending: Option<(String, String, ClientEvent)
             engine::reconcile(&repo, id, run.revision, &adapter, crate::store::now_ms())?;
         }
         engine::cancel(&repo, id, &adapter, crate::store::now_ms())?;
+        return Ok(());
+    }
+    if run.status == RunStatus::WaitingQuota {
+        run_quota_probe(app, id)?;
+        return Ok(());
+    }
+    if run.status == RunStatus::NeedsReconcile && run.active_attempt().is_some_and(|a|
+        legacy_review_config_not_sent(&repo, &app.state::<crate::store::Store>(), &run, a)) {
+        // Re-evaluate evidence in the adapter and commit with the exact revision.
+        // The next scheduler tick dispatches; no send is part of reconciliation.
+        engine::reconcile(&repo, id, run.revision, &adapter, crate::store::now_ms())?;
         return Ok(());
     }
     if run.status != RunStatus::Running {
@@ -2305,11 +2603,466 @@ fn submit_manual_review(app: &AppHandle, id: &str, revision: u64, action: Manual
         executor.target.session_id = Some(session.clone());
         bind_step(app, &executor, true, workspace.execution(), &store, &wait, &repo, &runtime, Some(id))?;
     }
-    let mut preparation = claim_preparation(app, &repo)?;
     let updated = engine::submit_manual_review(&repo, id, revision, crate::store::now_ms(), action, sessions)?;
-    preparation.rollback = false;
     crate::bridge::request_state_push();
     Ok(updated)
+}
+
+fn step_cwd(
+    store: &crate::store::Store,
+    ws: Option<&Workspace>,
+    definition: &WorkflowDefinition,
+    step: &StepDefinition,
+) -> Result<std::path::PathBuf> {
+    let cwd = match (ws, step.role) {
+        (Some(w), Role::Execute) => w.execution(),
+        (Some(w), Role::Review) => review_session_directory(w, step)?,
+        _ => Path::new(definition.workspace.as_deref().unwrap_or("")).to_path_buf(),
+    };
+    let cwd = if cwd.as_os_str().is_empty() {
+        store.dir().join("workflow-text")
+    } else {
+        cwd
+    };
+    std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
+    cwd.canonicalize().map_err(|e| e.to_string())
+}
+
+fn schedule_quota_backoff(repo: &Repository, run_id: &str, revision: u64, reason: String, now: i64) -> Result<()> {
+    let _ = engine::update_quota_wait(repo, run_id, revision, now, |run, wait| {
+        let delay = crate::session_autonomy::retry_delay_ms(wait.probe_attempts, None, now as u64);
+        wait.probe_attempts = wait.probe_attempts.saturating_add(1);
+        wait.next_check_at_ms = now.saturating_add(delay as i64);
+        wait.last_note = Some(reason.clone());
+        run.reason = Some(format!("waiting_quota:{reason}"));
+        Ok(true)
+    })?;
+    Ok(())
+}
+
+fn schedule_quota_exhausted(
+    repo: &Repository,
+    run_id: &str,
+    revision: u64,
+    reset_at_ms: Option<i64>,
+    exhausted_id: Option<String>,
+    now: i64,
+) -> Result<()> {
+    let _ = engine::update_quota_wait(repo, run_id, revision, now, |run, wait| {
+        if let Some(id) = exhausted_id {
+            wait.account_id = Some(id.clone());
+            if !wait.switched_accounts.contains(&id) {
+                wait.switched_accounts.push(id);
+            }
+        }
+        wait.switched_accounts.retain(|id| run.quota_account_resets.get(id).is_none_or(|at| *at > now));
+        wait.reset_at_ms = reset_at_ms;
+        wait.probe_attempts = 0;
+        wait.next_check_at_ms = engine::next_quota_check_at(reset_at_ms, now);
+        wait.last_note = Some("all_accounts_exhausted".into());
+        run.reason = Some(format!("waiting_quota:{}", wait.reason));
+        Ok(true)
+    })?;
+    Ok(())
+}
+
+fn apply_step_mode(store: &crate::store::Store, step: &StepDefinition, session: &str) -> Result<()> {
+    if let Some(mode) = &step.target.mode {
+        if step.role == Role::Review && mode != "plan" {
+            return Err("review_mode_must_remain_readonly".into());
+        }
+        store.mutate_sessions(|data| {
+            if let Some(s) = data.sessions.iter_mut().find(|s| s.id == session) {
+                s.extra.insert("preferredMode".into(), json!(mode));
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// Holds the newly minted draft through the repository compare-and-swap.
+/// PREPARATION serializes adoption. A committed binding, another lease, or
+/// any user activity takes precedence over rollback.
+struct BackupDraft {
+    app: AppHandle,
+    run_id: String,
+    id: String,
+}
+
+impl BackupDraft {
+    fn new(app: &AppHandle, run: &WorkflowRun, id: String) -> Self {
+        Self { app: app.clone(), run_id: run.id.clone(), id }
+    }
+
+    fn as_str(&self) -> &str { &self.id }
+}
+
+impl Drop for BackupDraft {
+    fn drop(&mut self) {
+        let repo = self.app.state::<Repository>();
+        if !matches!(repo.lease_owner(&self.id), Ok(None)) { return; }
+        let Ok(run) = repo.run(&self.run_id) else { return };
+        if run.sessions.values().any(|id| id == &self.id)
+            || run.attempts.iter().any(|a| a.session_id == self.id) { return; }
+        let store = self.app.state::<crate::store::Store>();
+        let removed = store.mutate_sessions(|rows| {
+            if rows.active_session_id.as_ref() == Some(&self.id) { return false; }
+            let Some(index) = rows.sessions.iter().position(|s| s.id == self.id) else { return true };
+            let row = &rows.sessions[index];
+            if row.extra.get("workflowStepSeed") != Some(&Value::Bool(true)) || row.pinned
+                || !row.messages.is_empty() || row.payload.is_some() || !row.title_provisional
+            { return false; }
+            rows.sessions.remove(index);
+            true
+        });
+        if matches!(removed, Ok(true)) {
+            let runtime = self.app.state::<Arc<Runtime>>();
+            if let Ok(mut reviews) = runtime.grok_reviews.lock() { reviews.remove(&self.id); }
+            if let Ok(mut reviews) = runtime.reviews.lock() { reviews.remove(&self.id); }
+            crate::bridge::request_state_push();
+        }
+    }
+}
+
+fn create_chatgpt_backup_session(
+    app: &AppHandle,
+    run: &WorkflowRun,
+    step: &StepDefinition,
+    binding: Value,
+) -> Result<BackupDraft> {
+    let store = app.state::<crate::store::Store>();
+    let repo = app.state::<Repository>();
+    let ws = load_workspace(&repo, run)?;
+    let cwd = step_cwd(&store, ws.as_ref(), &run.definition, step)?;
+    let cwd_display = super::workspace::display_path(&cwd);
+    let _creating_step = CreatingStepSession::enter();
+    let created = if step.role == Role::Review {
+        crate::platforms::chatgpt_native::create_workflow_review_session_with_binding(
+            &store, cwd_display.as_str(), Some(binding),
+        )?
+    } else {
+        crate::platforms::chatgpt_native::create_workflow_session_with_binding(
+            &store, cwd_display.as_str(), Some(binding),
+        )?
+    };
+    let id = created["sessionId"].as_str().ok_or("created_session_missing")?.to_owned();
+    let draft = BackupDraft::new(app, run, id);
+    apply_step_mode(&store, step, &draft.id)?;
+    Ok(draft)
+}
+
+fn create_managed_backup_session(
+    app: &AppHandle,
+    run: &WorkflowRun,
+    step: &StepDefinition,
+    profile: crate::client_accounts::managed::Profile,
+) -> Result<BackupDraft> {
+    let store = app.state::<crate::store::Store>();
+    let wait = app.state::<crate::wait::WaitState>();
+    let repo = app.state::<Repository>();
+    let runtime = app.state::<Arc<Runtime>>();
+    let ws = load_workspace(&repo, run)?;
+    let cwd = step_cwd(&store, ws.as_ref(), &run.definition, step)?;
+    let cwd_display = super::workspace::display_path(&cwd);
+    let cwd_text = cwd_display.as_str();
+    let _creating_step = CreatingStepSession::enter();
+    let reserve = |id: &str| -> Result<BackupDraft> {
+        if store.read(|data| data.sessions.sessions.iter().any(|s| s.id == id)
+            || data.sessions.deleted_sessions.iter().any(|s| s.session.id == id))
+        { return Err("workflow_backup_session_exists".into()); }
+        Ok(BackupDraft::new(app, run, id.to_owned()))
+    };
+    let draft = match step.target.engine.as_str() {
+        "grok" => {
+            let rt = if step.role == Role::Review {
+                let r = crate::platforms::grok::review_runtime_for_profile(Some(profile))?;
+                r.attach(app.clone(), wait.inner().clone());
+                r
+            } else {
+                crate::platforms::grok::account_runtime(profile)?
+            };
+            let id = rt.create_session(cwd_text)?;
+            let draft = reserve(&id)?;
+            crate::platforms::grok::seed_session_on(
+                &rt, &store, &id, cwd_text, id.strip_prefix("grok-").ok_or("bad_grok_session")?,
+            )?;
+            if step.role == Role::Review {
+                runtime.grok_reviews.lock().map_err(|e| e.to_string())?.insert(id.clone(), rt);
+            }
+            draft
+        }
+        "kiro" => {
+            let spec = crate::platforms::acp_cli::spec_for_engine("kiro").ok_or("unsupported_workflow_client")?;
+            let rt = if step.role == Role::Review {
+                let r = crate::platforms::acp_cli::kiro_review_runtime(Some(profile))?;
+                r.attach(app.clone(), wait.inner().clone());
+                r
+            } else {
+                crate::platforms::acp_cli::kiro_runtime(profile)?
+            };
+            let id = rt.create_session(cwd_text)?;
+            let draft = reserve(&id)?;
+            crate::platforms::acp_cli::seed_session(
+                &store, &rt, &id, cwd_text, id.strip_prefix(spec.prefix).ok_or("bad_acp_session")?,
+            )?;
+            if step.role == Role::Review && uses_review_snapshot("kiro") {
+                if !crate::platforms::acp_cli::catalog_contains_mode(spec, &store, &id, "plan") {
+                    return Err("review_client_has_no_readonly_plan_mode".into());
+                }
+                crate::platforms::acp_cli::set_bound_mode(
+                    &rt, id.strip_prefix(spec.prefix).ok_or("bad_acp_session")?, "plan",
+                )?;
+                store.mutate_sessions(|data| {
+                    if let Some(s) = data.sessions.iter_mut().find(|s| s.id == id) {
+                        s.extra.insert("preferredMode".into(), json!("plan"));
+                    }
+                })?;
+            }
+            if step.role == Role::Review {
+                runtime.reviews.lock().map_err(|e| e.to_string())?.insert(id.clone(), rt);
+            }
+            draft
+        }
+        "antigravity" => BackupDraft::new(app, run, crate::platforms::antigravity_desktop::create_session_for_profile(
+            &store, cwd_text, step.target.model.as_deref(), Some(profile),
+        )?["sessionId"].as_str().ok_or("created_session_missing")?.to_owned()),
+        _ => return Err("unsupported_workflow_client".into()),
+    };
+    apply_step_mode(&store, step, &draft.id)?;
+    Ok(draft)
+}
+
+fn ensure_execute_branch(repo: &Repository, run: &WorkflowRun, step: &StepDefinition) -> Result<()> {
+    if step.role == Role::Execute {
+        if let Some(ws) = load_workspace(repo, run)? {
+            ws.ensure_branch()?;
+        }
+    }
+    Ok(())
+}
+
+fn run_quota_probe(app: &AppHandle, run_id: &str) -> Result<()> {
+    let repo = app.state::<Repository>();
+    let store = app.state::<crate::store::Store>();
+    let run = repo.run(run_id)?;
+    if run.status != RunStatus::WaitingQuota {
+        return Ok(());
+    }
+    let Some(wait) = run.quota_wait.clone() else {
+        return Ok(());
+    };
+    let Some(step) = run.definition.steps.get(run.current_step).cloned() else {
+        return Ok(());
+    };
+    let now = crate::store::now_ms();
+    let model = wait.model.as_deref().unwrap_or("");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let owner = repo.meta(&format!("quota-owner:{}:{}", run_id, wait.session_id))?;
+    let mut candidates = QuotaCandidates {
+        excluded: wait.switched_accounts.iter().filter(|id| {
+            run.quota_account_resets.get(*id).copied()
+                .unwrap_or_else(|| wait.entered_at_ms.saturating_add(engine::QUOTA_UNKNOWN_RESET_RECHECK_MS)) > now
+        }).cloned().collect(),
+        source_reset_ms: None,
+    };
+    let still_waiting = || -> Result<bool> {
+        let latest = repo.run(run_id)?;
+        Ok(latest.revision == run.revision && latest.status == RunStatus::WaitingQuota
+            && latest.quota_wait.as_ref() == Some(&wait))
+    };
+    match wait.engine.as_str() {
+        "chatgpt" => {
+            use crate::client_accounts::{probe_workflow_chatgpt, WorkflowChatGptQuota};
+            let current_binding = crate::platforms::chatgpt_native::session_binding(&store, &wait.session_id);
+            if let Some(saved) = &owner {
+                let same = match current_binding.as_ref() {
+                    Some(live) => ["id", "userId", "accountId"].iter().all(|&key| saved[key] == live[key]),
+                    None => saved["unregistered"] == true,
+                };
+                if !same {
+                    engine::quota_wait_to_needs_input(&repo, run_id, run.revision, "quota_account_changed".into(), now)?;
+                    return Ok(());
+                }
+            }
+            match probe_workflow_chatgpt(&store, current_binding.as_ref().or(owner.as_ref()), model, &mut candidates, deadline) {
+                WorkflowChatGptQuota::Recovered => {
+                    ensure_execute_branch(&repo, &run, &step)?;
+                    engine::resume_from_quota(&repo, run_id, run.revision, crate::store::now_ms(), None)?;
+                }
+                WorkflowChatGptQuota::SwitchTo { label, binding, exhausted_id, .. } => {
+                    if step.role != Role::Execute && step.target.transport.as_deref() != Some("silent") {
+                        schedule_quota_exhausted(&repo, run_id, run.revision, None, Some(exhausted_id), now)?;
+                        return Ok(());
+                    }
+                    let _preparation = PREPARATION.lock().map_err(|_| "workflow_preparation_lock")?;
+                    if !still_waiting()? { return Ok(()); }
+                    ensure_execute_branch(&repo, &run, &step)?;
+                    match create_chatgpt_backup_session(app, &run, &step, binding) {
+                        Ok(session_id) => {
+                            engine::resume_with_window(
+                                &repo, run_id, run.revision, crate::store::now_ms(),
+                                Some((session_id.as_str().to_owned(), label, Some(exhausted_id))),
+                                candidates.source_reset_ms,
+                            )?;
+                        }
+                        Err(reason) => schedule_quota_backoff(&repo, run_id, run.revision, reason, now)?,
+                    }
+                }
+                WorkflowChatGptQuota::AllExhausted { reset_at_ms, exhausted_id } => {
+                    schedule_quota_exhausted(&repo, run_id, run.revision, reset_at_ms, exhausted_id, now)?;
+                }
+                WorkflowChatGptQuota::Unavailable { reason } => {
+                    schedule_quota_backoff(&repo, run_id, run.revision, reason, now)?;
+                }
+                WorkflowChatGptQuota::AccountMismatch { reason } => {
+                    engine::quota_wait_to_needs_input(
+                        &repo, run_id, run.revision, format!("quota_account_changed:{reason}"), now,
+                    )?;
+                }
+            }
+        }
+        "grok" | "kiro" | "antigravity" => {
+            use crate::client_accounts::{managed::{self, WorkflowQuotaCheck}, Client};
+            let client = match wait.engine.as_str() {
+                "grok" => Client::Grok,
+                "kiro" => Client::Kiro,
+                _ => Client::Antigravity,
+            };
+            let current_profile = match managed::session_profile(&store, client, &wait.session_id) {
+                Ok(profile) => profile,
+                Err(_) => {
+                    engine::quota_wait_to_needs_input(&repo, run_id, run.revision, "quota_bound_account_missing".into(), now)?;
+                    return Ok(());
+                }
+            };
+            let profile_id = current_profile.as_ref().map(|p| p.id.as_str());
+            if owner.as_ref().is_some_and(|saved| saved["id"].as_str() != profile_id)
+                || wait.account_id.as_deref().is_some_and(|id| Some(id) != profile_id)
+            {
+                engine::quota_wait_to_needs_input(&repo, run_id, run.revision, "quota_account_changed".into(), now)?;
+                return Ok(());
+            }
+            let workspace = run.run_workspace.as_deref()
+                .or(run.definition.workspace.as_deref())
+                .unwrap_or("");
+            match managed::probe_workflow_quota(
+                &store,
+                client,
+                current_profile.as_ref().map(|p| p.id.as_str()),
+                workspace,
+                model,
+                &mut candidates,
+                deadline,
+            ) {
+                WorkflowQuotaCheck::Recovered => {
+                    ensure_execute_branch(&repo, &run, &step)?;
+                    engine::resume_from_quota(&repo, run_id, run.revision, crate::store::now_ms(), None)?;
+                }
+                WorkflowQuotaCheck::SwitchTo { profile, exhausted_id } => {
+                    let _preparation = PREPARATION.lock().map_err(|_| "workflow_preparation_lock")?;
+                    if !still_waiting()? { return Ok(()); }
+                    ensure_execute_branch(&repo, &run, &step)?;
+                    let label = profile.identity.label.clone();
+                    match create_managed_backup_session(app, &run, &step, profile) {
+                        Ok(session_id) => {
+                            engine::resume_with_window(
+                                &repo, run_id, run.revision, crate::store::now_ms(),
+                                Some((session_id.as_str().to_owned(), label, Some(exhausted_id))),
+                                candidates.source_reset_ms,
+                            )?;
+                        }
+                        Err(reason) => schedule_quota_backoff(&repo, run_id, run.revision, reason, now)?,
+                    }
+                }
+                WorkflowQuotaCheck::AllExhausted { reset_at_ms, exhausted_id } => {
+                    schedule_quota_exhausted(&repo, run_id, run.revision, reset_at_ms, exhausted_id, now)?;
+                }
+                WorkflowQuotaCheck::NoManagedAccounts => {
+                    if wait.engine == "antigravity" {
+                        let window = crate::platforms::antigravity_desktop::read_account_quota()
+                            .ok().and_then(|snapshot| wait.antigravity_window(&snapshot, now));
+                        match window {
+                            Some(Some(reset)) => schedule_quota_exhausted(
+                                &repo, run_id, run.revision, Some(reset), None, now,
+                            )?,
+                            Some(None) => {
+                                ensure_execute_branch(&repo, &run, &step)?;
+                                engine::resume_from_quota(&repo, run_id, run.revision, crate::store::now_ms(), None)?;
+                            }
+                            None => schedule_quota_backoff(
+                                &repo, run_id, run.revision, "quota_probe_unavailable".into(), now,
+                            )?,
+                        }
+                        return Ok(());
+                    }
+                    engine::quota_wait_to_needs_input(
+                        &repo, run_id, run.revision, "quota_account_probe_unavailable".into(), now,
+                    )?;
+                }
+                WorkflowQuotaCheck::AccountMissing => {
+                    engine::quota_wait_to_needs_input(
+                        &repo, run_id, run.revision, "quota_bound_account_missing".into(), now,
+                    )?;
+                }
+                WorkflowQuotaCheck::Unavailable { reason } => {
+                    schedule_quota_backoff(&repo, run_id, run.revision, reason, now)?;
+                }
+            }
+        }
+        "claude" => {
+            if let Some(reset_ms) = wait.reset_at_ms {
+                if now >= reset_ms {
+                    ensure_execute_branch(&repo, &run, &step)?;
+                    engine::resume_from_quota(&repo, run_id, run.revision, crate::store::now_ms(), None)?;
+                } else {
+                    schedule_quota_exhausted(&repo, run_id, run.revision, Some(reset_ms), None, now)?;
+                }
+            } else {
+                engine::quota_wait_to_needs_input(
+                    &repo, run_id, run.revision, "quota_reset_time_unavailable".into(), now,
+                )?;
+            }
+        }
+        "cursor" => {
+            match crate::quota::cursor_quota_fresh() {
+                Ok((account_key, parsed)) => {
+                    let original = owner.as_ref().and_then(|v| v["id"].as_str());
+                    if original.or(wait.account_id.as_deref()) != Some(account_key.as_str())
+                        || wait.account_id.as_deref().is_some_and(|bound| bound != account_key)
+                    {
+                        engine::quota_wait_to_needs_input(
+                            &repo, run_id, run.revision, "quota_account_changed".into(), now,
+                        )?;
+                        return Ok(());
+                    }
+                    if parsed.available().is_none() {
+                        schedule_quota_backoff(&repo, run_id, run.revision, "quota_unknown".into(), now)?;
+                    } else if !parsed.is_exhausted() {
+                        ensure_execute_branch(&repo, &run, &step)?;
+                        engine::resume_from_quota(&repo, run_id, run.revision, crate::store::now_ms(), None)?;
+                    } else {
+                        schedule_quota_exhausted(
+                            &repo, run_id, run.revision, parsed.reset_at_ms(), Some(account_key), now,
+                        )?;
+                    }
+                }
+                Err(reason) if reason.contains("登录凭证已失效") => {
+                    engine::quota_wait_to_needs_input(
+                        &repo, run_id, run.revision, format!("quota_account_changed:{reason}"), now,
+                    )?;
+                }
+                Err(reason) => {
+                    schedule_quota_backoff(&repo, run_id, run.revision, reason, now)?;
+                }
+            }
+        }
+        _ => {
+            engine::quota_wait_to_needs_input(
+                &repo, run_id, run.revision, "quota_probe_unsupported".into(), now,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub fn control(
@@ -2332,9 +3085,16 @@ pub fn control(
             text.as_deref().filter(|s| !s.is_empty()).ok_or("repair_target_required")?),
         "pause" => engine::pause(&repo, run_id, revision, now),
         "resume" => engine::resume(&repo, run_id, revision, now),
+        "retry_quota" => engine::retry_quota_now(&repo, run_id, revision, now),
+        "recover_output" => super::antigravity::recover_output(
+            &repo, &app.state::<crate::store::Store>(), run_id, revision,
+        ),
         "stop" | "takeover" => engine::stop(&repo, run_id, revision, now),
         "answer" | "retry" | "answer_review" => {
             let run = repo.run(run_id)?;
+            if action == "retry" && run.status == RunStatus::WaitingQuota {
+                return engine::retry_quota_now(&repo, run_id, revision, now);
+            }
             let answer = if action == "answer_review" {
                 text.filter(|t| !t.trim().is_empty()).ok_or("empty_answer")?
             } else {
@@ -2359,7 +3119,7 @@ pub fn control(
                 let reconciled = repo.events(run_id, revision.saturating_sub(1))?
                     .iter().any(|event| event.revision == revision && event.kind == "reconciled");
                 if reconciled {
-                    if run.definition.limits.remaining_ms(run.timing_started_at(), None, now) == Some(0) {
+                    if run.remaining_ms(None, now) == Some(0) {
                         return Err("run_timeout".into());
                     }
                     retry_revision = retarget(app, run_id, revision, &step.id, step.target.clone(), None)?.revision;
@@ -2511,7 +3271,12 @@ fn reconcile_common_writers(
             _ => WriterCheck::Checking,
         }
     };
-    if reconcile_finished_writers(&repo, &runs, &workers, retries, crate::store::now_ms(), native)? {
+    let should_release = if runs.is_empty() {
+        workers.is_empty()
+    } else {
+        reconcile_finished_writers(&repo, &runs, &workers, retries, crate::store::now_ms(), native)?
+    };
+    if should_release {
         match crate::session_autonomy_runtime::external_release("legacy-workflows", true) {
             Ok(()) => {}
             Err(error) if error == "autonomy_stale_owner" => {}

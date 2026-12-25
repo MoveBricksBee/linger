@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{
-    has_bound_session, read_registry, repository_lock, write_registry, Client, MAX_ACCOUNTS, STALE,
+    append_unbind_note, attach_bound_counts, read_registry, registry_save_error_after_unbind,
+    repository_lock, unbind_bound_sessions_for_remove, write_registry, BoundCounts, Client,
+    MAX_ACCOUNTS, STALE,
 };
 use crate::client_account_commands::AccountChild;
 use crate::platforms::acp_cli;
@@ -178,7 +180,7 @@ fn observe_current(state: &Registry) -> Result<current::Observed<Profile>, Strin
     if state.accounts.iter().any(|p| {
         same_file::is_same_file(p.directory(), profile.directory()).unwrap_or(false)
     }) {
-        return Err(current::DIRECTORY_CHANGED.into());
+        return Ok(current::Observed::Visible { label: profile.label(), message: current::DIRECTORY_CHANGED.into() });
     }
     let canonical = dunce::canonicalize(profile.directory()).map_err(|_| "无法打开 Claude Code 配置目录")?;
     Ok(current::Observed::Candidate {
@@ -246,6 +248,7 @@ pub(super) fn handle<G>(
     request: &Value,
     desktop: bool,
     check: &impl Fn() -> Result<G, String>,
+    is_running: &impl Fn(&str) -> bool,
 ) -> Result<Value, String> {
     let root = store.dir();
     if current::is_action(request) {
@@ -258,10 +261,14 @@ pub(super) fn handle<G>(
     let mut state: Registry = read_registry(root, CLIENT)?;
     let action = request["action"].as_str().ok_or("缺少账号操作")?;
     if action == "list" {
+        let mut view = state.view();
+        attach_bound_counts(&mut view, store, |session| {
+            session.extra.get(SESSION_ACCOUNT).and_then(Value::as_str)
+        });
         let _authorization = check()?;
-        return Ok(state.view());
+        return Ok(view);
     }
-    if action != "select" && !(desktop && matches!(action, "register" | "remove")) {
+    if !matches!(action, "select" | "remove") && !(desktop && action == "register") {
         return Err("Claude Code 当前支持手动切换账号，请在电脑上添加配置".into());
     }
     if request["revision"].as_u64() != Some(state.revision) {
@@ -302,12 +309,18 @@ pub(super) fn handle<G>(
         }
         "remove" => {
             let digest = state.profile(id)?.identity.digest();
-            if state.active_id.as_deref() == Some(id) {
-                return Err("请先选用其他默认账号".into());
+            let was_active = state.active_id.as_deref() == Some(id);
+            if was_active {
+                state.active_id = None;
             }
             state.accounts.retain(|profile| profile.id != id);
             state.ignored_current.insert(digest);
-            state.note = "已移除 Claude Code 账号登记".into();
+            state.note = if was_active {
+                "已移除 Claude Code 默认账号登记，请按需重新选择"
+            } else {
+                "已移除 Claude Code 账号登记"
+            }
+            .into();
         }
         _ => unreachable!(),
     }
@@ -316,20 +329,34 @@ pub(super) fn handle<G>(
     if read_registry::<Registry>(root, CLIENT)?.revision != state.revision {
         return Err(STALE.into());
     }
-    if action == "remove"
-        && has_bound_session(store, |session| {
-            session.extra.get(SESSION_ACCOUNT).and_then(Value::as_str) == Some(id)
-        })
-    {
-        return Err("已有会话绑定此账号，无法移除".into());
-    }
+    let unbound = if action == "remove" {
+        let counts = unbind_bound_sessions_for_remove(
+            store,
+            request,
+            "会话",
+            is_running,
+            |session| session.extra.get(SESSION_ACCOUNT).and_then(Value::as_str) == Some(id),
+            |session| {
+                session.extra.remove(SESSION_ACCOUNT);
+            },
+        )?;
+        append_unbind_note(&mut state.note, counts);
+        counts
+    } else {
+        BoundCounts::default()
+    };
     state.revision = state
         .revision
         .checked_add(1)
         .ok_or("账号列表版本超出上限")?;
-    write_registry(root, CLIENT, &state)?;
+    write_registry(root, CLIENT, &state)
+        .map_err(|error| registry_save_error_after_unbind(unbound, error))?;
     crate::bridge::request_state_push();
-    Ok(state.view())
+    let mut view = state.view();
+    attach_bound_counts(&mut view, store, |session| {
+        session.extra.get(SESSION_ACCOUNT).and_then(Value::as_str)
+    });
+    Ok(view)
 }
 
 #[cfg(test)]
@@ -367,23 +394,70 @@ mod tests {
             })
             .unwrap();
         assert!(store.op_delete_session(archived).unwrap());
-        let remove = |id, desktop| {
+        let remove = |id, revision, desktop| {
             handle(
                 &store,
-                &json!({"action":"remove","id":id,"revision":1}),
+                &json!({"action":"remove","id":id,"revision":revision}),
                 desktop,
                 &|| Ok(()),
+                &|_| false,
             )
         };
-        assert!(remove("active", true).is_err());
-        assert!(remove("history", true).unwrap_err().contains("绑定"));
-        assert!(remove("unused", false).is_err());
-        let view = remove("unused", true).unwrap();
+        assert!(remove("history", 1, true).unwrap_err().contains("绑定"));
+        assert!(handle(
+            &store,
+            &json!({"action":"remove","id":"unused","revision":1,"path":"/tmp/x"}),
+            false,
+            &|| Ok(()),
+            &|_| false,
+        )
+        .is_err());
+        let listed = handle(&store, &json!({"action":"list"}), true, &|| Ok(()), &|_| false).unwrap();
+        let history_row = listed["accounts"].as_array().unwrap().iter().find(|row| row["id"] == "history").unwrap();
+        assert_eq!(history_row["boundSessions"], json!({"live":0,"deleted":1}));
+        let view = remove("unused", 1, false).unwrap();
         assert_eq!(view["revision"], 2);
         assert_eq!(view["activeId"], "active");
         assert_eq!(view["accounts"].as_array().unwrap().len(), 2);
+        let cleared = remove("active", 2, true).unwrap();
+        assert_eq!(cleared["revision"], 3);
+        assert_eq!(cleared["activeId"], Value::Null);
+        assert_eq!(cleared["accounts"].as_array().unwrap().len(), 1);
         assert!(store.op_restore_session_exact(archived).unwrap());
         assert_eq!(session_profile(&store, "history").unwrap().id, "history");
+        store
+            .mutate_sessions(|sessions| {
+                sessions
+                    .sessions
+                    .iter_mut()
+                    .find(|row| row.id == archived)
+                    .unwrap()
+                    .extra
+                    .insert(SESSION_CWD.into(), json!("/tmp/claude-cwd"));
+            })
+            .unwrap();
+        let running = handle(
+            &store,
+            &json!({"action":"remove","id":"history","revision":3,"confirmUnbind":true,"expectedLive":1,"expectedDeleted":0}),
+            true,
+            &|| Ok(()),
+            &|id| id == archived,
+        );
+        assert!(running.unwrap_err().contains("正在执行"));
+        let unbound = handle(
+            &store,
+            &json!({"action":"remove","id":"history","revision":3,"confirmUnbind":true,"expectedLive":1,"expectedDeleted":0}),
+            true,
+            &|| Ok(()),
+            &|_| false,
+        )
+        .unwrap();
+        assert!(unbound["accounts"].as_array().unwrap().is_empty());
+        store.read(|data| {
+            let row = data.sessions.sessions.iter().find(|row| row.id == archived).unwrap();
+            assert!(!row.extra.contains_key(SESSION_ACCOUNT));
+            assert_eq!(row.extra.get(SESSION_CWD), Some(&json!("/tmp/claude-cwd")));
+        });
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -564,4 +638,119 @@ fn cli_output(command: &mut Command) -> Result<(ExitStatus, Vec<u8>), String> {
         return Err(NO_OUTPUT.into());
     }
     Ok((status, output))
+}
+
+fn normalize_reset_ms(value: &Value) -> Option<i64> {
+    let raw = value.as_i64().or_else(|| value.as_str()?.parse().ok()).filter(|n| *n > 0)?;
+    if raw < 10_000_000_000 {
+        raw.checked_mul(1000)
+    } else {
+        Some(raw)
+    }
+}
+
+fn sanitize_reason_token(raw: Option<&str>) -> String {
+    match raw.map(str::trim).filter(|s| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }) {
+        Some(token) => token.to_owned(),
+        None => "rate_limit".into(),
+    }
+}
+
+/// Inspect only the documented ACP `usage_update` vendor metadata from `claude-agent-acp`.
+/// Never match free-form assistant or error prose.
+pub(crate) fn rate_limit_from_update(params: &Value) -> Option<(String, Option<i64>)> {
+    let update = params.get("update")?;
+    if update["sessionUpdate"] != "usage_update" {
+        return None;
+    }
+    let info = update.get("_meta")?.get("_claude/rateLimit")?;
+    if info["status"] != "rejected" {
+        return None;
+    }
+    let reason = sanitize_reason_token(info["rateLimitType"].as_str());
+    let reset_at_ms = info.get("resetsAt").and_then(normalize_reset_ms);
+    Some((reason, reset_at_ms))
+}
+
+/// Only structured JSON-RPC error discriminants are trusted for quota classification.
+pub(crate) fn exhausted_error(error: &Value) -> Option<(String, Option<i64>)> {
+    let data = &error["data"];
+    let matched = error["code"].as_i64() == Some(429)
+        || ["type", "kind", "code"].iter().any(|field| {
+            matches!(
+                data[*field].as_str(),
+                Some(
+                    "rate_limit_error"
+                        | "RateLimitExceeded"
+                        | "UsageLimitExceeded"
+                        | "usage_limit_reached"
+                        | "rate_limit_exceeded"
+                        | "provider_quota"
+                )
+            )
+        });
+    if !matched {
+        return None;
+    }
+    let reason = ["type", "kind", "code"]
+        .iter()
+        .find_map(|field| data[*field].as_str())
+        .map(|s| sanitize_reason_token(Some(s)))
+        .unwrap_or_else(|| "rate_limit_exceeded".into());
+    let reset_at_ms = data
+        .get("resetsAt")
+        .or_else(|| data.get("resetAt"))
+        .and_then(normalize_reset_ms);
+    Some((reason, reset_at_ms))
+}
+
+#[cfg(test)]
+mod quota_signal_tests {
+    use super::*;
+
+    #[test]
+    fn claude_quota_signals_require_structured_fields_and_normalize_reset_time() {
+        let allowed = json!({
+            "update": {
+                "sessionUpdate": "usage_update",
+                "_meta": { "_claude/rateLimit": { "status": "allowed", "resetsAt": 1800000000 } }
+            }
+        });
+        assert_eq!(rate_limit_from_update(&allowed), None);
+        assert_eq!(normalize_reset_ms(&json!("2000000000")), Some(2_000_000_000_000));
+        assert_eq!(normalize_reset_ms(&json!("unknown")), None);
+
+        let rejected = json!({
+            "update": {
+                "sessionUpdate": "usage_update",
+                "_meta": { "_claude/rateLimit": { "status": "rejected", "rateLimitType": "five_hour", "resetsAt": 1800000000 } }
+            }
+        });
+        assert_eq!(
+            rate_limit_from_update(&rejected),
+            Some(("five_hour".into(), Some(1_800_000_000_000)))
+        );
+
+        let prose_only = json!({ "code": -32603, "message": "429 rate limit exceeded resetsAt 1800000000" });
+        assert_eq!(exhausted_error(&prose_only), None);
+
+        let structured = json!({
+            "code": -32003,
+            "message": "limit",
+            "data": { "type": "rate_limit_error", "resetsAt": 1800001234000_i64 }
+        });
+        assert_eq!(
+            exhausted_error(&structured),
+            Some(("rate_limit_error".into(), Some(1_800_001_234_000)))
+        );
+        assert_eq!(
+            exhausted_error(&json!({ "code": 429, "message": "too many requests" })),
+            Some(("rate_limit_exceeded".into(), None))
+        );
+    }
 }

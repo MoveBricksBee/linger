@@ -917,7 +917,23 @@
     if (matchesThread(selectedRow(), requested) && typeof window.__lingerChatgpt?.steps === "function") {
       try { steps = await window.__lingerChatgpt.steps(); } catch (_) {}
     }
-    return { matched: true, assistantText, userItemId: currentUserId, assistantItemId: lastItemId,
+    // Only trust the failed native turn that contains this exact new user item.
+    // Many desktop versions expose no typed error. Never infer one from DOM text.
+    let quotaFailure = null;
+    if (!stop && currentUserId && !assistantText) {
+      for (const props of ancestors(user)) {
+        const native = props?.turn;
+        if (native?.status !== 'failed' || !Array.isArray(native.items)) continue;
+        if (!native.items.some(item => ['user-message', 'UserMessage', 'userMessage'].includes(item?.type)
+          && sourceItemId(item) === currentUserId)) continue;
+        const code = native.error?.codexErrorInfo;
+        if (code === 'usageLimitExceeded' || code === 'UsageLimitExceeded') {
+          quotaFailure = { codexErrorInfo:code, userItemId:currentUserId };
+        }
+        break;
+      }
+    }
+    return { matched: true, assistantText, quotaFailure, userItemId: currentUserId, assistantItemId: lastItemId,
       stop, steps, threadId: requested, threadState,
       reconnecting: /Reconnecting|waiting for network|正在重连/i.test(statusText),
       stopped: /后(?:停止|暂停)了|^(?:已暂停|已中断)(?:[\s。.!]|$)|^(?:Stopped|Paused|Interrupted)(?:\b|$)/im.test(statusText) };

@@ -25,6 +25,7 @@ pub(super) fn workflow_capabilities() -> Value {
         "schemaVersion": super::SCHEMA_VERSION,
         "projectBranchExecution": true,
         "startReceipts": true,
+        "recoverAntigravityOutput": true,
         "optionalTimeouts": true,
         "manualReviewSubmission": true,
         "chatRepairReview": true,
@@ -346,12 +347,51 @@ fn mobile_template_action(repo: &Repository, action: &str, body: &Value) -> Resu
     }
 }
 
+fn mobile_run_read(repo: &Repository, id: &str, body: &Value) -> Result<Value> {
+    let mut run = repo.run(id)?;
+    match body["view"].as_str() {
+        Some("detail") => {
+            // A poll needs the controls and results. The diff and event log
+            // can be several MiB and have their own disclosures on the phone.
+            let deferred = !run.code_diff.is_empty() && run.code_snapshot_id.is_some();
+            if deferred {
+                run.code_diff.clear();
+            }
+            let mut detail = json!({"run": repo.run_view(run)?});
+            if deferred {
+                detail["run"]["codeDiffDeferred"] = json!(true);
+            }
+            Ok(detail)
+        }
+        Some("code-diff") => {
+            let snapshot = body["snapshotId"].as_str().ok_or("review_snapshot_missing")?;
+            if run.code_snapshot_id.as_deref() != Some(snapshot)
+                || run.verification["snapshotId"].as_str().is_some_and(|id| id != snapshot)
+            {
+                return Err("workflow_snapshot_changed".into());
+            }
+            Ok(json!({"runId": id, "snapshotId": snapshot, "codeDiff": run.code_diff}))
+        }
+        // Older clients use get for both the run and paginated events.
+        _ => Ok(json!({
+            "run": repo.run_view(run)?,
+            "events": repo.events(id, body["afterSeq"].as_u64().unwrap_or(0))?,
+        })),
+    }
+}
+
 pub fn mobile(app: &tauri::AppHandle, method: &str, body: &Value) -> Result<Value> {
     let repo = app.state::<Repository>();
     match method {
         "GET" if body["view"] == "project-groups" => Ok(workflow_project_groups(
             app.state(), body["workspace"].as_str().map(str::to_owned),
         )),
+        "GET" if body["view"] == "summary" => Ok(
+            json!({"runs":repo.run_list_views()?,"templates":repo.definitions()?,"catalog":workflow_catalog_for(&app.state::<crate::store::Store>())}),
+        ),
+        "GET" if body["view"] == "runs-summary" => Ok(
+            json!({"runs":repo.run_list_views()?}),
+        ),
         "GET" => Ok(
             json!({"runs":repo.run_views()?,"templates":repo.definitions()?,"catalog":workflow_catalog_for(&app.state::<crate::store::Store>())}),
         ),
@@ -415,9 +455,7 @@ pub fn mobile(app: &tauri::AppHandle, method: &str, body: &Value) -> Result<Valu
                     .map_err(|e| e.to_string());
             }
             if action == "get" {
-                return Ok(
-                    json!({"run":repo.run_view(repo.run(id)?)?,"events":repo.events(id,body["afterSeq"].as_u64().unwrap_or(0))?}),
-                );
+                return mobile_run_read(&repo, id, body);
             }
             if action == "export" {
                 return export_run(&repo, id);
@@ -513,6 +551,12 @@ pub fn preview(
         repair_receipts: Default::default(),
         review_followup_closed: false,
         reworks: BTreeMap::new(),
+        quota_wait: None,
+        total_quota_wait_ms: 0,
+        step_quota_elapsed_ms: 0,
+        quota_auto_resumes: 0,
+        quota_exhausted_accounts: Vec::new(),
+        quota_account_resets: Default::default(),
         reason: None,
         created_at: 0,
         updated_at: 0,
@@ -702,6 +746,48 @@ mod tests {
         assert_eq!(archive["unlinkedCodeEvidence"]["codeDiff"], "+attempt B");
         assert_eq!(archive["unlinkedCodeEvidence"]["verification"]["snapshotId"], "failed-b");
         assert_eq!(repo.run(&legacy.id).unwrap().code_diff, "+attempt B");
+        assert!(mobile_run_read(&repo, &legacy.id, &json!({
+            "view":"code-diff","snapshotId":"accepted-a"
+        })).is_err());
+    }
+
+    #[test]
+    fn mobile_detail_defers_diff_and_events_without_changing_export_or_legacy_get() {
+        let repo = Repository::memory();
+        let mut definition = default_template();
+        definition.steps.truncate(1);
+        let running = super::super::engine::start(
+            &repo, definition, "detail fixture".into(), None,
+            BTreeMap::from([("plan".into(), "chatgpt-detail".into())]),
+            None, None, 1,
+        ).unwrap();
+        let detail = json!({"view":"detail"});
+        let initial = mobile_run_read(&repo, &running.id, &detail).unwrap();
+        assert!(initial["run"].get("codeDiffDeferred").is_none());
+        let run = repo.update(&running.id, running.revision, "detail_fixture", 2, |run| {
+            run.code_snapshot_id = Some("snapshot-a".into());
+            run.code_diff = "+new line\n".repeat(50_000);
+            run.verification = json!({"snapshotId":"snapshot-a","status":"passed"});
+            Ok(true)
+        }).unwrap();
+        let compact = mobile_run_read(&repo, &run.id, &detail).unwrap();
+        assert!(serde_json::to_vec(&compact).unwrap().len() < 10_000);
+        assert!(compact.get("events").is_none());
+        assert_eq!(compact["run"]["codeDiffDeferred"], true);
+        assert_eq!(compact["run"]["verification"]["status"], "passed");
+        let diff = mobile_run_read(&repo, &run.id, &json!({
+            "view":"code-diff","snapshotId":"snapshot-a"
+        })).unwrap();
+        assert_eq!(diff["codeDiff"], run.code_diff);
+        assert_eq!(diff["runId"], run.id);
+        assert_eq!(diff["snapshotId"], "snapshot-a");
+        assert_eq!(mobile_run_read(&repo, &run.id, &json!({
+            "view":"code-diff","snapshotId":"snapshot-b"
+        })).unwrap_err(), "workflow_snapshot_changed");
+        let legacy = mobile_run_read(&repo, &run.id, &json!({"afterSeq":1})).unwrap();
+        assert_eq!(legacy["run"]["codeDiff"], run.code_diff);
+        assert_eq!(legacy["events"].as_array().unwrap().len(), 1);
+        assert_eq!(export_run(&repo, &run.id).unwrap()["run"]["codeDiff"], run.code_diff);
     }
 
     #[test]
@@ -733,5 +819,156 @@ mod tests {
         assert_eq!(value["run"]["id"], run.id);
         assert_eq!(events.len() as u64, run.revision);
         assert_eq!(events.last().unwrap()["seq"], run.revision);
+    }
+
+    #[test]
+    fn run_list_summary_omits_heavy_fields_and_preserves_polling_state() {
+        let repo = Repository::memory();
+        let mut def_a = default_template();
+        def_a.workspace = Some("/tmp/workspace".into());
+        def_a.steps.truncate(2);
+        let run_a = super::super::engine::start(
+            &repo,
+            def_a,
+            "修复工作流加载\n\n".to_owned() + &"详细背景".repeat(200),
+            None,
+            BTreeMap::from([
+                ("plan".into(), "chatgpt-a".into()),
+                ("execute".into(), "grok-a".into()),
+            ]),
+            Some("/tmp/workspace".into()),
+            None,
+            1,
+        )
+        .unwrap();
+        let long_reason = "reason_".to_owned() + &"x".repeat(600);
+        let run_a = repo
+            .update(&run_a.id, run_a.revision, "summary_fixture", 2, |r| {
+                r.code_diff = "+diff\n".repeat(20_000);
+                r.verification = json!({"status":"passed","log":"very long log"});
+                r.definition_history = vec![r.definition.clone()];
+                r.current_step = 1;
+                r.status = RunStatus::Stopped;
+                r.review_followup_closed = true;
+                r.reason = Some(long_reason.clone());
+                let make_attempt = |id: &str, step_index: usize| StepAttempt {
+                    dispatch_id: id.into(),
+                    step_index,
+                    ordinal: 1,
+                    session_id: if step_index == 0 { "chatgpt-a" } else { "grok-a" }.into(),
+                    turn_id: Some(id.into()),
+                    status: AttemptStatus::Failed,
+                    outbox: OutboxStatus::Accepted,
+                    prompt: "P".repeat(20_000),
+                    prompt_hash: "h".into(),
+                    input_artifacts: vec![],
+                    artifact_id: None,
+                    started_at: Some(2),
+                    not_before: 0,
+                    busy_since: None,
+                    busy_count: 0,
+                    format_corrections: 0,
+                    correction_snapshot_id: None,
+                    repair_source_tree: None,
+                    antigravity_delivery_id: None,
+                    review_evidence: None,
+                    auto_review_resume: false,
+                };
+                r.attempts = vec![
+                    make_attempt("a-0", 0),
+                    make_attempt("a-1", 1),
+                    make_attempt("a-2", 0),
+                ];
+                r.artifacts = vec![Artifact {
+                    id: "art-a".into(),
+                    step_id: "plan".into(),
+                    dispatch_id: "a-0".into(),
+                    body: "A".repeat(10_000),
+                    sha256: "sha".into(),
+                    code_snapshot_id: None,
+                }];
+                Ok(true)
+            })
+            .unwrap();
+        repo.put_meta(&format!("writers-attested:{}", run_a.id), &json!(true))
+            .unwrap();
+
+        let mut def_b = antigravity_text_template();
+        def_b.workspace = Some("/tmp/workspace".into());
+        def_b.steps.truncate(1);
+        let run_b = super::super::engine::start(
+            &repo,
+            def_b,
+            "短需求".into(),
+            Some("自定义标题".into()),
+            BTreeMap::from([("plan".into(), "antigravity-b".into())]),
+            None,
+            None,
+            3,
+        )
+        .unwrap();
+        let run_b = repo
+            .update(&run_b.id, run_b.revision, "summary_fixture_b", 4, |r| {
+                r.status = RunStatus::NeedsInput;
+                r.reason = Some("client_turn_failed:antigravity_visible_output_truncated".into());
+                r.attempts = vec![StepAttempt {
+                    dispatch_id: "b-0".into(),
+                    step_index: 0,
+                    ordinal: 1,
+                    session_id: "antigravity-b".into(),
+                    turn_id: Some("b-0".into()),
+                    status: AttemptStatus::Failed,
+                    outbox: OutboxStatus::Accepted,
+                    prompt: "B".repeat(5_000),
+                    prompt_hash: "hb".into(),
+                    input_artifacts: vec![],
+                    artifact_id: None,
+                    started_at: Some(4),
+                    not_before: 0,
+                    busy_since: None,
+                    busy_count: 0,
+                    format_corrections: 0,
+                    correction_snapshot_id: None,
+                    repair_source_tree: None,
+                    antigravity_delivery_id: None,
+                    review_evidence: None,
+                    auto_review_resume: false,
+                }];
+                Ok(true)
+            })
+            .unwrap();
+
+        let full_bytes = serde_json::to_vec(&repo.run_views().unwrap()).unwrap().len();
+        let summaries = serde_json::to_value(repo.run_list_views().unwrap()).unwrap();
+        let summary_bytes = serde_json::to_vec(&summaries).unwrap().len();
+        assert!(full_bytes > 100_000);
+        assert!(summary_bytes < 5_000, "summary payload was {summary_bytes} bytes");
+
+        let rows = summaries.as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let b = &rows[0];
+        let a = &rows[1];
+        assert_eq!(b["id"], run_b.id);
+        assert_eq!(b["summary"], true);
+        assert!(b.get("writerCheck").is_none());
+        assert_eq!(b["taskTitle"], "自定义标题");
+        assert_eq!(b["attempts"].as_array().unwrap().len(), 1);
+        assert_eq!(b["attempts"][0]["dispatchId"], "b-0");
+
+        assert_eq!(a["id"], run_a.id);
+        assert_eq!(a["summary"], true);
+        assert_eq!(a["writerCheck"], "confirmed");
+        assert_eq!(a["taskTitle"], "修复工作流加载");
+        assert_eq!(a["reviewFollowupClosed"], true);
+        assert_eq!(a["reason"], long_reason);
+        assert_eq!(a["requirement"].as_str().unwrap().chars().count(), 500);
+        for heavy in ["codeDiff", "artifacts", "verification", "definitionHistory"] {
+            assert!(a.get(heavy).is_none(), "unexpected heavy field {heavy}");
+        }
+        let a_attempts = a["attempts"].as_array().unwrap();
+        assert_eq!(a_attempts.len(), 2);
+        assert_eq!(a_attempts[0]["dispatchId"], "a-1");
+        assert_eq!(a_attempts[1]["dispatchId"], "a-2");
+        assert!(a_attempts[0].get("prompt").is_none());
     }
 }

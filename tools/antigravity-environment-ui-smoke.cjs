@@ -22,6 +22,15 @@ const scenarioCode = `
 const scenario = sessionStorage.getItem('antigravity-env-scenario') || 'restart-needed';
 if (scenario === 'cursor-isolation') {
   localStorage.setItem('linger:client-engine', 'cursor');
+} else if (scenario.startsWith('provider-')) {
+  const engine = scenario.slice('provider-'.length);
+  localStorage.setItem('linger:client-engine', engine);
+  window.__responses.get_state.sessions = [{id:engine+'-fixture',platform:engine,workspace:'/tmp/provider-fixture',title:'Provider fixture',messages:[]}];
+  window.__responses.get_state.activeSessionId = engine+'-fixture';
+  window.__responses.linger_account_quota = {
+    error:'Cursor quota fixture',grokError:'Grok quota fixture',botError:'Grok Bot quota fixture',
+    kiro:{error:'Kiro quota fixture'},antigravity:{ok:true,updatedAt:Date.now(),usedPercent:20}
+  };
 } else {
   localStorage.setItem('linger:client-engine', 'antigravity');
   window.__responses.get_state.sessions = [{ id:'antigravity-fixture', platform:'antigravity', workspace:'/tmp/antigravity-fixture', title:'Antigravity fixture', messages:[] }];
@@ -32,6 +41,9 @@ if (scenario === 'cold-start') {
 }
 const baseInvoke = window.__TAURI_INTERNALS__.invoke;
 window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+  if (cmd === 'linger_antigravity_quota_refresh' && window.__quotaDelay) {
+    await new Promise(resolve => setTimeout(resolve, window.__quotaDelay));
+  }
   if (cmd === 'linger_antigravity_environment_repair') {
     window.__responses.linger_antigravity_environment_status = window.__responses.linger_antigravity_environment_repair;
   }
@@ -117,8 +129,13 @@ function browserExecutable() {
     await page.waitForSelector(quotaRow, { visible: true });
     assert.match(await page.$eval(quotaRow, el => el.title), /未登录/);
     const repairsBefore = await page.evaluate(() => window.__calls.filter(([cmd]) => cmd === 'linger_antigravity_environment_repair').length);
-    await page.click(quotaRow);
+    assert.equal(await page.$eval(quotaRow, el => !!el.closest('[data-tauri-no-drag-region]')), true);
+    await page.evaluate(() => { window.__quotaDelay = 500; });
+    await page.click(quotaRow + ' .linger-env-status__fix');
+    await page.waitForSelector(quotaRow + '[aria-busy="true"]');
+    assert.match(await page.$eval(quotaRow, el => el.textContent), /正在修复额度/);
     await page.waitForFunction(() => !document.querySelector('.linger-env-status'));
+    await page.evaluate(() => { window.__quotaDelay = 0; });
     await page.waitForFunction(() => document.querySelector('.linger-quota__summary')?.textContent === '剩余 85%');
     assert.equal(await page.evaluate(() => window.__calls.filter(([cmd]) => cmd === 'linger_antigravity_environment_repair').length), repairsBefore, 'quota recovery must not restart when connected');
 
@@ -140,6 +157,18 @@ function browserExecutable() {
     assert.equal(await page.$(quotaRow), null);
     assert.equal(await page.evaluate(() => window.__calls.filter(([cmd]) => cmd.startsWith('linger_antigravity_environment_')).length), 0, 'cursor mode never probes Antigravity environment');
 
+    for (const [engine,label] of [['cursor','Cursor'],['grok','Grok CLI'],['grok-bot','Grok Bot'],['kiro','Kiro CLI']]) {
+      await page.evaluate(engine => sessionStorage.setItem('antigravity-env-scenario','provider-'+engine),engine);
+      await page.reload({waitUntil:'networkidle2'});
+      await page.waitForSelector('.linger-env-status');
+      await page.hover('.linger-env-status');
+      const issue='[data-environment-id="provider-quota"]';
+      await page.waitForSelector(issue,{visible:true});
+      assert.match(await page.$eval(issue,el=>el.textContent),new RegExp(label+' 额度'));
+      assert.equal(await page.$(issue+' .linger-env-status__fix'),null,'unsupported quota repair is not a fake button');
+      assert.equal(await page.$(quotaRow),null);
+      assert.ok(await page.$eval(issue,el=>!!el.closest('.linger-ui-titlebar')));
+    }
     assert.deepEqual(errors, []);
     console.log('Antigravity environment UI: unified error badge, clean quota popover, native restart confirm/cancel, non-connection quota repair, silent cold-start and client isolation passed');
   } finally {

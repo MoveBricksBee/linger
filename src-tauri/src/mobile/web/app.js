@@ -983,7 +983,7 @@ function lingerMobileClientOpenTarget(sessions, engine, history, unread, statuse
 }
 // Fallback for older paired hosts that do not send sessionClients.
 const LINGER_MOBILE_CLIENT_VENDORS = [
-  { vendor: 'cursor', label: 'Cursor', items: [{ value: 'cursor', label: 'Cursor', kind: '桌面端' }] },
+  { vendor: 'cursor', label: 'Grok Build', items: [{ value: 'cursor', label: 'Grok Build', kind: '桌面端' }] },
   { vendor: 'xai', label: 'xAI', items: [
     { value: 'grok', label: 'Grok', kind: 'CLI' },
     { value: 'grok-bot', label: 'Grok Bot', kind: '桌面端' },
@@ -2146,9 +2146,9 @@ function lingerMobileLoadWorkflows() {
   if (lingerMobileWorkflowAssets) return lingerMobileWorkflowAssets;
   const style = document.createElement('link');
   style.rel = 'stylesheet';
-  style.href = '/workflows.css?v=select-ui-20261214';
+  style.href = '/workflows.css?v=workflow-draft-20261220';
   const script = window.lingerWorkflows ? null : document.createElement('script');
-  if (script) script.src = '/workflows.js?v=select-ui-20261214';
+  if (script) script.src = '/workflows.js?v=workflow-review-mcp-20261221';
   const assets = script ? [style, script] : [style];
   lingerMobileWorkflowAssets = Promise.all(assets.map(asset => new Promise((resolve, reject) => {
     asset.addEventListener('load', resolve, { once: true });
@@ -2189,6 +2189,7 @@ function lingerMobileInitCreateModes(document = globalThis.document, window = gl
     drag = null;
     window.clearTimeout(dismissTimer);
     dismissTimer = null;
+    panel.inert = false;
     sheet.classList.remove('is-dragging', 'is-dismissing', 'is-gestured');
     sheet.style.removeProperty('--create-mode-offset');
   }
@@ -2200,6 +2201,9 @@ function lingerMobileInitCreateModes(document = globalThis.document, window = gl
   function dismissPanel() {
     if (sheet.hidden || closing || dismissTimer !== null) return;
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) { close(); return; }
+    // Cancel navigation immediately, including a pending workflow module load.
+    workflowIntent += 1;
+    panel.inert = true;
     sheet.classList.add('is-dismissing', 'is-gestured');
     paintDrag(panel.offsetHeight + 16);
     dismissTimer = window.setTimeout(() => close(), 180);
@@ -2261,7 +2265,7 @@ function lingerMobileInitCreateModes(document = globalThis.document, window = gl
   panel.addEventListener('touchcancel', endDrag, { passive: false });
   sheet.addEventListener('click', event => {
     // A swipe starting on an option must never launch it on finger release.
-    if (event.detail && performance.now() < suppressClickUntil) {
+    if (dismissTimer !== null || (event.detail && performance.now() < suppressClickUntil)) {
       event.preventDefault();
       event.stopImmediatePropagation();
     }
@@ -2360,6 +2364,11 @@ function lingerMobileInitCreateModes(document = globalThis.document, window = gl
   document.getElementById('create-mode-cancel').addEventListener('click', dismissPanel);
   document.getElementById('create-mode-backdrop').addEventListener('click', dismissPanel);
   sheet.addEventListener('keydown', event => {
+    if (dismissTimer !== null) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
@@ -2921,6 +2930,9 @@ window.lingerStartMobile = async function (context) {
   // but must never be reused after an account, pairing or workspace change.
   api.workflowReceiptScope = () => !context.stopped && !context.frozen && context.scope
     ? JSON.stringify([context.scope, context.identityEpoch, context.metadata?.generation]) : null;
+  // Editor drafts survive reconnects and host restarts while staying isolated per account and workspace.
+  api.workflowDraftScope = () => !context.stopped && !context.frozen && context.scope
+    ? context.scope : null;
   window.lingerMobileApi = api;
   const chatgptLifecycleUi = window.lingerChatgptLifecycle;
   const requestChatgptLifecycle = args => api('/api/chatgpt/lifecycle', args, { background: true });
@@ -2950,11 +2962,14 @@ window.lingerStartMobile = async function (context) {
   const taskResumeControl = window.lingerChatgptResume?.create({
     getContext: taskResumeContext,
     request: args => api('/api/chatgpt/resume', args, { background: true }),
+    recoveryRequest: args => api('/api/chatgpt/task-recovery', args, { background: true }),
+    onNavigateSession: id => { if (id && view !== id) openSession(id, sessionTitleOf(id)); },
   });
   function taskResumeContext() {
     const session = sessionForView();
     const live = view && lingerMobileComposerLiveOf(frame, view);
     return { session, status: frame?.waitSnapshot?.sessionRuntimeStatuses?.[view]?.status,
+      chatgptActiveAccount: frame?.chatgptActiveAccount || null,
       blocked: lifecycleBlocked() || sendingInView() || !view || !!live?.pendingDecision || live?.decisionCount > 0 || outboxItems().length > 0
         || modelSavingInView() };
   }
@@ -3050,6 +3065,7 @@ window.lingerStartMobile = async function (context) {
     if (row.stage === 'queued') return '发送中 · 等待会话空闲';
     if (row.stage === 'failed') {
       if (!row.terminal) return '发送状态待确认 · 未收到桌面回执';
+      if (connectionFailed && row.repairMessage) return row.repairMessage;
       if (connectionFailed) return '电脑端 ChatGPT 暂时无法连接，消息已保留';
       return '发送失败 · ' + row.reason;
     }
@@ -3072,7 +3088,7 @@ window.lingerStartMobile = async function (context) {
     const summary = document.createElement('summary');
     summary.textContent = '查看修复方法';
     const steps = document.createElement('p');
-    steps.textContent = '在电脑端 Linger 打开这条会话，点「需处理 → ChatGPT 连接」。如需重启，先保存电脑草稿，等正在运行的任务结束，再点「重启并修复」。连接恢复后回来重试。';
+    steps.textContent = '点「修复连接」，按提示操作。恢复后点「重试发送」。也可以在电脑端 Linger 打开这条会话，点「需处理 → ChatGPT 连接」。如需重启，先保存电脑草稿，等正在运行的任务结束，再点「重启并修复」。连接恢复后回来重试。';
     const diagnostics = document.createElement('details');
     const diagnosticsSummary = document.createElement('summary');
     diagnosticsSummary.textContent = '诊断详情';
@@ -3095,6 +3111,13 @@ window.lingerStartMobile = async function (context) {
       controls = document.createElement('div');
       controls.className = 'msg-delivery-actions';
       controls.dataset.variant = variant;
+      if (connectionFailed) {
+        const repair = document.createElement('button');
+        repair.type = 'button';
+        repair.className = 'msg-delivery-action';
+        repair.dataset.replyAction = 'repair';
+        controls.append(repair);
+      }
       if (action) {
         const button = document.createElement('button');
         button.type = 'button';
@@ -3106,13 +3129,17 @@ window.lingerStartMobile = async function (context) {
       label.after(controls);
     }
     if (connectionFailed) {
+      const repair = controls.querySelector('[data-reply-action="repair"]');
+      repair.textContent = row.repairing ? '修复中…' : '修复连接';
+      repair.disabled = !!(row.repairing || row.retrying);
+      repair.setAttribute('aria-busy', String(!!row.repairing));
       const detail = controls.querySelector('.msg-delivery-diagnostic');
       if (detail.textContent !== row.reason) detail.textContent = row.reason;
     }
-    const button = controls.querySelector('.msg-delivery-action');
+    const button = action && controls.querySelector('[data-reply-action="' + action + '"]');
     if (!button) return;
     const retry = action === 'retry';
-    const busy = retry ? !!row.retrying : !!row.manualCheck;
+    const busy = retry ? !!(row.retrying || row.repairing) : !!row.manualCheck;
     const text = retry ? (busy ? '正在重试…' : '重试发送') : (busy ? '正在核对…' : '核对发送状态');
     if (button.textContent !== text) button.textContent = text;
     button.disabled = busy || retry && sendBlockedInView();
@@ -3933,6 +3960,11 @@ window.lingerStartMobile = async function (context) {
   let grokBotAgents = [];
   let grokBotAgentsNote = '';
   let grokBotStatus = null;
+  let bridgeRepair = null;
+  let bridgeRepairError = '';
+  let antigravityQuotaRepair = null;
+  let antigravityQuotaRepairError = '';
+  let environmentIssuesOpen = false;
   let composeAgentId = '';
   let pendingComposeAgentId = '';
   let composeGrokCwd = '';
@@ -3957,6 +3989,13 @@ window.lingerStartMobile = async function (context) {
     finishStatusSwipe(true);
     clearStatusListMotion();
     clientEngine = mode;
+    setEnvironmentIssuesOpen(false);
+    if (mode !== 'antigravity') {
+      antigravityQuotaRepairError = '';
+      if ($('bridge-repair-dialog')?.open && $('bridge-repair-dialog').dataset.purpose === 'quota') {
+        $('bridge-repair-dialog').close('cancel');
+      }
+    }
     pendingComposeAgentId = '';
     pendingComposeGrokCwd = '';
     pendingComposeCursorWorkspace = '';
@@ -5652,6 +5691,7 @@ window.lingerStartMobile = async function (context) {
   function confirmGroupDelete(name, count, groupKey) {
     const dialog = $('group-delete-dialog');
     if (dialog.open) return Promise.resolve(false);
+    dialog.dataset.client = client;
     const returnEngine = clientEngine, returnFocus = document.activeElement;
     setRowSwipeOpen(null);
     $('group-delete-title').textContent = count ? '删除分组？' : '删除空分组？';
@@ -6366,6 +6406,27 @@ window.lingerStartMobile = async function (context) {
 
   let listNavigationContext = '';
   let listNavigationVersion = 0;
+  // SSE and the initial state read can arrive between locating a row and
+  // tapping it. Keep equivalent session controls connected, including their
+  // focus and swipe handlers. Group actions capture the current membership
+  // and must be refreshed even when their labels happen to be identical.
+  function updateSessionRows(list, nodes) {
+    const byId = new Map(nodes.filter(node => node.classList.contains('swipe-wrap'))
+      .map(row => [row.dataset.sessionId, row]));
+    const retained = new Map();
+    for (const current of [...list.children]) {
+      const replacement = byId.get(current.dataset.sessionId);
+      if (replacement?.isEqualNode(current)) retained.set(replacement, current);
+      else current.remove();
+    }
+    let cursor = list.firstElementChild;
+    for (const fresh of nodes) {
+      const node = retained.get(fresh) || fresh;
+      if (cursor === node) cursor = cursor.nextElementSibling;
+      else list.insertBefore(node, cursor);
+    }
+  }
+
   function renderList(opts) {
     if (statusListMotion) {
       const context = statusListMotionContext();
@@ -6487,7 +6548,11 @@ window.lingerStartMobile = async function (context) {
     const focusedRun = focusedControl?.closest('[data-workflow-run]')?.dataset.workflowRun;
     const focusedGroupControl = focusedGroup && ['group-toggle', 'group-check', 'group-add', 'group-del']
       .find(name => focusedControl.classList.contains(name));
-    listEl.replaceChildren(...motionNodes);
+    if (moving || opts?.groupMotion || statusDirection || !listEl.childElementCount) {
+      listEl.replaceChildren(...motionNodes);
+    } else {
+      updateSessionRows(listEl, motionNodes);
+    }
     if (focusedSession && !$('list-screen').hidden) {
       const id = CSS.escape(focusedSession);
       const row = listEl.querySelector('.swipe-wrap[data-session-id="' + id + '"]:not([data-group-leaving="true"])');
@@ -6584,15 +6649,81 @@ window.lingerStartMobile = async function (context) {
   window.lingerAutonomousContext = () => ({ sessionId: view || '', workspace: sessionForView()?.workspace || '', title:sessionForView()?.title||$('chat-title')?.textContent||'' });
   window.lingerAutonomousRequest = request => api('/api/dev-teams', { action: 'autonomous', request }, { background: request.action === 'getAutonomousGoals' });
   window.lingerSessionAutonomyRequest = request => api('/api/session-autonomy',request,{ background: request.action === 'status' });
+  let automaticExecutionSession = '';
   window.lingerSessionAutonomyPhoneBinding = {scope:context.scope,signal:context.life.signal,storage:context.localStorage,
-    request:window.lingerSessionAutonomyRequest,context:window.lingerAutonomousContext,loadHistory:id=>id===view?requestViewFrame(id):undefined};
+    onExecutionChange(sessionId, active) {
+      const next = active && sessionId === view ? sessionId : '';
+      if (next === automaticExecutionSession) return;
+      automaticExecutionSession = next;
+      if (view) renderWaitBar();
+    },
+    repairChatgptConnection, request:window.lingerSessionAutonomyRequest,context:window.lingerAutonomousContext,loadHistory:id=>id===view?requestViewFrame(id):undefined};
   window.lingerSessionAutonomy?.bindPhone(window.lingerSessionAutonomyPhoneBinding);
+  // A chat can have a sheet and a nested picker. The DOM closes immediately
+  // on an explicit dismissal, while history.go() settles on a later popstate.
+  const chatPanels = [];
+  let returningFromPanel = false;
+  let afterPanelClose = null;
+  function syncPanelHistory() {
+    if (returningFromPanel || !view || history.state?.view !== view || context.life.signal.aborted) return;
+    const depth = history.state.chatPanelDepth || 0;
+    if (depth > chatPanels.length) {
+      returningFromPanel = true;
+      history.go(chatPanels.length - depth);
+      return;
+    }
+    for (let i = depth; i < chatPanels.length; i++) {
+      history.pushState({ ...history.state, chatPanelDepth: i + 1 }, '', location.href);
+    }
+  }
+  function showChatPanel(id, dismiss) {
+    if (chatPanels.some(panel => panel.id === id)) return;
+    chatPanels.push({ id, dismiss });
+    syncPanelHistory();
+  }
+  function hideChatPanel(id) {
+    const index = chatPanels.findIndex(panel => panel.id === id);
+    if (index < 0) return;
+    chatPanels.splice(index);
+    syncPanelHistory();
+  }
+  function closePanelsForNavigation(next) {
+    if (!chatPanels.length && !returningFromPanel) return false;
+    while (chatPanels.length) chatPanels.pop().dismiss();
+    syncPanelHistory();
+    if (returningFromPanel) afterPanelClose = next;
+    else next();
+    return true;
+  }
+  function handlePanelHistory(state) {
+    const sameChat = view && state?.view === view;
+    if (returningFromPanel) {
+      returningFromPanel = false;
+      if (sameChat) {
+        // The user may have reopened a picker or closed its parent meanwhile.
+        syncPanelHistory();
+        if (!returningFromPanel) {
+          const next = afterPanelClose;
+          afterPanelClose = null;
+          next?.();
+        }
+        return true;
+      }
+      afterPanelClose = null;
+    }
+    if (!chatPanels.length) return false;
+    const depth = sameChat ? state.chatPanelDepth || 0 : 0;
+    while (chatPanels.length > depth) chatPanels.pop().dismiss();
+    return sameChat;
+  }
   window.lingerSessionHandoffRequest = request => api('/api/session-handoff', request, { background: request.op === 'status' });
   window.lingerSessionHandoffPhoneBinding = {
     scope: context.scope,
     signal: context.life.signal,
     request: window.lingerSessionHandoffRequest,
     context: window.lingerAutonomousContext,
+    showChatPanel,
+    hideChatPanel,
     openTarget: (id, engine, title) => {
       const normalizedEngine = engine === 'kiro-ide' ? 'kiro' : engine;
       if (normalizedEngine) setClientEngine(normalizedEngine, { animateList: false });
@@ -7763,14 +7894,24 @@ window.lingerStartMobile = async function (context) {
     window.lingerSessionHandoff?.setActiveSession(view || '');
     const line = lingerMobileChatSubtitle(lingerMobileSubtitleSession(sessionForView(), meta));
     const session = Object.assign({}, meta || {}, sessionForView() || {});
-    sub.textContent = [line.text, session.clientForm].filter(Boolean).join(' · ');
+    const boundAccount = lingerMobileSessionIsChatgpt(session) ? String(session.chatgptBoundAccountLabel || '').trim() : '';
+    sub.textContent = [line.text, boundAccount, session.clientForm].filter(Boolean).join(' · ');
     sub.hidden = !sub.textContent;
-    sub.title = [line.title, session.clientForm].filter(Boolean).join(' · ');
+    const activeAccount = session.chatgptActiveAccount || frame?.chatgptActiveAccount || null;
+    const boundId = session.chatgptClientAccountBinding?.id || '';
+    const accountDetail = boundAccount
+      ? (activeAccount?.id && boundId && activeAccount.id !== boundId
+        ? '绑定账号：' + boundAccount + '（当前默认：' + (activeAccount.label || '') + '）'
+        : '绑定账号：' + boundAccount)
+      : '';
+    sub.title = [line.title, accountDetail, session.clientForm].filter(Boolean).join(' · ');
     const badge = $('chat-transport');
     if (badge) {
       badge.hidden = !lingerMobileSessionIsChatgpt(session);
       badge.textContent = lingerMobileChatgptTransport(session) === 'silent' ? '静默后台' : '桌面兼容';
-      badge.title = '此会话的运行通道已固定；更换通道请新建会话';
+      badge.title = boundAccount
+        ? '此会话固定使用 ' + boundAccount + ' 与当前运行通道；更换账号或通道请新建会话'
+        : '此会话的运行通道已固定；更换通道请新建会话';
     }
   }
 
@@ -8064,6 +8205,8 @@ window.lingerStartMobile = async function (context) {
         } else {
           input.placeholder = '发送到 Grok Bot（经电脑端 CDP）…';
         }
+      } else if (view && view === automaticExecutionSession) {
+        input.placeholder = '任务正在进行，发送将暂停自动执行';
       } else if (replying) {
         input.placeholder = 'agent 正在回复，发送后排队等它回来';
       } else {
@@ -8783,6 +8926,8 @@ window.lingerStartMobile = async function (context) {
     $('chat-screen').classList.toggle('has-draft', !!input.value.trim());
     input.style.height = 'auto';
     if (input.value) input.style.height = Math.min(input.scrollHeight, 120) + 'px';
+    // A multiline draft can move the anchor before ResizeObserver runs.
+    placeSessionModelSheet();
   }
 
   function busyAutoOf() {
@@ -9805,8 +9950,28 @@ window.lingerStartMobile = async function (context) {
       ((!front || front.parked) && runtimeStatusOf(sessionId)?.status === 'replying');
   }
 
+  async function repairFailedReply(row) {
+    const active = () => replyDeliveries.get(row.requestId) === row && row.sessionId === view
+      && row.stage === 'failed' && replyConnectionFailed(row) && !row.retrying;
+    if (row.repairing || !active()) return;
+    row.repairing = true;
+    const progress = text => { row.repairMessage = text; repaintReply(row); };
+    progress('正在检查 ChatGPT 连接…');
+    let result = '';
+    try {
+      if (await repairChatgptConnection(row.sessionId, active, progress, '连接恢复后请点「重试发送」，不会自动发送这条消息。')) {
+        result = canRetryFailedReply(row, sessionForView()) ? '连接已恢复，请点「重试发送」' : '连接已恢复，请检查原消息后再发送';
+      }
+    } catch (error) {
+      result = error.message || '暂时无法确认修复结果，请重新检查连接。';
+    } finally {
+      row.repairing = false;
+      progress(result);
+    }
+  }
+
   async function retryFailedReply(row) {
-    if (sendBlockedInView() || row.retrying || !canRetryFailedReply(row, sessionForView())) return;
+    if (sendBlockedInView() || row.repairing || row.retrying || !canRetryFailedReply(row, sessionForView())) return;
     row.retrying = true;
     repaintReply(row);
     try {
@@ -9865,6 +10030,12 @@ window.lingerStartMobile = async function (context) {
     const trimmed = retry ? text : [instruction, review?.body].filter(Boolean).join('\n\n');
     const replyOriginId = retry?.requestId || (sourceDraft?.replyOriginId && sameComposerDraft(sourceDraft, composerSnapshot) ? sourceDraft.replyOriginId : undefined);
     const outgoingSession = sessionForView();
+    if (sessionPlatform(sessionId) === 'antigravity') {
+      const catalog = sessionModelId === sessionId ? sessionModelCache : null;
+      const model = catalog?.effort || catalog?.model || outgoingSession?.preferredModel ||
+        frame?.sessions?.find(row => row.id === sessionId)?.preferredModel;
+      if (!window.lingerConfirmAntigravitySend(frame?.accountQuota?.antigravity, catalog, model)) return false;
+    }
     const expectedLifecycleRevision = lingerMobileSessionIsChatgpt(outgoingSession) ? lifecycleSession()?.chatgptLifecycle?.revision || 0 : undefined;
     const previousUserKey = latestUserKey(outgoingSession?.messages);
     setSending(true);
@@ -10652,6 +10823,7 @@ window.lingerStartMobile = async function (context) {
       if (turn.steps.length || turn === turns.at(-1)) record.rows = new Map(turn.steps.map(step => [step.bubbleId, step]));
       record.steps = Array.from(record.rows.values());
       record.ordinal = turn.ordinal; record.replies = turn.replies; record.interrupted = turn.interrupted;
+      record.automatic = turn.message.autonomyControl === true;
       record.workflowDispatchId = turn.message.workflowDispatchId;
       return record;
     });
@@ -10764,7 +10936,8 @@ window.lingerStartMobile = async function (context) {
       const failed = steps.some(step => step.status === 'error');
       const stopped = record.stopped || !failed && steps.some(step => step.status === 'cancelled');
       const status = title.querySelector('.turn-live-status');
-      status.textContent = record.interrupted ? '已中断' : stopped ? '已停止' : failed ? '已结束 · 有步骤失败' : '已结束';
+      const ended = record.automatic ? '本轮结束' : '已结束';
+      status.textContent = record.interrupted ? '已中断' : stopped ? '已停止' : failed ? ended + ' · 有步骤失败' : ended;
       setExecutionOutcome(host, record.interrupted ? 'warning' : stopped ? 'cancelled' : failed && record.replies?.length ? 'warning' : failed ? 'error' : 'completed');
       setExecutionSubtitle(host, record, steps);
       title.setAttribute('aria-expanded', String(record.open));
@@ -11080,7 +11253,9 @@ window.lingerStartMobile = async function (context) {
     const running = !completed && pack.active.length > 0;
     const current = pack.active[0];
     const draw = !completed || !collapsed ? steps : pack.focus;
-    const sig = turnLiveSignature(steps, pack, running, turnLiveAll) + '|' + [completed, collapsed, !!stopped, interrupted, awaitingConfirmation].join('|');
+    const automatic = !!record?.automatic;
+    const hasReply = automatic && record.replies.some(message => String(message.body || '').trim());
+    const sig = turnLiveSignature(steps, pack, running, turnLiveAll) + '|' + [completed, collapsed, !!stopped, interrupted, awaitingConfirmation, automatic, hasReply].join('|');
     if (sig === turnLiveSig && !host.hidden) return;
     const animate = turnLiveAnimateNew && !completed && !collapsed;
     turnLiveSig = sig;
@@ -11099,8 +11274,15 @@ window.lingerStartMobile = async function (context) {
             : '正在执行 · ' + (lingerMobileExecutionToolName(current) || current.label || KIND_LABEL[current.kind] || '工具');
     setExecutionSubtitle(host, record, steps);
     if (record) { record.open = !collapsed; record.completed = completed; }
-    setExecutionOutcome(host, interrupted ? 'warning' : stopped ? 'cancelled' : completed ? steps.some(step => step.status === 'error') ? 'error'
-      : steps.some(step => step.status === 'cancelled') ? 'cancelled' : 'completed' : 'active');
+    // A baseline turn can finish normally after reproducing failed checks.
+    let outcome = 'active';
+    if (interrupted) outcome = 'warning';
+    else if (stopped) outcome = 'cancelled';
+    else if (completed) {
+      if (steps.some(step => step.status === 'error')) outcome = hasReply ? 'warning' : 'error';
+      else outcome = steps.some(step => step.status === 'cancelled') ? 'cancelled' : 'completed';
+    }
+    setExecutionOutcome(host, outcome);
     const separator = title.querySelector('.turn-live-separator');
     separator.hidden = !completed;
     separator.textContent = completed ? ' · ' : '';
@@ -11109,7 +11291,7 @@ window.lingerStartMobile = async function (context) {
     count.textContent = completed ? steps.length + ' 步' : '';
     const status = title.querySelector('.turn-live-status');
     status.hidden = !completed || stopped || awaitingConfirmation;
-    status.textContent = status.hidden ? '' : interrupted ? '已中断' : host.dataset.outcome === 'cancelled' ? '已停止' : '已结束';
+    status.textContent = status.hidden ? '' : interrupted ? '已中断' : host.dataset.outcome === 'cancelled' ? '已停止' : automatic ? '本轮结束' : '已结束';
     const prevSteps = host.querySelector('.turn-live-steps');
     const body = prevSteps || document.createElement('div');
     body.id = 'turn-live-body'; body.className = 'turn-live-steps'; body.tabIndex = 0;
@@ -11217,12 +11399,16 @@ window.lingerStartMobile = async function (context) {
   let composeCatalogRequest = 0;
   let composeGrokModels = [];
   let composeGrokModel = '';
+  let composeAntigravityCatalog = null;
   let composeAntigravityEfforts = Object.create(null);
   let composeGrokEffort = '';
   let composeGrokServiceTier = '';
   let composeChatgptTransport = 'desktop';
   let composeChatgptCatalogScope = '';
   let composeChatgptChoiceTouched = false;
+  let composeChatgptPendingChoice = null;
+  let composeChatgptFallbackActive = false;
+  const composeChatgptTransportChoices = new Map();
   let composeGrokModelsReady = false;
   // 当前旋钮取值 {参数id: 取值}；始终是所选模型下的一个合法组合。maxMode 由该组合的 variant 推导。
   let composeParams = {};
@@ -11514,6 +11700,16 @@ window.lingerStartMobile = async function (context) {
   }
 
   /** 共用项目输入页；模式仅 Grok 使用，桌面引擎也提供模型选择。 */
+  function saveComposeChatgptTransportOnly() {
+    const key = composeEngine === 'grok' ? LAST_GROK_COMPOSE_KEY : LAST_GROK_COMPOSE_KEY + ':' + composeEngine;
+    try {
+      const saved = JSON.parse(localStorage.getItem(key) || 'null');
+      const next = saved && typeof saved === 'object' ? saved : {};
+      next.transport = composeChatgptTransport;
+      localStorage.setItem(key, JSON.stringify(next));
+    } catch {}
+  }
+
   function renderComposeChatgptTransport() {
     const block = $('compose-chatgpt-transport-block');
     const choices = $('compose-chatgpt-transport');
@@ -11534,8 +11730,21 @@ window.lingerStartMobile = async function (context) {
         if (composeBusy) return;
         const hadFocus = document.activeElement === button;
         if (composeChatgptTransport === item.id) return;
+        const prev = composeGrokModel ? {
+          model: composeGrokModel,
+          effort: composeGrokEffort,
+          serviceTier: composeGrokServiceTier,
+          fromTransport: composeChatgptTransport,
+          touched: composeChatgptChoiceTouched,
+        } : null;
+        if (prev && !composeChatgptFallbackActive) composeChatgptTransportChoices.set(composeChatgptTransport, prev);
+        composeChatgptPendingChoice = (composeChatgptFallbackActive && composeChatgptTransportChoices.get(item.id))
+          || prev
+          || composeChatgptTransportChoices.get(item.id)
+          || null;
+        composeChatgptFallbackActive = false;
         composeChatgptTransport = item.id;
-        try { saveLastGrokCompose(); } catch (e) {}
+        saveComposeChatgptTransportOnly();
         syncComposeSheetForEngine();
         closeComposeModelSheet();
         loadComposeGrokModels();
@@ -11782,7 +11991,7 @@ window.lingerStartMobile = async function (context) {
   }
 
   function antigravityPickerState(state) {
-    return state?.engine === 'antigravity' && state.picker ? { ...state, ...state.picker } : state;
+    return state?.engine === 'antigravity' && state.picker ? { ...state, ...state.picker, nativeModels: state.models } : state;
   }
 
   function snapGrokEffort(modelName, want) {
@@ -11900,7 +12109,7 @@ window.lingerStartMobile = async function (context) {
       chip.disabled = composeEngine === 'antigravity' && (item.disabled === true || efforts.length === 1);
       if (item.description) chip.title = item.description;
       chip.addEventListener('click', () => {
-        if (composeEngine === 'chatgpt') composeChatgptChoiceTouched = true;
+        if (composeEngine === 'chatgpt') { composeChatgptChoiceTouched = true; composeChatgptFallbackActive = false; }
         composeGrokEffort = item.id;
         if (composeEngine === 'antigravity') composeAntigravityEfforts[composeGrokModel] = item.id;
         renderComposeGrokEfforts();
@@ -11967,6 +12176,7 @@ window.lingerStartMobile = async function (context) {
       if (item.description) chip.title = item.description;
       chip.addEventListener('click', () => {
         composeChatgptChoiceTouched = true;
+        composeChatgptFallbackActive = false;
         composeGrokServiceTier = item.value;
         renderComposeGrokServiceTiers();
         renderComposeGrokModelTrigger();
@@ -12035,10 +12245,10 @@ window.lingerStartMobile = async function (context) {
       && generation === composeCloseGen && !context.stopped && !context.frozen && !composeBusy;
     const cached = engine === 'chatgpt' ? cachedComposeChatgptCatalog(transport, scope) : null;
     composeChatgptCatalogScope = scope;
-    composeChatgptChoiceTouched = false;
+    if (!composeChatgptPendingChoice) composeChatgptChoiceTouched = false;
     composeSetStatus('');
     if (cached) {
-      applyComposeGrokModels(cached.payload);
+      applyComposeGrokModels(cached.payload, false, true);
       if (transport === 'silent' && Date.now() - cached.at < CHATGPT_SILENT_COMPOSE_RECHECK_MS) return;
     } else {
       composeGrokModels = [];
@@ -12080,10 +12290,11 @@ window.lingerStartMobile = async function (context) {
       // Keep the open picker stable. The refreshed catalog is saved for the next open.
       return;
     }
-    applyComposeGrokModels(payload, !!cached && payload?.catalogScope === scope && composeChatgptChoiceTouched);
+    applyComposeGrokModels(payload, !!cached && payload?.catalogScope === scope && composeChatgptChoiceTouched, false);
   }
 
-  function applyComposeGrokModels(payload, keepChatgptChoice = false) {
+  function applyComposeGrokModels(payload, keepChatgptChoice = false, fromCache = false) {
+    composeAntigravityCatalog = composeEngine === 'antigravity' ? payload : null;
     const rows = payload && Array.isArray(payload.models) ? payload.models : [];
     composeGrokModels = rows.map((row) => ({
       name: row.id || row.name || '',
@@ -12093,6 +12304,76 @@ window.lingerStartMobile = async function (context) {
       effortHeading: row.effortHeading,
       params: Array.isArray(row.params) ? row.params : [],
     })).filter((row) => row.name);
+    if (composeEngine === 'chatgpt' && composeChatgptPendingChoice) {
+      const want = composeChatgptPendingChoice;
+      if (!composeGrokModels.length) {
+        if (!fromCache) composeChatgptPendingChoice = null;
+        composeGrokModel = '';
+        composeGrokEffort = '';
+        composeGrokServiceTier = '';
+        composeGrokModelsReady = true;
+        composeUpdateSendState();
+        renderComposeGrokModeRow();
+        renderComposeGrokModelTrigger();
+        renderComposeGrokEfforts();
+        return;
+      }
+      const transportName = t => t === 'silent' ? '静默后台' : '桌面兼容';
+      const warnings = [];
+      const matched = composeGrokModels.find(row => row.name === want.model && !row.disabled);
+      if (matched) {
+        composeGrokModel = matched.name;
+        composeChatgptChoiceTouched = true;
+        if (want.effort) {
+          if (grokEffortsOf(composeGrokModel).some(item => item.id === want.effort)) {
+            composeGrokEffort = want.effort;
+          } else {
+            snapGrokEffort(composeGrokModel, payload?.effort || '');
+            warnings.push(transportName(composeChatgptTransport) + '不支持推理强度「' + want.effort + '」（已改为默认）');
+          }
+        } else {
+          snapGrokEffort(composeGrokModel, payload?.effort || '');
+        }
+        if (want.serviceTier) {
+          if (grokServiceTiersOf(composeGrokModel).some(item => item.value === want.serviceTier)) {
+            composeGrokServiceTier = want.serviceTier;
+          } else {
+            snapGrokServiceTier((payload && (payload.serviceTier || currentParam(payload, 'serviceTier'))) || '');
+            const tierLabel = { standard: '标准', priority: '快速' }[want.serviceTier] || want.serviceTier;
+            warnings.push(transportName(composeChatgptTransport) + '不支持速度「' + tierLabel + '」（已改为默认）');
+          }
+        } else {
+          snapGrokServiceTier((payload && (payload.serviceTier || currentParam(payload, 'serviceTier'))) || '');
+        }
+        composeChatgptFallbackActive = warnings.length > 0;
+      } else {
+        if (want.model) warnings.push(transportName(composeChatgptTransport) + '不支持已选模型「' + want.model + '」');
+        const enabledModels = composeGrokModels.filter(row => !row.disabled);
+        const pool = enabledModels.length ? enabledModels : composeGrokModels;
+        const fallback = pool.some(row => row.name === payload?.model) ? payload.model
+          : pool.some(row => row.name === payload?.defaultModel) ? payload.defaultModel
+          : pool[0]?.name || '';
+        composeGrokModel = fallback;
+        composeChatgptFallbackActive = Boolean(want.model);
+        snapGrokEffort(fallback, payload?.effort || '');
+        snapGrokServiceTier((payload && (payload.serviceTier || currentParam(payload, 'serviceTier'))) || '');
+      }
+      if (!fromCache || !warnings.length) composeChatgptPendingChoice = null;
+      composeGrokModelsReady = true;
+      composeUpdateSendState();
+      renderComposeGrokModeRow();
+      renderComposeGrokModelTrigger();
+      renderComposeGrokEfforts();
+      if (warnings.length) {
+        composeSetStatus(warnings.join('；') + (want.fromTransport && want.fromTransport !== composeChatgptTransport
+          ? '，已保留其余兼容设置。切回' + transportName(want.fromTransport) + '可恢复原设置。'
+          : '。'), true);
+      } else {
+        composeSetStatus('');
+      }
+      if (!grokEffortsOf(composeGrokModel).length) closeComposeModelSheet();
+      return;
+    }
     const remembered = keepChatgptChoice
       ? { model: composeGrokModel, effort: composeGrokEffort, serviceTier: composeGrokServiceTier }
       : loadLastGrokCompose();
@@ -12141,7 +12422,7 @@ window.lingerStartMobile = async function (context) {
   function pickComposeGrokModel(name) {
     const next = name || '';
     if (!next) return;
-    if (composeEngine === 'chatgpt') composeChatgptChoiceTouched = true;
+    if (composeEngine === 'chatgpt') { composeChatgptChoiceTouched = true; composeChatgptFallbackActive = false; }
     if (next !== composeGrokModel) {
       composeGrokModel = next;
       snapGrokEffort(next, composeEngine === 'antigravity' ? composeAntigravityEfforts[next] : composeGrokEffort);
@@ -12188,6 +12469,9 @@ window.lingerStartMobile = async function (context) {
       composeGrokModeOpen = false;
       const rememberedGrok = loadLastGrokCompose();
       composeChatgptTransport = composeEngine === 'chatgpt' && (options.transport || rememberedGrok.transport) === 'silent' ? 'silent' : 'desktop';
+      composeChatgptPendingChoice = null;
+      composeChatgptFallbackActive = false;
+      composeChatgptTransportChoices.clear();
       syncComposeSheetForEngine();
       const knownGrokMode = ['default', 'plan', 'auto', 'bypassPermissions'];
       if (knownGrokMode.indexOf(rememberedGrok.mode) >= 0) composeGrokMode = rememberedGrok.mode;
@@ -12791,6 +13075,9 @@ window.lingerStartMobile = async function (context) {
         const title = grokWorkspaceLabel(cwd);
         const openedTitle = composeFirstTitle(text, title);
         const path = '/api/' + composeEngine + '/create';
+        if (composeEngine === 'antigravity' && (text || images.length) &&
+            !window.lingerConfirmAntigravitySend(frame?.accountQuota?.antigravity, composeAntigravityCatalog,
+              composeGrokEffort || composeGrokModel)) return;
         const prepareFirstReply = composeEngine === 'chatgpt' && composeChatgptTransport === 'silent' && Boolean(text || images.length);
         const timing = prepareFirstReply ? context.syncDiagnostics.beginFirstReply(event) : null;
         composeSetBusy(true);
@@ -13385,6 +13672,7 @@ window.lingerStartMobile = async function (context) {
   function openWorkflowConversation(id) {
     const run = frame?.sessionWorkflowRuns?.find(run => run.id === id);
     if (!run) return false;
+    if (closePanelsForNavigation(() => openWorkflowConversation(id))) return true;
     const open = () => {
       const entry = { workflowChat: id };
       if (view || workflowView) history.replaceState(entry, '', location.href);
@@ -13461,6 +13749,7 @@ window.lingerStartMobile = async function (context) {
   function openSession(id, title, created, options) {
     const notification = options?.notification;
     const reopen = notification?.retry || (() => openSession(id, title, created, options));
+    if (closePanelsForNavigation(reopen)) return null;
     if (context.chatAutomation?.isOpen()) {
       context.chatAutomation.close({ afterClose: reopen });
       return null;
@@ -13530,6 +13819,11 @@ window.lingerStartMobile = async function (context) {
   }
 
   function backToList({ fromGesture = false } = {}) {
+    if (returningFromPanel) return;
+    if (chatPanels.length) {
+      chatPanels.at(-1).dismiss();
+      return;
+    }
     // Closing the dialog hides it immediately but its history entry remains
     // until popstate. Do not consume the same entry a second time.
     if (context.chatAutomation?.isOpen() || context.chatAutomation?.isClosing?.()) {
@@ -13547,6 +13841,7 @@ window.lingerStartMobile = async function (context) {
   }
 
   window.addEventListener('popstate', (e) => {
+    if (handlePanelHistory(e.state)) return;
     if (closingListSheet) {
       closingListSheet = false;
       const next = afterListSheet;
@@ -13714,7 +14009,7 @@ window.lingerStartMobile = async function (context) {
   // 边缘这一下不能是 passive：不 preventDefault 时，iOS 会把上一次 pushState 的列表快照
   // 从左边推出来，和页面自己露出的列表叠成两层。其余触摸仍不拦，竖滑照常。
   chatScreen.addEventListener('touchstart', (e) => {
-    if (view === null || swipe || swipeSettle || e.touches.length !== 1) return;
+    if (view === null || chatPanels.length || returningFromPanel || swipe || swipeSettle || e.touches.length !== 1) return;
     if ($('image-lightbox') && !$('image-lightbox').hidden) return;
     if (e.target.closest && e.target.closest('#mode-row, .composer, button, a, textarea, input')) return;
     const t = e.touches[0];
@@ -13732,6 +14027,7 @@ window.lingerStartMobile = async function (context) {
 
   // ---- 统一渲染入口 -------------------------------------------------------
   let quotaOpen = false;
+  let quotaEngine = null;
   const clientAccounts = window.lingerClientAccounts?.create({
     request: request => api('/api/client-accounts', request, { background: true }),
     focus() {
@@ -13905,17 +14201,60 @@ window.lingerStartMobile = async function (context) {
     return (days ? days + ' 天 ' + hours + ' 小时' : (hours ? hours + ' 小时 ' : '') + rest + ' 分钟') + '后重置';
   }
 
+  function pickNearestQuotaWindow(windows) {
+    let best = null;
+    (windows || []).forEach((w, index) => {
+      if (!w || typeof w.usedPercent !== 'number' || !Number.isFinite(w.usedPercent)) return;
+      const mins = typeof w.windowDurationMins === 'number' && Number.isFinite(w.windowDurationMins) && w.windowDurationMins > 0
+        ? w.windowDurationMins : Infinity;
+      const reset = typeof w.resetsAt === 'number' && Number.isFinite(w.resetsAt) && w.resetsAt > 0
+        ? w.resetsAt : Infinity;
+      const candidate = {
+        window: w,
+        percent: Math.max(0, Math.min(100, w.usedPercent)),
+        mins,
+        reset,
+        index,
+      };
+      if (!best
+        || candidate.mins < best.mins
+        || (candidate.mins === best.mins && candidate.reset < best.reset)
+        || (candidate.mins === best.mins && candidate.reset === best.reset && candidate.index < best.index)) {
+        best = candidate;
+      }
+    });
+    return best;
+  }
+
+  function pickAntigravityQuotaPercent(a, usageGroups) {
+    const gemini = [];
+    const all = [];
+    (usageGroups || []).forEach(group => {
+      const inGemini = /\bgemini\b/i.test(String(group?.label || ''));
+      (group?.buckets || []).forEach(bucket => {
+        if (!bucket || typeof bucket.usedPercent !== 'number' || !Number.isFinite(bucket.usedPercent)) return;
+        all.push(bucket);
+        if (inGemini || /^gemini(?:[-_]|$)/i.test(String(bucket.id || ''))) gemini.push(bucket);
+      });
+    });
+    let nearest = pickNearestQuotaWindow(gemini);
+    if (nearest) return nearest.percent;
+    if (Number.isFinite(a?.usedPercent)) return a.usedPercent;
+    nearest = pickNearestQuotaWindow(all);
+    return nearest ? nearest.percent : null;
+  }
+
   function renderQuota() {
     const el = $('quota-bar');
     if (!el || !frame) return;
     const engine = typeof clientEngine !== 'undefined' ? clientEngine : 'cursor';
-    const q = frame.accountQuota || (engine === 'chatgpt' && clientAccounts ? {} : null);
-    if (engine !== 'chatgpt') clientAccounts?.close();
+    const q = frame.accountQuota || (['chatgpt','grok','cursor','antigravity'].includes(engine) && clientAccounts ? {} : null);
+    if (engine !== quotaEngine) { quotaEngine = engine; quotaOpen = false; clientAccounts?.close(); }
     const binding = context.metadata;
     resetCards?.update(engine === 'chatgpt' ? q?.chatgpt : null,
       JSON.stringify([binding?.workspaceId, binding?.generation]));
-    const focus = engine === 'chatgpt' && el.contains(document.activeElement) ? document.activeElement : null;
-    const scrollTop = engine === 'chatgpt' && quotaOpen
+    const focus = el.contains(document.activeElement) ? document.activeElement : null;
+    const scrollTop = quotaOpen
       ? el.querySelector('.linger-chatgpt-usage-popover')?.scrollTop : 0;
     chatgptQuotaResize?.disconnect();
     el.replaceChildren();
@@ -13939,7 +14278,7 @@ window.lingerStartMobile = async function (context) {
         rows.push(['Credits 已用', a.used != null && a.limit != null ? a.used + ' / ' + a.limit : '—']);
         if (a.resetsAtLabel) rows.push(['重置', a.resetsAtLabel]);
       } else if (usageGroups) {
-        percent = Number.isFinite(a.usedPercent) ? a.usedPercent : null;
+        percent = pickAntigravityQuotaPercent(a, usageGroups);
       } else {
         antigravityQuotaModels(a.models).forEach(m => {
           rows.push([m.label + ' 剩余', quotaRemainingText(m.usedPercent)]);
@@ -13958,47 +14297,100 @@ window.lingerStartMobile = async function (context) {
       btn.setAttribute('aria-label', label + ' 额度');
       btn.setAttribute('aria-expanded', String(quotaOpen));
       appendRemainingQuota(btn, percent, percent == null);
-      btn.addEventListener('click', ev => { ev.stopPropagation(); quotaOpen = !quotaOpen; renderQuota(); });
+      btn.addEventListener('click', ev => { ev.stopPropagation(); setEnvironmentIssuesOpen(false); quotaOpen = !quotaOpen; renderQuota(); });
       el.appendChild(btn);
-      if (!quotaOpen) return;
+      if (!quotaOpen) {
+        if (focus) btn.focus({ preventScroll: true });
+        return;
+      }
       const pop = document.createElement('div'); pop.className = 'quota-pop';
-      const who = document.createElement('div'); who.className = 'quota-who'; who.textContent = a.plan || label; pop.appendChild(who);
-      const appendRow = (parent, name, value) => {
-        const row=document.createElement('div');row.className='quota-row';
-        const key=document.createElement('span'),val=document.createElement('span');
-        key.textContent=name;val.textContent=value;row.append(key,val);parent.appendChild(row);
-      };
-      if (usageGroups?.length) {
-        for (const group of usageGroups) {
-          const section = document.createElement('div'); section.className = 'quota-usage-group';
-          const heading = document.createElement('div'); heading.className = 'quota-who'; heading.textContent = group.label;
-          section.appendChild(heading);
-          for (const bucket of group.buckets) {
-            const remaining = Number.isFinite(bucket.usedPercent) ? '剩余 ' + quotaRemainingText(bucket.usedPercent) : '—';
-            appendRow(section, bucket.label, remaining);
-            const countdown = antigravityResetIn(bucket.resetsAt);
-            if (countdown) {
-              const reset = document.createElement('div'); reset.className = 'quota-usage-reset'; reset.textContent = countdown;
-              section.appendChild(reset);
+      if (window.lingerChatgptReset?.renderProviderUsage) {
+        const spec = engine === 'kiro'
+          ? {
+              title: 'Kiro CLI 额度',
+              plan: a.plan || '',
+              windows: [{
+                label: 'Credits',
+                usedPercent: typeof a.usedPercent === 'number' ? a.usedPercent : null,
+                detailLeft: a.used != null && a.limit != null ? '已用 ' + a.used + ' / ' + a.limit : undefined,
+                resetText: a.resetsAtLabel ? '重置于 ' + a.resetsAtLabel : '暂无重置时间',
+              }],
+              updatedAt: a.updatedAt,
+              stale: !!(a.error && a.updatedAt),
+              error: a.error || '',
             }
-          }
-          pop.appendChild(section);
-        }
+          : {
+              title: 'Antigravity 额度',
+              plan: a.plan || '',
+              account: a.email || '',
+              groups: usageGroups?.length ? usageGroups.map(group => ({
+                label: group.label,
+                windows: (group.buckets || []).map(bucket => ({
+                  label: bucket.label,
+                  usedPercent: bucket.usedPercent,
+                  resetsAtMs: Number.isFinite(bucket.resetsAt) && bucket.resetsAt > 0 ? bucket.resetsAt * 1000 : null,
+                })),
+              })) : null,
+              windows: !usageGroups?.length && Array.isArray(a.models) && a.models.length
+                ? antigravityQuotaModels(a.models).map(m => ({
+                    label: m.label,
+                    usedPercent: m.usedPercent,
+                    resetsAtMs: Number.isFinite(m.resetsAt) && m.resetsAt > 0 ? m.resetsAt * 1000 : null,
+                  }))
+                : null,
+              emptyMessage: '暂无可读取数据',
+              updatedAt: a.updatedAt,
+              stale: !!(a.error && a.updatedAt),
+              notes: a.quotaNote ? [a.quotaNote] : [],
+              error: a.error || '',
+            };
+        window.lingerChatgptReset.renderProviderUsage(pop, spec);
       } else {
-        for (const [name, value] of rows.length ? rows : [['额度','暂无可读取数据']]) appendRow(pop, name, value);
+        const who = document.createElement('div'); who.className = 'quota-who'; who.textContent = a.plan || label; pop.appendChild(who);
+        const appendRow = (parent, name, value) => {
+          const row=document.createElement('div');row.className='quota-row';
+          const key=document.createElement('span'),val=document.createElement('span');
+          key.textContent=name;val.textContent=value;row.append(key,val);parent.appendChild(row);
+        };
+        if (usageGroups?.length) {
+          for (const group of usageGroups) {
+            const section = document.createElement('div'); section.className = 'quota-usage-group';
+            const heading = document.createElement('div'); heading.className = 'quota-who'; heading.textContent = group.label;
+            section.appendChild(heading);
+            for (const bucket of group.buckets) {
+              const remaining = Number.isFinite(bucket.usedPercent) ? '剩余 ' + quotaRemainingText(bucket.usedPercent) : '—';
+              appendRow(section, bucket.label, remaining);
+              const countdown = antigravityResetIn(bucket.resetsAt);
+              if (countdown) {
+                const reset = document.createElement('div'); reset.className = 'quota-usage-reset'; reset.textContent = countdown;
+                section.appendChild(reset);
+              }
+            }
+            pop.appendChild(section);
+          }
+        } else {
+          for (const [name, value] of rows.length ? rows : [['额度','暂无可读取数据']]) appendRow(pop, name, value);
+        }
+        for (const text of [a.updatedAt ? '刷新 ' + quotaClock(a.updatedAt) : '尚未刷新', a.error && a.updatedAt ? '上次成功读取的数据' : '', a.quotaNote || '', a.error || ''].filter(Boolean)) {
+          const note=document.createElement('div');note.className='quota-time';note.textContent=text;pop.appendChild(note);
+        }
       }
-      for (const text of [a.updatedAt ? '刷新 ' + quotaClock(a.updatedAt) : '尚未刷新', a.error && a.updatedAt ? '上次成功读取的数据' : '', a.error || ''].filter(Boolean)) {
-        const note=document.createElement('div');note.className='quota-time';note.textContent=text;pop.appendChild(note);
-      }
-      el.appendChild(pop);placeQuotaPop(pop,btn);return;
+      if (engine === 'antigravity') clientAccounts?.appendButton(pop, engine);
+      el.appendChild(pop); placeQuotaPop(pop, btn);
+      if (scrollTop) pop.scrollTop = scrollTop;
+      if (focus) (focus.isConnected ? focus : btn).focus({ preventScroll: true });
+      if (pop.classList.contains('linger-chatgpt-usage-popover')) chatgptQuotaResize?.observe(pop);
+      return;
     }
     if (engine === 'chatgpt') {
       const c = q.chatgpt || {};
       const apiKey = c.authMode === 'apiKey';
       const periods = apiKey ? [] : [c.primary, c.secondary];
-      const percents = periods.map(period => period?.usedPercent).filter(Number.isFinite);
-      const percent = percents.length ? Math.max(0, Math.min(100, Math.max(...percents))) : null;
-      if (c.error || !apiKey && percent == null) el.classList.add('error');
+      const nearest = pickNearestQuotaWindow(periods);
+      const percent = nearest ? nearest.percent : null;
+      const notice = window.lingerChatgptReset?.usageNotice?.(c);
+      if (c.error || !apiKey && percent == null && !notice) el.classList.add('error');
+      else if (notice) el.classList.add(notice.blocked ? 'full' : 'high');
       else if (percent >= 100) el.classList.add('full');
       else if (percent >= 80) el.classList.add('high');
       const btn = document.createElement('button');
@@ -14007,14 +14399,24 @@ window.lingerStartMobile = async function (context) {
       btn.setAttribute('aria-label', 'ChatGPT Work 额度');
       btn.setAttribute('aria-expanded', quotaOpen ? 'true' : 'false');
       if (quotaOpen) btn.setAttribute('aria-controls', 'chatgpt-quota-panel');
-      appendRemainingQuota(btn, percent, percent == null);
+      if (notice) {
+        btn.appendChild(window.lingerChatgptReset.usageAlertIcon());
+        const summary = document.createElement('span');
+        summary.className = 'quota-summary';
+        const label = document.createElement('span');
+        label.className = 'quota-summary-value';
+        label.textContent = notice.summary;
+        summary.appendChild(label); btn.appendChild(summary);
+        btn.setAttribute('aria-label', 'ChatGPT Work 额度，' + notice.description);
+        btn.title = notice.description;
+      } else appendRemainingQuota(btn, percent, percent == null);
       if (apiKey) {
         btn.setAttribute('aria-label', 'ChatGPT API Key · 按量计费');
         btn.querySelector('.quota-summary').textContent = 'API Key';
       }
       btn.addEventListener('click', ev => {
         ev.stopPropagation();
-        quotaOpen = !quotaOpen;
+        setEnvironmentIssuesOpen(false); quotaOpen = !quotaOpen;
         renderQuota();
       });
       el.appendChild(btn);
@@ -14094,60 +14496,148 @@ window.lingerStartMobile = async function (context) {
       appendRemainingQuota(btn, ringPercent, ringBroken);
       btn.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        quotaOpen = !quotaOpen;
+        setEnvironmentIssuesOpen(false); quotaOpen = !quotaOpen;
         renderQuota();
       });
       el.appendChild(btn);
-      if (!quotaOpen) return;
+      if (!quotaOpen) {
+        if (focus) btn.focus({ preventScroll: true });
+        return;
+      }
       const pop = document.createElement('div');
       pop.className = 'quota-pop';
-      const who = document.createElement('div');
-      who.className = 'quota-who';
-      const bits = [];
-      if (q.grokEmail) bits.push(q.grokEmail);
-      const planLabel = grokPlanLabel(q.grokPlan);
-      if (planLabel) bits.push(planLabel);
-      who.textContent = bits.join(' · ') || 'Grok CLI';
-      pop.appendChild(who);
-      const lines = [];
-      lines.push(['剩余', quotaRemainingText(q.grokPercent)]);
-      if (q.grokUsed != null && q.grokLimit != null) lines.push(['已用量', q.grokUsed + '/' + q.grokLimit]);
-      const period = grokPeriodLabel(q.grokPeriod);
-      if (period) lines.push(['周期', period]);
-      const over = grokOverageText(q.grokOnDemandUsed, q.grokOnDemandCap);
-      if (over) lines.push(['超额', over]);
-      lines.forEach(([label, value]) => {
-        const row = document.createElement('div');
-        row.className = 'quota-row';
-        const a = document.createElement('span');
-        a.textContent = label;
-        const b = document.createElement('span');
-        b.textContent = value;
-        row.appendChild(a);
-        row.appendChild(b);
-        pop.appendChild(row);
-      });
-      const cycle = quotaStamp(q.grokCycleStart) && quotaStamp(q.grokCycleEnd)
-        ? quotaStamp(q.grokCycleStart) + ' – ' + quotaStamp(q.grokCycleEnd)
-        : '';
-      const refreshed = quotaClock(q.updatedAt);
-      const timeBits = [];
-      if (cycle) timeBits.push('账单周期 ' + cycle);
-      if (refreshed) timeBits.push('刷新 ' + refreshed);
-      (timeBits.length ? timeBits : ['尚未刷新']).forEach((line) => {
-        const time = document.createElement('div');
-        time.className = 'quota-time';
-        time.textContent = line;
-        pop.appendChild(time);
-      });
-      if (q.grokError) {
-        const err = document.createElement('div');
-        err.className = 'quota-err';
-        err.textContent = q.grokError;
-        pop.appendChild(err);
+      if (window.lingerChatgptReset?.renderProviderUsage) {
+        const periodToken = String(q.grokPeriod || '').toUpperCase();
+        const periodZh = periodToken.includes('WEEK') ? '每周' : periodToken.includes('MONTH') ? '每月'
+          : (periodToken.includes('DAY') || periodToken.includes('DAI')) ? '每日' : '套餐额度';
+        const over = grokOverageText(q.grokOnDemandUsed, q.grokOnDemandCap);
+        const cycle = quotaStamp(q.grokCycleStart) && quotaStamp(q.grokCycleEnd)
+          ? quotaStamp(q.grokCycleStart) + ' – ' + quotaStamp(q.grokCycleEnd) : '';
+        const details = [];
+        if (over) details.push(['超额', over]);
+        if (cycle) details.push(['账单周期', cycle]);
+        const endDate = quotaParse(q.grokCycleEnd);
+        window.lingerChatgptReset.renderProviderUsage(pop, {
+          title: 'Grok CLI 额度',
+          plan: grokPlanLabel(q.grokPlan),
+          account: q.grokEmail || '',
+          windows: [{
+            label: periodZh,
+            usedPercent: typeof q.grokPercent === 'number' ? q.grokPercent : null,
+            detailLeft: q.grokUsed != null && q.grokLimit != null ? '已用 ' + q.grokUsed + ' / ' + q.grokLimit : undefined,
+            resetsAtMs: endDate ? endDate.getTime() : null,
+          }],
+          details,
+          updatedAt: q.grokUpdatedAt,
+          stale: !!(q.grokError && q.grokPercent != null),
+          staleText: '上次成功读取的数据，当前登录需核验',
+          error: q.grokError || '',
+        });
+      } else {
+        const who = document.createElement('div');
+        who.className = 'quota-who';
+        const bits = [];
+        if (q.grokEmail) bits.push(q.grokEmail);
+        const planLabel = grokPlanLabel(q.grokPlan);
+        if (planLabel) bits.push(planLabel);
+        who.textContent = bits.join(' · ') || 'Grok CLI';
+        pop.appendChild(who);
+        const lines = [];
+        lines.push(['剩余', quotaRemainingText(q.grokPercent)]);
+        if (q.grokUsed != null && q.grokLimit != null) lines.push(['已用量', q.grokUsed + '/' + q.grokLimit]);
+        const period = grokPeriodLabel(q.grokPeriod);
+        if (period) lines.push(['周期', period]);
+        const over = grokOverageText(q.grokOnDemandUsed, q.grokOnDemandCap);
+        if (over) lines.push(['超额', over]);
+        lines.forEach(([label, value]) => {
+          const row = document.createElement('div');
+          row.className = 'quota-row';
+          const a = document.createElement('span');
+          a.textContent = label;
+          const b = document.createElement('span');
+          b.textContent = value;
+          row.appendChild(a);
+          row.appendChild(b);
+          pop.appendChild(row);
+        });
+        const cycle = quotaStamp(q.grokCycleStart) && quotaStamp(q.grokCycleEnd)
+          ? quotaStamp(q.grokCycleStart) + ' – ' + quotaStamp(q.grokCycleEnd)
+          : '';
+        const refreshed = quotaClock(q.grokUpdatedAt);
+        const timeBits = [];
+        if (cycle) timeBits.push('账单周期 ' + cycle);
+        if (refreshed) timeBits.push('刷新 ' + refreshed);
+        (timeBits.length ? timeBits : ['尚未刷新']).forEach((line) => {
+          const time = document.createElement('div');
+          time.className = 'quota-time';
+          time.textContent = line;
+          pop.appendChild(time);
+        });
+        if (q.grokError) {
+          const err = document.createElement('div');
+          err.className = 'quota-err';
+          err.textContent = q.grokError;
+          pop.appendChild(err);
+        }
       }
+      clientAccounts?.appendButton(pop, engine);
       el.appendChild(pop);
       placeQuotaPop(pop, btn);
+      if (scrollTop) pop.scrollTop = scrollTop;
+      if (focus) (focus.isConnected ? focus : btn).focus({ preventScroll: true });
+      if (pop.classList.contains('linger-chatgpt-usage-popover')) chatgptQuotaResize?.observe(pop);
+      return;
+    }
+    if (engine === 'cursor') {
+      // Legacy Cursor credentials/usage do not establish a Grok Build plan.
+      el.classList.add('error');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'quota-icon';
+      btn.setAttribute('aria-label', 'Grok Build 账户额度');
+      btn.setAttribute('aria-expanded', String(quotaOpen));
+      appendRemainingQuota(btn, null, true);
+      btn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        setEnvironmentIssuesOpen(false); quotaOpen = !quotaOpen; renderQuota();
+      });
+      el.appendChild(btn);
+      if (!quotaOpen) {
+        if (focus) btn.focus({ preventScroll: true });
+        return;
+      }
+      const pop = document.createElement('div');
+      pop.className = 'quota-pop';
+      const reason = q.grokBuild?.reason || 'Grok Build 与旧 Cursor 套餐独立；请在客户端原生 Usage 或官方 Dashboard 查看。';
+      if (window.lingerChatgptReset?.renderProviderUsage) {
+        window.lingerChatgptReset.renderProviderUsage(pop, {
+          title: 'Grok Build 额度',
+          plan: '暂无可核验额度',
+          emptyMessage: reason,
+          hideUpdatedAt: true,
+        });
+      } else {
+        const who = document.createElement('div');
+        who.className = 'quota-who';
+        who.textContent = 'Grok Build · 暂无可核验额度';
+        const note = document.createElement('div');
+        note.className = 'quota-time';
+        note.textContent = reason;
+        pop.append(who, note);
+      }
+      const link = document.createElement('a');
+      link.className = 'linger-client-accounts-entry';
+      link.href = 'https://grok.com/dashboard/usage';
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = '打开 Grok 官方 Usage';
+      pop.append(link);
+      clientAccounts?.appendButton(pop, engine);
+      el.appendChild(pop);
+      placeQuotaPop(pop, btn);
+      if (scrollTop) pop.scrollTop = scrollTop;
+      if (focus) (focus.isConnected ? focus : btn).focus({ preventScroll: true });
+      if (pop.classList.contains('linger-chatgpt-usage-popover')) chatgptQuotaResize?.observe(pop);
       return;
     }
     let ringPercent = botMode ? q.botPercent : q.percent;
@@ -14160,18 +14650,44 @@ window.lingerStartMobile = async function (context) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'quota-icon';
-    btn.setAttribute('aria-label', botMode ? 'Grok Bot 额度' : 'Cursor 账户额度');
+    btn.setAttribute('aria-label', botMode ? 'Grok Bot 额度' : 'Grok Build 账户额度');
     btn.setAttribute('aria-expanded', quotaOpen ? 'true' : 'false');
     appendRemainingQuota(btn, ringPercent, ringBroken);
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      quotaOpen = !quotaOpen;
+      setEnvironmentIssuesOpen(false); quotaOpen = !quotaOpen;
       renderQuota();
     });
     el.appendChild(btn);
-    if (!quotaOpen) return;
+    if (!quotaOpen) {
+      if (focus) btn.focus({ preventScroll: true });
+      return;
+    }
     const pop = document.createElement('div');
     pop.className = 'quota-pop';
+    if (botMode && window.lingerChatgptReset?.renderProviderUsage) {
+      const resetDate = quotaParse(q.botResetAt);
+      const hasQuota = q.botPercent != null || !!resetDate;
+      window.lingerChatgptReset.renderProviderUsage(pop, {
+        title: 'Grok Bot 额度',
+        account: [q.botEmail || q.email, q.botAccountId].filter(Boolean).join(' · '),
+        windows: hasQuota ? [{
+          label: '每周',
+          usedPercent: typeof q.botPercent === 'number' ? q.botPercent : null,
+          resetsAtMs: resetDate ? resetDate.getTime() : null,
+          resetText: q.botPeriodStart ? '周期起 ' + quotaStamp(q.botPeriodStart) : '暂无重置时间',
+        }] : null,
+        emptyMessage: channelError ? '暂未取得额度数据' : '未查到 Bot 包含额度（可能未开通或接口未返回）',
+        updatedAt: q.updatedAt,
+        error: channelError || '',
+      });
+      el.appendChild(pop);
+      placeQuotaPop(pop, btn);
+      if (scrollTop) pop.scrollTop = scrollTop;
+      if (focus) (focus.isConnected ? focus : btn).focus({ preventScroll: true });
+      if (pop.classList.contains('linger-chatgpt-usage-popover')) chatgptQuotaResize?.observe(pop);
+      return;
+    }
     const who = document.createElement('div');
     who.className = 'quota-who';
     const bits = [];
@@ -14237,6 +14753,7 @@ window.lingerStartMobile = async function (context) {
       err.textContent = channelError;
       pop.appendChild(err);
     }
+    if (!botMode) clientAccounts?.appendButton(pop, engine);
     el.appendChild(pop);
     placeQuotaPop(pop, btn);
   }
@@ -14245,6 +14762,7 @@ window.lingerStartMobile = async function (context) {
     const bar = $('quota-bar');
     const pop = bar?.querySelector('.linger-chatgpt-usage-popover');
     if (pop?.offsetWidth) placeQuotaPop(pop, bar.querySelector('.quota-icon'));
+    if (environmentIssuesOpen) placeQuotaPop($('environment-issues-panel'), $('environment-issues-trigger'));
   }
 
   function placeQuotaPop(pop, btn) {
@@ -14275,12 +14793,230 @@ window.lingerStartMobile = async function (context) {
     pop.style.left = Math.round(left) + 'px';
   }
 
+  function canRepairBridge() {
+    return clientEngine === 'antigravity' && frame?.antigravityPortUp === false
+      && frame.antigravityRepairSupported === true && !!$('bridge-repair');
+  }
+
+  function confirmBridgeRepair(restart, client = 'Antigravity', after = '', purpose = 'connection') {
+    const dialog = $('bridge-repair-dialog');
+    if (dialog.open) return Promise.resolve(false);
+    dialog.dataset.client = client;
+    dialog.dataset.purpose = purpose;
+    $('bridge-repair-title').textContent = (restart ? '重启' : '启动') + ' ' + client + '？';
+    const impact = restart
+      ? '将重启电脑上的 ' + client + '。若无法正常退出，会强制结束主进程。对话可能中断，未发送的内容可能丢失，请先保存。'
+      : '将打开电脑上的 ' + client + ' 并启用调试连接。';
+    $('bridge-repair-description').textContent = impact + after;
+    $('bridge-repair-confirm').textContent = restart ? '修复并重启' : '启动并修复';
+    dialog.returnValue = 'cancel';
+    return new Promise(resolve => {
+      dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), { once: true });
+      dialog.showModal();
+    });
+  }
+
+  async function bridgeRequest(path, body) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try { return await api(path, body, { background: true, cache: 'no-store', signal: controller.signal }); }
+    finally { clearTimeout(timer); }
+  }
+
+  async function runBridgeRepair(repairId, confirmRestart, client = 'antigravity') {
+    const path = '/api/' + client + '/repair';
+    const deadline = Date.now() + 90000;
+    // A lost POST response may mean the desktop already started. Only read
+    // this repair's status from here on, even if the phone briefly went offline.
+    const uncertain = error => {
+      if (error.name === 'AbortError' || error instanceof TypeError || error.status === 504 || error.message === 'offline') {
+        return { pending: true };
+      }
+      throw error;
+    };
+    let result = await bridgeRequest(path, { repairId, confirmRestart }).catch(uncertain);
+    while (result?.pending === true) {
+      if (Date.now() >= deadline) throw Error('暂时无法确认修复结果，请稍后重新检查连接。');
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      if (context.stopped || context.frozen) return;
+      result = await bridgeRequest(path + '?repairId=' + encodeURIComponent(repairId)).catch(uncertain);
+    }
+    if (result?.connected !== true) throw Error(result?.error || '客户端连接尚未恢复，请重试。');
+  }
+
+  async function refreshAntigravityQuota(current) {
+    const path = '/api/antigravity/quota-refresh';
+    const requestId = crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      byte => byte.toString(16).padStart(2, '0')).join('');
+    const deadline = Date.now() + 90000;
+    const uncertain = error => {
+      if (error.name === 'AbortError' || error instanceof TypeError || error.status === 504 || error.message === 'offline')
+        return { pending: true };
+      throw error;
+    };
+    let result = await bridgeRequest(path, { requestId }).catch(uncertain);
+    while (result?.pending === true && current()) {
+      if (Date.now() >= deadline) throw Error('未能确认额度刷新结果，请稍后重试。');
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      if (!current()) return null;
+      result = await bridgeRequest(path + '?requestId=' + encodeURIComponent(requestId)).catch(uncertain);
+    }
+    if (!current()) return null;
+    const quota = result?.antigravity;
+    if (!quota || (!quota.error && (quota.ok !== true || !Number.isFinite(quota.updatedAt))))
+      throw Error('客户端未返回有效额度，请重试。');
+    // Do not let a slower response replace a newer successful pushed reading.
+    if ((frame.accountQuota?.antigravity?.updatedAt || 0) <= (quota.updatedAt || 0) ||
+        !frame.accountQuota?.antigravity?.ok) {
+      frame.accountQuota = { ...frame.accountQuota, antigravity: quota };
+    }
+    return frame.accountQuota.antigravity;
+  }
+
+  async function repairAntigravityQuota() {
+    if (antigravityQuotaRepair || bridgeRepair || clientEngine !== 'antigravity' ||
+        frame?.antigravityQuotaRepairSupported !== true || $('app').classList.contains('is-offline')) return;
+    const attempt = { label: '正在刷新额度…', selectedAt: engineUserSelectedAt, scope: context.scope,
+      epoch: context.identityEpoch, generation: context.metadata?.generation };
+    const current = () => antigravityQuotaRepair === attempt && clientEngine === 'antigravity' &&
+      attempt.selectedAt === engineUserSelectedAt && !context.stopped && !context.frozen &&
+      context.scope === attempt.scope && context.identityEpoch === attempt.epoch &&
+      context.metadata?.generation === attempt.generation && !$('app').classList.contains('is-offline');
+    const progress = label => { if (current()) { attempt.label = label; renderEnvironmentIssues(); } };
+    antigravityQuotaRepair = attempt;
+    antigravityQuotaRepairError = '';
+    renderQuota(); renderBridgeChip();
+    try {
+      let quota = await refreshAntigravityQuota(current);
+      if (!quota || !current()) return;
+      if (quota.error && (/本机连接不可用|本机端口.*不可用|主页面不可用|调试端口|未连接|传输已关闭|DevToolsActivePort|CDP/i.test(quota.error)
+          || frame.antigravityPortUp === false)) {
+        progress('正在检查连接…');
+        const status = await bridgeRequest('/api/antigravity/environment');
+        if (!current()) return;
+        if (status?.connected !== true) {
+          if (status?.connected !== false || status.canRepair !== true ||
+              typeof status.restartRequired !== 'boolean' || !status.repairId)
+            throw Error(status?.message || quota.error);
+          progress('等待确认');
+          if (!await confirmBridgeRepair(status.restartRequired, 'Antigravity',
+              '连接恢复后重新读取额度，不会重发消息。', 'quota') || !current()) return;
+          progress('正在修复连接…');
+          await runBridgeRepair(status.repairId, status.restartRequired);
+          if (!current()) return;
+          progress('正在验证额度…');
+          quota = await refreshAntigravityQuota(current);
+          if (!quota || !current()) return;
+        }
+      }
+      if (quota.error || quota.ok !== true) throw Error(quota.error || '尚未读取到有效额度');
+      if (current()) showSuccess('Antigravity 额度已恢复');
+    } catch (error) {
+      if (current()) {
+        const message = error.name === 'AbortError' || error instanceof TypeError || error.message === 'offline'
+          ? '暂时无法连接电脑，请重新连接后重试。' : error.message;
+        antigravityQuotaRepairError = '额度修复未完成：' + message;
+        showToast(antigravityQuotaRepairError, 'error');
+      }
+    } finally {
+      if (antigravityQuotaRepair === attempt) {
+        antigravityQuotaRepair = null;
+        if (!context.stopped && !context.frozen) {
+          renderQuota(); renderBridgeChip(); probeState(true);
+        }
+      }
+    }
+  }
+
+  async function repairChatgptConnection(sessionId, stillCurrent, progress, after = '连接恢复后，原任务会自动重试。') {
+    const active = () => !context.stopped && !context.frozen && view === sessionId
+      && !$('app').classList.contains('is-offline') && stillCurrent();
+    if (!active()) return false;
+    const status = await bridgeRequest('/api/chatgpt/environment');
+    if (!active()) return false;
+    if (status?.connected === true) return true;
+    if (status?.connected !== false || !status.canRepair || typeof status.restartRequired !== 'boolean' || !status.repairId) {
+      throw Error(status?.message || '暂时无法修复 ChatGPT 连接，请稍后重试。');
+    }
+    progress('等待确认');
+    if (!await confirmBridgeRepair(status.restartRequired, 'ChatGPT', after) || !active()) return false;
+    progress('正在修复 ChatGPT 连接…');
+    await runBridgeRepair(status.repairId, status.restartRequired, 'chatgpt');
+    return active();
+  }
+
+  $('bridge-repair')?.addEventListener('click', async () => {
+    if (bridgeRepair || antigravityQuotaRepair || !canRepairBridge()) return;
+    const attempt = { label: '检查中…', submitted: false };
+    const current = () => bridgeRepair === attempt && !context.stopped && !context.frozen
+      && clientEngine === 'antigravity' && !view && !$('list-screen').hidden;
+    bridgeRepair = attempt;
+    bridgeRepairError = '';
+    renderBridgeChip();
+    try {
+      const status = await bridgeRequest('/api/antigravity/environment');
+      if (!current() || !canRepairBridge()) return;
+      if (status?.connected === true) {
+        showSuccess('Antigravity 已连接，无需修复');
+        probeState(true);
+        return;
+      }
+      if (status?.connected !== false || status.canRepair !== true || typeof status.restartRequired !== 'boolean' || !status.repairId) {
+        throw Error(status?.message || '暂时无法修复，请重新检查连接。');
+      }
+      attempt.label = '等待确认';
+      renderBridgeChip();
+      if (!await confirmBridgeRepair(status.restartRequired) || !current() || !canRepairBridge()
+          || $('app').classList.contains('is-offline')) return;
+      attempt.submitted = true;
+      attempt.label = '修复中…';
+      renderBridgeChip();
+      await runBridgeRepair(status.repairId, status.restartRequired);
+      if (current()) showSuccess('Antigravity 已连接');
+    } catch (error) {
+      if (!current()) return;
+      const message = error.name === 'AbortError' || error instanceof TypeError || error.message === 'offline'
+        ? '暂时连不上电脑端 Linger，请检查连接后重试。'
+        : /^auth /.test(error.message) ? '手机连接已失效，请重新连接电脑端 Linger。' : error.message;
+      if (canRepairBridge()) {
+        bridgeRepairError = message;
+        $('bridge-help').open = true;
+      } else showToast(message, 'error');
+    } finally {
+      if (bridgeRepair === attempt) {
+        bridgeRepair = null;
+        if (!context.stopped) {
+          renderBridgeChip();
+          if (attempt.submitted && !context.frozen) probeState(true);
+          else if (canRepairBridge() && !view) $('bridge-repair').focus({ preventScroll: true });
+        }
+      }
+    }
+  });
+
   function renderBridgeChip() {
     const chip = $('bridge-chip');
     if (!chip) return;
+    const button = $('bridge-repair');
+    const available = canRepairBridge();
+    const offline = $('app').classList.contains('is-offline');
+    if (!available || view || offline) {
+      if (!bridgeRepair?.submitted) bridgeRepair = null;
+      const dialog = $('bridge-repair-dialog');
+      if (dialog?.open && dialog.dataset.client === 'Antigravity'
+          && (dialog.dataset.purpose !== 'quota' || offline || clientEngine !== 'antigravity')) dialog.close('cancel');
+      if (!available || view) bridgeRepairError = '';
+    }
+    if (button) {
+      button.hidden = !available;
+      button.disabled = !!bridgeRepair || !!antigravityQuotaRepair || offline;
+      button.setAttribute('aria-busy', String(!!bridgeRepair));
+      button.firstElementChild.textContent = bridgeRepair?.label || '修复并重启';
+    }
     if (!frame) {
       chip.hidden = true;
       $('bridge-help').hidden = true;
+      renderEnvironmentIssues();
       return;
     }
     const meta = view && frame && frame.sessions && frame.sessions.find((s) => s && s.id === view);
@@ -14293,11 +15029,98 @@ window.lingerStartMobile = async function (context) {
     if (state.hidden || help.dataset.engine !== clientEngine) help.open = false;
     help.dataset.engine = clientEngine;
     const explanations = {
-      antigravity: '电脑端 Antigravity 的调试连接暂不可用。请确认客户端主窗口已打开，并在电脑端 Linger 顶部的环境检测中修复连接。',
+      antigravity: available ? bridgeRepairError || (bridgeRepair?.submitted
+        ? '正在恢复电脑上的 Antigravity 连接，请稍候。'
+        : '电脑上的 Antigravity 未开启调试连接。你可以在这里修复，重启前会请你确认。')
+        : '电脑端 Antigravity 的调试连接暂不可用。请确认客户端主窗口已打开，并在电脑端 Linger 顶部的环境检测中修复连接。',
       'grok-bot': '电脑端 Grok Bot 的调试连接暂不可用。请在电脑端检查 Grok Bot 连接设置；本页仍可尝试发送，由发送流程建立连接。',
     };
-    $('bridge-explanation').textContent = explanations[clientEngine] || '当前客户端的 Linger MCP 尚未连接。请在电脑端检查该客户端的 Linger MCP 配置；调用 wait_for_user_input 后，会话等待会同步到这里。';
+    const explanation = explanations[clientEngine] || '当前客户端的 Linger MCP 尚未连接。请在电脑端检查该客户端的 Linger MCP 配置；调用 wait_for_user_input 后，会话等待会同步到这里。';
+    if ($('bridge-explanation').textContent !== explanation) $('bridge-explanation').textContent = explanation;
+    renderEnvironmentIssues();
   }
+
+  // Every client uses the same topbar slot. Render only real errors and
+  // existing, supported repair actions; unsupported clients get explanations.
+  function currentQuotaIssue() {
+    const quota = frame?.accountQuota;
+    if (!quota) return '';
+    switch (clientEngine) {
+      case 'antigravity': return quota.antigravity?.error || antigravityQuotaRepairError || '';
+      case 'chatgpt': return quota.chatgpt?.error || '';
+      case 'kiro': return quota.kiro?.error === '尚未刷新' ? '' : quota.kiro?.error || '';
+      case 'grok': return quota.grokError || '';
+      case 'grok-bot': return quota.botError || '';
+      case 'cursor': return quota.error || '';
+      default: return '';
+    }
+  }
+
+  function setEnvironmentIssuesOpen(open) {
+    environmentIssuesOpen = !!open && !$('environment-issues')?.hidden;
+    const trigger = $('environment-issues-trigger');
+    const panel = $('environment-issues-panel');
+    if (!trigger || !panel) return;
+    trigger.setAttribute('aria-expanded', String(environmentIssuesOpen));
+    panel.hidden = !environmentIssuesOpen;
+    if (environmentIssuesOpen) placeQuotaPop(panel, trigger);
+  }
+
+  function renderEnvironmentIssues() {
+    const root = $('environment-issues');
+    if (!root) return;
+    const connection = $('environment-connection-row');
+    const quotaRow = $('environment-quota-row');
+    const action = $('antigravity-quota-repair');
+    const detail = currentQuotaIssue();
+    const antigravity = clientEngine === 'antigravity';
+    const quotaSupported = antigravity && frame?.antigravityQuotaRepairSupported === true;
+    const quotaBusy = quotaSupported && !!antigravityQuotaRepair;
+    const connectionIssue = !!frame && !$('bridge-help').hidden;
+    const quotaIssue = !!frame && (!!detail || quotaBusy);
+    // A quota failure caused by the lost connection is one problem, not two.
+    // The quota action already checks the connection and validates quota again.
+    const sameConnection = connectionIssue && quotaSupported && quotaIssue && !bridgeRepair &&
+      /本机连接不可用|本机端口.*不可用|主页面不可用|调试端口|未连接|传输已关闭|DevToolsActivePort|CDP/i.test(detail);
+    connection.hidden = !connectionIssue || sameConnection;
+    quotaRow.hidden = !quotaIssue;
+    $('environment-quota-title').textContent = antigravity ? 'Antigravity 额度' : '额度读取失败';
+    $('environment-quota-detail').textContent = quotaBusy ? antigravityQuotaRepair.label :
+      detail || '尚未读取到有效额度';
+    if (quotaIssue && !quotaSupported) {
+      $('environment-quota-detail').textContent += '。请在对应客户端或电脑端 Linger 检查额度。';
+    }
+    action.hidden = !quotaSupported || !quotaIssue;
+    action.disabled = !!antigravityQuotaRepair || !!bridgeRepair || $('app').classList.contains('is-offline');
+    action.textContent = antigravityQuotaRepair?.label || (antigravityQuotaRepairError ? '重试额度修复' : '修复额度');
+    action.setAttribute('aria-busy', String(quotaBusy));
+    const error = $('environment-quota-error');
+    error.hidden = !antigravity || !antigravityQuotaRepairError || detail === antigravityQuotaRepairError || !quotaIssue;
+    error.textContent = error.hidden ? '' : antigravityQuotaRepairError;
+    const count = Number(connectionIssue && !sameConnection) + Number(quotaIssue);
+    root.hidden = count === 0;
+    $('environment-issues-label').textContent = '需处理 · ' + count;
+    $('environment-issues-title').textContent = '当前客户端 · 需处理 ' + count + ' 项';
+    if (!count) setEnvironmentIssuesOpen(false);
+    else if (environmentIssuesOpen) placeQuotaPop($('environment-issues-panel'), $('environment-issues-trigger'));
+  }
+
+  $('environment-issues-trigger')?.addEventListener('click', event => {
+    event.stopPropagation();
+    if (quotaOpen) { quotaOpen = false; renderQuota(); }
+    setEnvironmentIssuesOpen(!environmentIssuesOpen);
+  });
+  $('antigravity-quota-repair')?.addEventListener('click', event => {
+    event.stopPropagation(); void repairAntigravityQuota();
+  });
+  $('environment-issues')?.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || !environmentIssuesOpen) return;
+    event.preventDefault(); setEnvironmentIssuesOpen(false); $('environment-issues-trigger').focus({preventScroll:true});
+  });
+  document.addEventListener('click', event => {
+    if (environmentIssuesOpen && !event.composedPath().includes($('environment-issues')) &&
+        !event.target.closest?.('#bridge-repair-dialog')) setEnvironmentIssuesOpen(false);
+  });
 
   function decisionInboxData() {
     const upgrades=(frame?.sessions||[]).filter(s=>(frame?.waitSnapshot?.decisionUpgradeSessionIds||[]).includes(s.id));
@@ -14745,6 +15568,8 @@ window.lingerStartMobile = async function (context) {
   let sessionModelToken = 0;
   let sessionModelBusy = false;
   let sessionModelOpen = false;
+  let sessionModelReadError = '';
+  const pendingModelWrites = new Map();
   let sessionModelId = '';
   let sessionModelSavingId = '';
   const chatgptModelSnapshots = new Map();
@@ -14870,7 +15695,10 @@ window.lingerStartMobile = async function (context) {
     if (!res || res.ok === false) return '';
     const name = res.modelLabel || res.model || liveModelName(view) || '';
     if (!name || name === '模型') return '';
-    const effort = res.effortLabel || res.effort || '';
+    const cursorEffort = res.engine === 'cursor' && (res.params || [])
+      .find(row => /^(effort|reasoning|reasoning_effort)$/i.test(row?.id));
+    const effort = cursorEffort?.value && cursorEffort.value !== res.effort
+      ? cursorEffort.value : res.effortLabel || res.effort || '';
     const tierDef = res.engine === 'chatgpt' && selectedModelRow(res)
       ? (selectedModelRow(res).params || []).find((def) => def.id === 'serviceTier') : null;
     const current = currentParam(res, 'serviceTier') || res.serviceTier || '';
@@ -14934,21 +15762,33 @@ window.lingerStartMobile = async function (context) {
     row.hidden = !shown;
   }
 
-  function closeSessionModelSheet() {
+  function closeSessionModelSheet(restoreFocus = false) {
+    if (!sessionModelOpen) return;
     sessionModelOpen = false;
+    hideChatPanel('session-model');
+    const opener = $('model-peek');
+    opener?.setAttribute('aria-expanded', 'false');
     const sheet = $('session-model-sheet');
     lingerMobileSetPanel(sheet, false);
+    // Back has already consumed this entry. Do not leave a visible panel
+    // over the chat while waiting for a throttled exit animation.
+    if (sheet) sheet.hidden = true;
+    if (restoreFocus && view && opener && !opener.hidden) opener.focus({ preventScroll: true });
   }
 
-  function placeComposerPopover(sheet) {
+  function placeComposerPopover(sheet, minRoom = 160) {
     if (!sheet || sheet.hidden || !sheet.parentElement) return;
     const top = sheet.parentElement.getBoundingClientRect().top;
     const viewportTop = window.visualViewport ? window.visualViewport.offsetTop : 0;
     const available = Math.max(0, Math.floor(top - viewportTop - 16));
     sheet.style.setProperty('--composer-pop-available', available + 'px');
-    sheet.classList.toggle('is-viewport-pop', available < 160);
+    sheet.classList.toggle('is-viewport-pop', available < minRoom);
   }
-  function placeSessionModelSheet() { placeComposerPopover($('session-model-sheet')); }
+  function placeSessionModelSheet() {
+    const sheet = $('session-model-sheet');
+    // Keep the controls above the keyboard even with a tall draft.
+    placeComposerPopover(sheet, sheet?.classList.contains('is-chatgpt') ? 460 : 280);
+  }
   function placeComposerPopovers() {
     placeComposerPopover($('cmd-sheet'));
     placeSessionModelSheet();
@@ -14964,6 +15804,16 @@ window.lingerStartMobile = async function (context) {
 
   function modelRows(res) {
     return res && Array.isArray(res.models) ? res.models : [];
+  }
+
+  // Some clients acknowledge the selected values without resending the
+  // catalog. Reuse only this session's options, never its previous values.
+  function modelSaveReceipt(sid, previous, next) {
+    if (!next || next.ok === false) throw new Error(next?.error || '切换失败');
+    if ((next.sessionId && next.sessionId !== sid) || (next.engine && next.engine !== previous.engine)) {
+      throw new Error('模型设置回执与当前会话不符，请重新读取');
+    }
+    return modelRows(next).length ? next : { ...next, models: modelRows(previous) };
   }
 
   function selectedModelRow(res) {
@@ -14993,12 +15843,35 @@ window.lingerStartMobile = async function (context) {
     });
   }
 
+  let renderedModelCatalog = '';
+
+  function updateModelSelection(body, res) {
+    for (const button of body.querySelectorAll('.status-chip')) {
+      const data = button.dataset;
+      const pressed = data.model != null ? data.model === res.model
+        : data.effort != null ? data.effort === res.effort
+        : data.max != null ? !!res.maxMode : data.value === currentParam(res, data.param);
+      button.classList.toggle('on', pressed);
+      button.setAttribute('aria-pressed', String(pressed));
+      if (data.max != null) {
+        button.dataset.max = pressed ? '0' : '1';
+        button.textContent = pressed ? 'Max 已开启' : 'Max 已关闭';
+      }
+      if (sessionModelBusy) button.setAttribute('aria-disabled', 'true');
+      else button.removeAttribute('aria-disabled');
+    }
+  }
+
   function renderSessionModelSheet() {
     const body = $('session-model-body');
     const note = $('session-model-note');
-    if (!body) return;
+    if (!body || !sessionModelOpen) return;
     const res = sessionModelCache;
     const sheet = $('session-model-sheet');
+    const focused = body.contains(document.activeElement) ? document.activeElement.dataset : null;
+    const scrollTop = body.scrollTop;
+    const previousList = body.querySelector('.session-model-options');
+    const modelScroll = previousList?.scrollTop || 0;
     const chatgpt = res ? res.engine === 'chatgpt' : sessionPlatform(view) === 'chatgpt';
     const antigravity = res ? res.engine === 'antigravity' : sessionPlatform(view) === 'antigravity';
     if (sheet) {
@@ -15007,19 +15880,46 @@ window.lingerStartMobile = async function (context) {
       sheet.querySelector('.sheet-title').textContent = chatgpt ? '模型、推理强度和速度' : antigravity ? '模型和推理强度' : '模型和档位';
     }
     placeSessionModelSheet();
-    body.replaceChildren();
     if (note) {
-      const text = sessionModelStatusText(res);
+      const text = sessionModelReadError ? '' : sessionModelBusy ? '正在保存设置…' : sessionModelStatusText(res);
       note.hidden = !text;
       note.textContent = text;
       note.setAttribute('role', 'status');
       note.setAttribute('aria-live', 'polite');
     }
-    if (!res) {
-      body.append(Object.assign(document.createElement('div'), {
-        className: 'pick-empty',
-        textContent: '正在读取模型和档位…',
-      }));
+    body.setAttribute('aria-busy', String(modelSavingInView() || (!res && !sessionModelReadError)));
+    // Keep the actual controls under a finger while a save or a background
+    // refresh completes. Rebuild only when the available choices change.
+    const row = res && selectedModelRow(res);
+    const catalog = res && !sessionModelReadError && modelRows(res).length
+      ? JSON.stringify([sessionModelId, res.engine, res.models, res.modelSelectionDisabled, res.efforts,
+          row?.efforts, row?.effortHeading, row?.supportsMaxMode, row?.params]) : '';
+    if (catalog && catalog === renderedModelCatalog && previousList) {
+      updateModelSelection(body, res);
+      return;
+    }
+    renderedModelCatalog = catalog;
+    body.replaceChildren();
+    if (sessionModelReadError) {
+      const recovery = document.createElement('div');
+      recovery.className = 'session-model-recovery';
+      const error = document.createElement('div');
+      error.setAttribute('role', 'alert');
+      error.textContent = sessionModelReadError + (res ? '。下方显示上次读取的设置。' : '');
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'cmd-retry';
+      retry.dataset.modelRetry = '';
+      retry.textContent = '重试';
+      recovery.append(error, retry);
+      body.append(recovery);
+      if (!res) return;
+    } else if (!res) {
+      const loading = document.createElement('div');
+      loading.className = 'pick-empty';
+      loading.setAttribute('role', 'status');
+      loading.textContent = '正在读取模型和档位…';
+      body.append(loading);
       return;
     }
     const modelBlock = document.createElement('div');
@@ -15030,6 +15930,8 @@ window.lingerStartMobile = async function (context) {
     modelBlock.append(modelLabel);
     const modelOptions = document.createElement('div');
     modelOptions.className = 'session-model-options';
+    modelOptions.setAttribute('role', 'group');
+    modelOptions.setAttribute('aria-label', '模型');
     modelBlock.append(modelOptions);
     const models = modelRows(res);
     if (!models.length) {
@@ -15042,14 +15944,15 @@ window.lingerStartMobile = async function (context) {
       const id = row.id || row.name || '';
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'status-chip' + (id && id === res.model ? ' on' : '');
+      btn.className = 'status-chip';
       btn.dataset.model = id;
-      btn.setAttribute('aria-pressed', String(id === res.model));
       btn.textContent = row.label || row.name || id || '不指定';
-      btn.disabled = (chatgpt && !!res.modelSelectionDisabled) || (antigravity && row.disabled === true);
+      btn.disabled = !id || (chatgpt && !!res.modelSelectionDisabled) || row.disabled === true;
       modelOptions.append(btn);
     });
     body.append(modelBlock);
+    const settings = document.createElement('div');
+    settings.className = 'session-model-settings';
     if (['grok', 'chatgpt', 'claude', 'kiro', 'kiro-ide', 'antigravity'].includes(res.engine)) {
       const hit = selectedModelRow(res);
       const efforts = hit && Array.isArray(hit.efforts) && hit.efforts.length
@@ -15072,28 +15975,25 @@ window.lingerStartMobile = async function (context) {
         efforts.forEach((item) => {
           const btn = document.createElement('button');
           btn.type = 'button';
-          btn.className = 'status-chip' + (item.id === res.effort ? ' on' : '');
+          btn.className = 'status-chip';
           btn.dataset.effort = item.id;
-          btn.setAttribute('aria-pressed', String(item.id === res.effort));
           btn.textContent = item.label || item.id;
           btn.disabled = antigravity && (item.disabled === true || efforts.length === 1);
           options.append(btn);
         });
-        body.append(block);
+        settings.append(block);
       }
-      if (res.engine === 'grok') return;
     }
-    const hit = selectedModelRow(res);
-    if (hit && hit.supportsMaxMode) {
+    const hit = res.engine === 'grok' ? null : selectedModelRow(res);
+    if (hit?.supportsMaxMode) {
       const block = document.createElement('div');
       block.className = 'session-model-block';
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'status-chip' + (res.maxMode ? ' on' : '');
-      btn.dataset.max = res.maxMode ? '0' : '1';
-      btn.textContent = res.maxMode ? 'Max 开' : 'Max 关';
+      btn.className = 'status-chip';
+      btn.dataset.max = '';
       block.append(btn);
-      body.append(block);
+      settings.append(block);
     }
     const defs = hit && Array.isArray(hit.params) ? hit.params : [];
     defs.forEach((def) => {
@@ -15102,24 +16002,45 @@ window.lingerStartMobile = async function (context) {
       block.className = 'session-model-block';
       const label = document.createElement('div');
       label.className = 'field-label';
-      label.textContent = def.name || def.id;
+      label.textContent = /^effort$/i.test(def.name || def.id) ? '推理强度' : def.name || def.id;
       block.append(label);
-      const current = currentParam(res, def.id);
       def.values.forEach((item) => {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'status-chip' + (item.value === current ? ' on' : '');
+        btn.className = 'status-chip';
         btn.dataset.param = def.id;
         btn.dataset.value = item.value;
-        btn.setAttribute('aria-pressed', String(item.value === current));
         btn.textContent = item.label || item.value;
         block.append(btn);
       });
-      body.append(block);
+      settings.append(block);
     });
-    body.querySelectorAll('button').forEach(button => {
-      button.disabled = button.disabled || (res.engine !== 'chatgpt' && sessionModelBusy);
-    });
+    if (settings.childElementCount) body.append(settings);
+    for (const group of settings.children) {
+      const label = group.querySelector('.field-label');
+      if (label && !group.querySelector('[role=group]')) {
+        group.setAttribute('role', 'group');
+        group.setAttribute('aria-label', label.textContent);
+      }
+    }
+    // Replacing options must not return someone reading a long catalog to its first row.
+    updateModelSelection(body, res);
+    if (previousList) {
+      modelOptions.scrollTop = modelScroll;
+    } else if (modelOptions.scrollHeight > modelOptions.clientHeight) {
+      const selected = modelOptions.querySelector('[aria-pressed=true]');
+      if (selected) modelOptions.scrollTop = selected.offsetTop - (modelOptions.clientHeight - selected.offsetHeight) / 2;
+    }
+    body.scrollTop = scrollTop;
+    for (const button of body.querySelectorAll('button')) {
+      if (focused && !button.disabled && (
+          focused.model != null && button.dataset.model === focused.model ||
+          focused.effort != null && button.dataset.effort === focused.effort ||
+          focused.max != null && button.dataset.max != null ||
+          focused.param != null && button.dataset.param === focused.param && button.dataset.value === focused.value)) {
+        button.focus({ preventScroll: true });
+      }
+    }
   }
 
   async function refreshSessionModel(openSheet, forceRefresh = false) {
@@ -15133,15 +16054,6 @@ window.lingerStartMobile = async function (context) {
       return;
     }
     const sid = view;
-    const saving = chatgptModelSaves.get(sid);
-    if (saving) {
-      sessionModelCache = saving.shown;
-      sessionModelChip = modelChipText(saving.shown);
-      renderModelPeek();
-      if (sessionModelOpen) renderSessionModelSheet();
-      return;
-    }
-    if (sessionModelBusy && sessionModelSavingId === sid) return;
     const token = ++sessionModelToken;
     if (sessionModelId !== sid) {
       stopSessionModelRecheck();
@@ -15149,6 +16061,21 @@ window.lingerStartMobile = async function (context) {
       sessionModelId = sid;
       sessionModelCache = null;
       sessionModelChip = '';
+    }
+    sessionModelReadError = '';
+    // Re-entering a conversation during its save restores its own snapshot.
+    // Another session's write must not lock this one or replace its options.
+    const pending = pendingModelWrites.get(sid);
+    sessionModelBusy = !!pending;
+    sessionModelSavingId = pending ? sid : '';
+    const saving = chatgptModelSaves.get(sid)?.shown || pending;
+    if (saving) {
+      sessionModelCache = saving;
+      sessionModelChip = modelChipText(saving);
+      sessionModelLoading = false;
+      renderModelPeek();
+      if (sessionModelOpen) renderSessionModelSheet();
+      return;
     }
     const forceLive = (openSheet || forceRefresh) && modelPlat === 'chatgpt';
     const cached = modelPlat === 'chatgpt' && chatgptModelSnapshots.get(sid);
@@ -15183,31 +16110,23 @@ window.lingerStartMobile = async function (context) {
         }).catch(() => {});
       }
       const res = antigravityPickerState(await request);
-      if (!res || res.ok === false) throw new Error((res && res.error) || '模型读取失败');
       if (token !== sessionModelToken || view !== sid) return;
+      if (!res || res.ok === false || res.sessionId && res.sessionId !== sid) {
+        throw new Error(res?.error || '模型读取失败');
+      }
       sessionModelCache = res;
       rememberSessionModel(sid, res);
       const shown = modelChipText(res);
       sessionModelChip = shown || known || '';
       if (pendingSessionModel && pendingSessionModel.id === sid) pendingSessionModel = null;
       renderModelPeek();
-      const sheet = $('session-model-sheet');
-      if (sheet && !sheet.hidden) renderSessionModelSheet();
+      if (sessionModelOpen) renderSessionModelSheet();
     } catch (e) {
-      if (token !== sessionModelToken) return;
-      const sheet = $('session-model-sheet');
-      if (openSheet && sheet && !sheet.hidden && !sessionModelCache) {
-        const body = $('session-model-body');
-        if (body) {
-          body.replaceChildren(Object.assign(document.createElement('div'), {
-            className: 'pick-empty',
-            textContent: '没读到模型和档位',
-          }));
-        }
-      }
-      // Automatic chip refresh is advisory. Keep the known selection while
-      // reconnecting; only an explicit picker request should interrupt the user.
-      if (openSheet && !String(e).includes('auth')) showToast(String(e.message || e));
+      if (token !== sessionModelToken || view !== sid || !sessionModelOpen) return;
+      const message = String(e?.message || '').trim();
+      sessionModelReadError = !message || message.includes('auth') || message === '模型读取失败'
+        ? '模型读取失败' : '模型读取失败 · ' + message;
+      renderSessionModelSheet();
     } finally {
       if (token === sessionModelToken) {
         sessionModelLoading = false;
@@ -15253,8 +16172,6 @@ window.lingerStartMobile = async function (context) {
     }
     const job = { next: choice, shown, confirmed: state };
     chatgptModelSaves.set(sid, job);
-    sessionModelBusy = true;
-    sessionModelSavingId = sid;
     renderModelPeek();
     renderSessionModelSheet();
     syncSendEnabled();
@@ -15264,8 +16181,7 @@ window.lingerStartMobile = async function (context) {
         job.next = null;
         try {
           const next = await api('/api/session-model', current);
-          if (!next || next.ok === false) throw new Error(next?.error || '切换失败');
-          job.confirmed = next;
+          job.confirmed = modelSaveReceipt(sid, job.confirmed, next);
         } catch (error) {
           if (!job.next && view === sid && !String(error).includes('auth')) showToast(String(error.message || error));
         }
@@ -15279,10 +16195,6 @@ window.lingerStartMobile = async function (context) {
       }
     } finally {
       chatgptModelSaves.delete(sid);
-      if (sessionModelSavingId === sid) {
-        sessionModelBusy = false;
-        sessionModelSavingId = '';
-      }
       renderModelPeek();
       if (view === sid) renderSessionModelSheet();
       syncSendEnabled();
@@ -15291,25 +16203,34 @@ window.lingerStartMobile = async function (context) {
   }
 
   async function commitSessionModel(patch) {
-    if (view && sessionModelCache?.engine === 'chatgpt') return commitChatgptModel(patch);
-    if (!view || !sessionModelCache || sessionModelBusy) return;
+    if (!view || sessionModelId !== view || !sessionModelCache || pendingModelWrites.has(view)) return;
+    sessionModelReadError = '';
+    if (sessionModelCache.engine === 'chatgpt') return commitChatgptModel(patch);
     const sid = view;
     // A GET started before this save must never restore the old selection.
     ++sessionModelToken;
     sessionModelRequests.delete(sid);
     const res = sessionModelCache;
     const model = patch.model != null ? patch.model : (res.model || '');
-    const effort = patch.effort != null ? patch.effort
-      : (patch.model && patch.model !== res.model ? (modelRows(res).find(row=>(row.id||row.name)===model)?.efforts||[]).find(item=>item.default)?.id || '' : res.effort || '');
+    const modelChanged = model !== res.model;
+    const nextModel = modelRows(res).find(row => (row.id || row.name) === model);
+    const defaultEffort = nextModel?.efforts?.find(item => item.default)?.id || '';
+    let effort = patch.effort ?? (modelChanged ? defaultEffort : res.effort || '');
     if (res.engine === 'antigravity' && model === res.model && effort === (res.effort || '')) return;
-    const maxMode = patch.maxMode != null ? !!patch.maxMode : !!res.maxMode;
+    const maxMode = patch.maxMode != null ? !!patch.maxMode
+      : model === res.model && !!res.maxMode;
     let modelParams = [];
     if (res.engine !== 'grok') {
       const basis = patch.model && patch.model !== res.model
         ? Object.assign({}, res, { model: patch.model, params: [] })
         : res;
       modelParams = paramsPayload(basis, patch.param || null);
+      if (res.engine === 'cursor') {
+        const parameter = modelParams.find(row => /^(effort|reasoning|reasoning_effort)$/i.test(row.id));
+        if (parameter) effort = parameter.value;
+      }
     }
+    pendingModelWrites.set(sid, res);
     sessionModelBusy = true;
     sessionModelSavingId = sid;
     sessionModelLoading = false;
@@ -15317,40 +16238,46 @@ window.lingerStartMobile = async function (context) {
     renderSessionModelSheet();
     syncSendEnabled();
     try {
-      const next = antigravityPickerState(await api('/api/session-model', {
+      const next = modelSaveReceipt(sid, res, antigravityPickerState(await api('/api/session-model', {
         sessionId: sid,
         model,
         effort,
         maxMode,
         modelParams,
-      }));
-      if (!next || next.ok === false) {
-        showToast((next && next.error) || '切换失败');
-        return;
-      }
-      rememberSessionModel(sid, next);
+      })));
       if (view !== sid) return;
+      rememberSessionModel(sid, next);
       sessionModelCache = next;
       sessionModelChip = modelChipText(next);
-      renderSessionModelSheet();
       if (next.engine === 'grok' && next.note) showSuccess(next.note);
       if (next.engine === 'chatgpt' && next.applied === true && !next.pending) {
         showSuccess(sessionModelStatusText(next) || '模型设置已应用');
       }
     } catch (e) {
-      if (!String(e).includes('auth')) showToast(String(e.message || e));
+      if (view === sid && !String(e).includes('auth')) showToast(String(e.message || e));
     } finally {
-      sessionModelBusy = false;
-      sessionModelSavingId = '';
-      renderModelPeek();
-      if (view === sid) renderSessionModelSheet();
-      syncSendEnabled();
+      pendingModelWrites.delete(sid);
+      if (sessionModelSavingId === sid) {
+        sessionModelBusy = false;
+        sessionModelSavingId = '';
+      }
+      if (view === sid) {
+        renderModelPeek();
+        renderSessionModelSheet();
+        syncSendEnabled();
+      }
     }
   }
 
   function onSessionModelClick(ev) {
     const btn = ev.target && ev.target.closest && ev.target.closest('button');
-    if (!btn || !sessionModelCache) return;
+    if (!btn || btn.disabled || !sessionModelOpen || !view || view !== sessionModelId || sessionModelBusy) return;
+    if (btn.dataset.modelRetry != null) {
+      btn.disabled = true;
+      refreshSessionModel(true, true);
+      return;
+    }
+    if (!sessionModelCache) return;
     if (btn.dataset.model != null && btn.dataset.model !== '') {
       commitSessionModel({ model: btn.dataset.model });
       return;
@@ -15505,6 +16432,7 @@ window.lingerStartMobile = async function (context) {
     if (!connShownAt) connShownAt = Date.now();
     const app = $('app');
     if (app) app.classList.toggle('is-offline', !!dim);
+    if (frame) renderBridgeChip();
     if (dim) window.lingerSessionAutonomy?.setConnected(false);
     connBusy = true;
     paintNet();
@@ -15515,7 +16443,10 @@ window.lingerStartMobile = async function (context) {
     clearTimeout(connHideTimer);
     document.querySelectorAll('.conn-inline').forEach((el) => el.classList.remove('show'));
     const app = $('app');
-    if (app) app.classList.remove('is-offline');
+    if (app?.classList.contains('is-offline')) {
+      app.classList.remove('is-offline');
+      if (frame) renderBridgeChip();
+    }
     connShownAt = 0;
     connBusy = false;
     paintNet();
@@ -15820,7 +16751,8 @@ window.lingerStartMobile = async function (context) {
     if (replyAction) {
       const row = replyDeliveries.get(replyAction.closest('[data-reply-id]')?.dataset.replyId);
       if (!replyAction.disabled && row?.sessionId === view) {
-        const act = replyAction.dataset.replyAction === 'retry' ? retryFailedReply : checkFailedReply;
+        const act = replyAction.dataset.replyAction === 'repair' ? repairFailedReply
+          : replyAction.dataset.replyAction === 'retry' ? retryFailedReply : checkFailedReply;
         act(row).catch(console.warn);
       }
       return;
@@ -15855,12 +16787,13 @@ window.lingerStartMobile = async function (context) {
   document.addEventListener('click', (ev) => {
     if (!quotaOpen) return;
     const bar = $('quota-bar');
-    if (ev.composedPath().includes(bar) || ev.target.closest?.('.linger-reset-dialog, .linger-client-accounts')) return;
+    if (ev.composedPath().includes(bar) ||
+        ev.target.closest?.('.linger-reset-dialog, .linger-client-accounts, #bridge-repair-dialog[data-purpose="quota"]')) return;
     quotaOpen = false;
     renderQuota();
   });
   $('quota-bar').addEventListener('keydown', (ev) => {
-    if (ev.key !== 'Escape' || clientEngine !== 'chatgpt' || !quotaOpen) return;
+    if (ev.key !== 'Escape' || !['chatgpt','antigravity','grok','cursor'].includes(clientEngine) || !quotaOpen) return;
     ev.preventDefault();
     quotaOpen = false;
     renderQuota();
@@ -16151,6 +17084,7 @@ window.lingerStartMobile = async function (context) {
     if (sessionModelOpen) {
       const sheet = $('session-model-sheet');
       // Saving redraws the buttons before this bubbles; the original path still contains the sheet.
+      if (ev.target.closest?.('button:disabled, .linger-notice')) return;
       if (!sheet || !ev.composedPath().includes(sheet)) closeSessionModelSheet();
     }
   });
@@ -16724,16 +17658,23 @@ window.lingerStartMobile = async function (context) {
       closeSessionModelSheet();
       return;
     }
+    if (!view) return;
     sessionModelOpen = true;
     closeCmdSheet();
+    showChatPanel('session-model', () => closeSessionModelSheet(true));
+    $('model-peek').setAttribute('aria-expanded', 'true');
     const sheet = $('session-model-sheet');
-    if (sheet) {
-      lingerMobileSetPanel(sheet, true);
-      renderSessionModelSheet();
-    }
+    lingerMobileSetPanel(sheet, true);
+    $('session-model-body').replaceChildren();
     refreshSessionModel(true);
+    $('session-model-close').focus({ preventScroll: true });
   });
-  $('session-model-close').addEventListener('click', closeSessionModelSheet);
+  $('session-model-close').addEventListener('click', () => closeSessionModelSheet(true));
+  document.addEventListener('keydown', ev => {
+    if (ev.key !== 'Escape' || !sessionModelOpen || ev.defaultPrevented || ev.isComposing) return;
+    ev.preventDefault();
+    closeSessionModelSheet(true);
+  });
   $('session-model-body').addEventListener('click', onSessionModelClick);
   $('compose-mode-row').addEventListener('click', (ev) => {
     const btn = ev.target.closest('[data-mode]');

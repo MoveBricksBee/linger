@@ -24,7 +24,7 @@
     return [...vendors.values()];
   }
   const workflowStatus = {
-    running: '运行中', paused: '已暂停', needs_input: '需要处理', needs_reconcile: '待核对',
+    running: '运行中', paused: '已暂停', waiting_quota: '等待额度', needs_input: '需要处理', needs_reconcile: '待核对',
     stopping: '正在停止', stopped: '已停止', succeeded: '已完成', failed: '失败',
   };
   const repairStatuses = {
@@ -36,6 +36,7 @@
     review_evidence: { kind: 'waitingUser', label: '待补充证据' },
     needs_input: { kind: 'waitingUser', label: '待补充信息' },
     needs_reconcile: { kind: 'waitingUser', label: '待核对' },
+    waiting_quota: { kind: 'offline', label: '等待额度' },
     paused: { kind: 'waitingUser', label: '已暂停' },
     stopped: { kind: 'waitingUser', label: '修复已暂停' },
     repairing: { kind: 'replying', label: '正在修复' },
@@ -218,6 +219,7 @@
     let stepStatus = [step.name, status].filter(Boolean).join(' · ');
     if (step.name && !repair && run.status === 'running') stepStatus = /中$/.test(step.name) ? step.name : step.name + '中';
     if (step.name && (!repair || stage === 'needs_input') && run.status === 'needs_input') stepStatus = step.name + '待补充';
+    if (step.name && !repair && run.status === 'waiting_quota') stepStatus = step.name + '等待额度';
     return { text: progress + ' · ' + stepStatus, status, statusTone, kind };
   }
 

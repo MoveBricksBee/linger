@@ -1,8 +1,8 @@
 //! Observe only visible outputs from the exact accepted native conversation.
 //! Transcript thinking/token fields are ignored and never enter handoff data.
 use super::{
-    adapter::{DeliveryObservation, EvidenceKind},
-    repository::Repository,
+    adapter::{ClientEvent, DeliveryObservation, EvidenceKind},
+    repository::{truncated_attempt, Repository, OUTPUT_CHANGED},
     types::*,
     Result,
 };
@@ -74,6 +74,7 @@ pub(super) struct VisibleTurn {
     pub(super) native_terminal_failure: bool,
     pub(super) truncated: bool,
     pub(super) native_position: Option<(Cursor, u64)>,
+    pub(super) failure: Option<super::adapter::DeliveryFailure>,
 }
 
 #[cfg(test)]
@@ -95,14 +96,38 @@ fn visible_scoped_turn(
     let output = native.output.as_ref().filter(|_| {
         continuation.is_none_or(|before| native.output_end.is_some_and(|end| end > before.offset()))
     });
+    let has_truncated_content = |value: &serde_json::Value| {
+        value["oversized"] == true
+            || value["truncated_fields"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|field| field == "content"))
+    };
+    let resolved_output = output.map(|value| {
+        if value["oversized"] != true && has_truncated_content(value) {
+            if let Ok(Some(full)) = antigravity_transcript::full_record_for(path, value) {
+                if antigravity_transcript::planner_completed(&full)
+                    && !has_truncated_content(&full)
+                    && !full["truncated_fields"]
+                        .as_array()
+                        .is_some_and(|fields| fields.iter().any(|field| field == "tool_calls"))
+                {
+                    return full;
+                }
+            }
+        }
+        value.as_ref().clone()
+    });
     Ok(VisibleTurn {
         matched: true,
-        body: output.and_then(|value| value["content"].as_str()).map(str::to_owned),
-        truncated: output.is_some_and(|value| value["oversized"] == true ||
-            value["truncated_fields"].as_array().is_some_and(|fields| fields.iter().any(|field| field == "content"))),
+        body: resolved_output
+            .as_ref()
+            .and_then(|value| value["content"].as_str())
+            .map(str::to_owned),
+        truncated: resolved_output.as_ref().is_some_and(has_truncated_content),
         failed: native.failed_at.is_some_and(|end| continuation.is_none_or(|before| end > before.offset())),
         native_terminal_failure: native.terminal_failure_after(continuation),
         native_position: Some((native.cursor.clone(), native.end)),
+        failure: None,
     })
 }
 
@@ -180,7 +205,15 @@ impl TurnPoller {
         // Bot's native journal can briefly report idle between tool calls. Give
         // unfinished prose the same settling interval as its ordinary mirror.
         let stable_polls = if engine == "grok-bot" && !stopping
-            && !turn.body.as_deref().is_some_and(|body| body.trim_end().ends_with("```") && body.contains("```linger-workflow-result")) { 24 } else { 3 };
+            && !turn.body.as_deref().is_some_and(|body| body.trim_end().ends_with("```") && body.contains("```linger-workflow-result")) {
+            24
+        } else if engine == "antigravity" && turn.truncated && !turn.failed && !stopping {
+            // The full log may lag the compact one. Poll it for up to ten
+            // seconds. A complete reply still needs three identical samples.
+            20
+        } else {
+            3
+        };
         if self.stable < stable_polls {
             return None;
         }
@@ -190,15 +223,15 @@ impl TurnPoller {
                 format!("{engine} native cancellation settled"),
             ));
         }
-        if turn.truncated {
-            Some((
-                EvidenceKind::TransportFailed,
-                format!("{engine}_visible_output_truncated"),
-            ))
-        } else if turn.failed {
+        if turn.failed {
             Some((
                 EvidenceKind::TransportFailed,
                 format!("{engine}_native_turn_failed"),
+            ))
+        } else if turn.truncated {
+            Some((
+                EvidenceKind::TransportFailed,
+                format!("{engine}_visible_output_truncated"),
             ))
         } else if let Some(body) = turn.body {
             Some((EvidenceKind::DesktopTurnSettled, body))
@@ -396,6 +429,75 @@ fn scoped_snapshot(
     Some((idle, turn))
 }
 
+const OUTPUT_UNAVAILABLE: &str = "workflow_output_unavailable";
+
+fn read_recovered_body(
+    run: &WorkflowRun, mut sample: impl FnMut() -> Result<(bool, VisibleTurn)>, mut pause: impl FnMut(),
+) -> Result<String> {
+    let attempt = truncated_attempt(run)?;
+    let role = run.definition.steps[run.current_step].role;
+    let mut poller = TurnPoller::default();
+    for index in 0..3 {
+        if index != 0 { pause(); }
+        let (idle, turn) = sample()?;
+        if !turn.matched {
+            return Err(OUTPUT_CHANGED.into());
+        }
+        if !idle || turn.failed || turn.truncated {
+            return Err(OUTPUT_UNAVAILABLE.into());
+        }
+        if let Some((EvidenceKind::DesktopTurnSettled, body)) = poller.poll("antigravity", Some((idle, turn)), false) {
+            // A manual read must never trigger a formatting-correction send.
+            super::result::parse(&body, &attempt.dispatch_id, role).map_err(|_| OUTPUT_UNAVAILABLE)?;
+            return Ok(body);
+        }
+    }
+    Err(OUTPUT_UNAVAILABLE.into())
+}
+
+/// Retrieve only the original terminal reply. The ordinary inbox worker
+/// verifies the project, captures the checkout and runs the configured checks.
+pub(super) fn recover_output(
+    repo: &Repository, store: &crate::store::Store, id: &str, revision: u64,
+) -> Result<WorkflowRun> {
+    let run = repo.run(id)?;
+    if run.revision != revision {
+        return Err("workflow_revision_conflict".into());
+    }
+    let attempt = truncated_attempt(&run)?;
+    let session = &attempt.session_id;
+    let dispatch = &attempt.dispatch_id;
+    if repo.lease_owner(session)?.as_deref() != Some(id) {
+        return Err(OUTPUT_CHANGED.into());
+    }
+    let thread = bound(store, session).ok_or(OUTPUT_CHANGED)?;
+    let path = transcript_path(&thread).ok_or(OUTPUT_UNAVAILABLE)?;
+    let body = read_recovered_body(&run, || {
+        let observed = scoped_snapshot(store, attempt, &thread, false).ok_or(OUTPUT_UNAVAILABLE)?;
+        let native = antigravity_transcript::latest_turn(&path).map_err(|_| OUTPUT_UNAVAILABLE)?;
+        // Legacy deliveries can lack a saved cursor. Reject a later turn even
+        // if a user has pasted both the old prompt and its result block.
+        let created = native.last["created_at"].as_str().and_then(crate::quota::parse_rfc3339_ms);
+        if native.output_end != Some(native.end)
+            || observed.1.native_position.as_ref().is_none_or(|(cursor, end)| *cursor != native.cursor || *end != native.end)
+            || created.is_none_or(|when| when > run.updated_at)
+            || super::runtime::local_dispatch_conflicts(store, attempt, super::runtime::can_restore_antigravity_input(store, &run, attempt))
+        {
+            return Err(OUTPUT_CHANGED.into());
+        }
+        Ok(observed)
+    }, || thread::sleep(Duration::from_millis(500)))?;
+    let event = ClientEvent {
+        dispatch_id: dispatch.clone(), session_id: session.clone(), turn_id: dispatch.clone(),
+        kind: EvidenceKind::DesktopTurnSettled, body, code_snapshot_id: None, code_diff: None,
+        verification: None, review_page_interrupted: false, failure: None,
+    };
+    let updated = repo.recover_native_output(id, revision, &event, crate::store::now_ms())?;
+    let _ = store.op_settle_turn_assistant_if(session, event.body, false,
+        |messages| super::runtime::latest_user_owns(messages, dispatch));
+    Ok(updated)
+}
+
 fn observe_or_recover(
     watch: Result<()>,
     mut read: impl FnMut() -> Option<(bool, VisibleTurn)>,
@@ -497,7 +599,10 @@ pub(super) fn watch_native(
                         eprintln!("[workflow] Antigravity result could not be stored: {error}");
                     }
                 } else {
-                    super::runtime::native(&session, Some(&dispatch), kind, &body);
+                    let failure = (kind == EvidenceKind::TransportFailed)
+                        .then(|| poller.last_turn.as_ref().and_then(|turn| turn.failure.clone()))
+                        .flatten();
+                    super::runtime::native_with_failure(&session, Some(&dispatch), kind, &body, failure);
                 }
                 return;
             }
@@ -651,6 +756,144 @@ mod tests {
     }
 
     #[test]
+    fn delayed_full_log_recovers_before_a_bounded_truncation_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let compact = dir.path().join("transcript.jsonl");
+        let full = dir.path().join("transcript_full.jsonl");
+        let user = json!({"type":"USER_INPUT","content":"Dispatch: original"});
+        let mut output = json!({"type":"PLANNER_RESPONSE","step_index":172,"status":"DONE",
+            "created_at":"2026-12-20T04:56:42Z","content":"short","truncated_fields":["content"]});
+        std::fs::write(&compact, format!("{user}\n{output}\n")).unwrap();
+        let sample = || Some((true, visible_turn(&compact, "original").unwrap()));
+        let mut waiting = TurnPoller::default();
+        for _ in 0..19 {
+            assert!(waiting.poll("antigravity", sample(), false).is_none());
+        }
+        assert_eq!(waiting.poll("antigravity", sample(), false),
+            Some((EvidenceKind::TransportFailed, "antigravity_visible_output_truncated".into())));
+
+        let mut delayed = TurnPoller::default();
+        for _ in 0..5 {
+            assert!(delayed.poll("antigravity", sample(), false).is_none());
+        }
+        output.as_object_mut().unwrap().remove("truncated_fields");
+        output["content"] = json!("complete");
+        std::fs::write(&full, format!("{user}\n{output}\n")).unwrap();
+        for _ in 0..2 {
+            assert!(delayed.poll("antigravity", sample(), false).is_none());
+        }
+        assert_eq!(delayed.poll("antigravity", sample(), false),
+            Some((EvidenceKind::DesktopTurnSettled, "complete".into())));
+    }
+
+    #[test]
+    fn truncated_output_recovery_preserves_dispatch_and_uses_the_durable_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.db");
+        let repo = Repository::open(&path).unwrap();
+        let mut definition = antigravity_text_template();
+        definition.workspace = Some("C:/project".into());
+        definition.limits.step_timeout_ms = Some(1000);
+        let sessions = definition.steps.iter().map(|s| (s.id.clone(), format!("antigravity-{}", s.id))).collect();
+        let run = engine::start(&repo, definition, "fixture".into(), None, sessions, None, None, 100).unwrap();
+        let run = repo.update(&run.id, run.revision, "fixture_running", 101, |r| {
+            let a = r.attempts.last_mut().unwrap();
+            a.status = AttemptStatus::Running;
+            a.started_at = Some(101);
+            a.outbox = OutboxStatus::Accepted;
+            a.turn_id = Some(a.dispatch_id.clone());
+            Ok(true)
+        }).unwrap();
+        let a = run.active_attempt().unwrap();
+        let mut event = ClientEvent {
+            dispatch_id: a.dispatch_id.clone(), session_id: a.session_id.clone(), turn_id: a.dispatch_id.clone(),
+            kind: EvidenceKind::TransportFailed, body: "antigravity_visible_output_truncated".into(),
+            code_snapshot_id: None, code_diff: None, verification: None, review_page_interrupted: false, failure: None,
+        };
+        let failed = engine::observe(&repo, &run.id, &event, 102).unwrap();
+        assert!(!needs_observer(&failed));
+        let body = format!("Recovered\n```linger-workflow-result\n{}\n```",
+            json!({"version":1,"dispatchId":a.dispatch_id,"status":"completed","summary":"done"}));
+        let sample = |text: &str, idle| Ok(snapshot("", text, idle).unwrap());
+        let read = |text: &str, idle| read_recovered_body(&failed, || sample(text, idle), || {});
+        assert!(read(&body, false).is_err());
+        assert!(read("incomplete", true).is_err());
+        assert!(read(&body.replace(&a.dispatch_id, "foreign"), true).is_err());
+        let mut forged = failed.clone();
+        forged.attempts.last_mut().unwrap().artifact_id = Some("ordinary-failure".into());
+        assert!(truncated_attempt(&forged).is_err());
+        let mut retargeted = failed.clone();
+        retargeted.sessions.insert(run.definition.steps[0].id.clone(), "antigravity-other".into());
+        assert!(truncated_attempt(&retargeted).is_err());
+        assert!(repo.native_events().unwrap().is_empty());
+
+        event.kind = EvidenceKind::DesktopTurnSettled;
+        event.body = read(&body, true).unwrap();
+        assert_eq!(repo.recover_native_output(&run.id, failed.revision, &event, 1101).unwrap_err(),
+            "workflow_output_expired");
+        let edited = Repository::memory();
+        let copied = edited.create_run(failed.clone(), 102, None).unwrap();
+        let changed = edited.update(&copied.id, copied.revision, "pending_step_changed", 103, |r| {
+            r.definition.steps[0].instruction = "A different task".into();
+            Ok(true)
+        }).unwrap();
+        assert_eq!(edited.recover_native_output(&run.id, changed.revision, &event, 104).unwrap_err(),
+            OUTPUT_CHANGED);
+        assert!(edited.native_events().unwrap().is_empty());
+        assert_eq!(repo.run(&run.id).unwrap(), failed);
+        repo.enqueue_native(&run.id, &event).unwrap();
+        assert_eq!(repo.recover_native_output(&run.id, failed.revision, &event, 104).unwrap_err(),
+            OUTPUT_UNAVAILABLE);
+        repo.ack_native(&repo.native_events().unwrap()[0].0).unwrap();
+        let resume = || repo.recover_native_output(&run.id, failed.revision, &event, 104);
+        let recovered = resume().unwrap();
+        assert_eq!(recovered.status, RunStatus::Running);
+        assert_eq!(recovered.active_attempt(), Some(a));
+        assert_eq!(resume().unwrap_err(), "workflow_revision_conflict");
+        assert!(recovered.artifacts.is_empty() && recovered.user_answers.is_empty());
+        drop(repo);
+        let reopened = Repository::open(&path).unwrap();
+        assert_eq!(reopened.recover(105).unwrap(), 1);
+        let events = reopened.scheduler_native_events().unwrap();
+        assert_eq!(events.len(), 1);
+        let (_, id, pending) = &events[0];
+        let next = engine::observe(&reopened, id, pending, 106).unwrap();
+        assert_eq!(next.current_step, 1);
+        assert_eq!(next.status, RunStatus::Running);
+        assert_eq!(next.attempts.len(), 2);
+        assert_eq!(next.attempts[0].status, AttemptStatus::Succeeded);
+        assert_eq!(next.artifacts[0].body, body);
+        assert_eq!(next.artifacts[0].dispatch_id, a.dispatch_id);
+    }
+
+    /// Supply an offline snapshot containing a truncated run and its session.
+    /// Native logs are read in place. No scheduler, dispatch or Git work runs.
+    #[test]
+    #[ignore = "requires LINGER_TRUNCATED_SNAPSHOT and the original Antigravity logs"]
+    fn recover_saved_truncated_output_in_copy() {
+        let source = std::path::PathBuf::from(std::env::var_os("LINGER_TRUNCATED_SNAPSHOT").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["workflows.db", "sessions.json"] {
+            std::fs::copy(source.join(file), dir.path().join(file)).unwrap();
+        }
+        let repo = Repository::open(&dir.path().join("workflows.db")).unwrap();
+        let store = crate::store::Store::load(dir.path().to_owned());
+        let run = repo.runs().unwrap().into_iter().find(|r| truncated_attempt(r).is_ok()).unwrap();
+        let attempt = truncated_attempt(&run).unwrap();
+        let recovered = recover_output(&repo, &store, &run.id, run.revision).unwrap();
+        assert_eq!(recovered.attempts.len(), run.attempts.len());
+        assert_eq!(recovered.active_attempt().unwrap().outbox, OutboxStatus::Accepted);
+        let pending = repo.native_events_for_attempt(&attempt.dispatch_id, &attempt.session_id).unwrap();
+        assert_eq!(pending.len(), 1);
+        let reply = &pending[0].2;
+        assert_eq!(reply.kind, EvidenceKind::DesktopTurnSettled);
+        let role = run.definition.steps[run.current_step].role;
+        let parsed = super::super::result::parse(&reply.body, &attempt.dispatch_id, role).unwrap();
+        assert_eq!(parsed.status, super::super::result::OutputStatus::Completed);
+        assert_eq!(recover_output(&repo, &store, &run.id, run.revision).unwrap_err(), "workflow_revision_conflict");
+    }
+
+    #[test]
     fn native_result_after_database_reopen_continues_with_the_next_step() {
         use std::cell::Cell;
         struct Native {
@@ -734,6 +977,7 @@ mod tests {
                     code_diff: None,
                     verification: None,
                     review_page_interrupted: false,
+                    failure: None,
                 }),
             ).unwrap();
             let (inbox, _, event) = repo.native_events().unwrap().remove(0);
@@ -802,5 +1046,101 @@ mod tests {
         assert!(transcript(&failed, "dispatch-test").failed);
         let cut=user+"\n"+&json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"cut","truncated_fields":["content"]}).to_string();
         assert!(transcript(&cut, "dispatch-test").truncated);
+    }
+
+    #[test]
+    fn truncated_compact_output_resolves_only_matching_completed_full_record() {
+        let dir = std::env::temp_dir().join(crate::store::gen_id("antigravity-full-fallback-"));
+        std::fs::create_dir(&dir).unwrap();
+        let compact = dir.join("transcript.jsonl");
+        let full = dir.join("transcript_full.jsonl");
+        let user = json!({"type":"USER_INPUT","step_index":1,"created_at":"2026-12-20T04:48:18Z","content":"Dispatch: dispatch-full"});
+        let truncated_planner = json!({
+            "type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-20T04:56:42Z",
+            "status":"DONE","content":"cut","truncated_fields":["content"]
+        });
+        std::fs::write(&compact, format!("{user}\n{truncated_planner}\n")).unwrap();
+
+        // Missing sibling full log stays fail-closed.
+        let missing = visible_turn(&compact, "dispatch-full").unwrap();
+        assert!(missing.truncated);
+
+        // Mismatched timestamp stays fail-closed.
+        let wrong_time = json!({
+            "type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-20T04:56:43Z",
+            "status":"DONE","content":"wrong record"
+        });
+        std::fs::write(&full, format!("{user}\n{wrong_time}\n")).unwrap();
+        assert!(visible_turn(&compact, "dispatch-full").unwrap().truncated);
+
+        // Non-terminal full record with tool_calls stays fail-closed.
+        let tool_call = json!({
+            "type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-20T04:56:42Z",
+            "status":"DONE","content":"intermediate","tool_calls":[{"name":"read_file"}]
+        });
+        std::fs::write(&full, format!("{user}\n{tool_call}\n")).unwrap();
+        assert!(visible_turn(&compact, "dispatch-full").unwrap().truncated);
+
+        // Still-truncated full record stays fail-closed.
+        let still_cut = json!({
+            "type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-20T04:56:42Z",
+            "status":"DONE","content":"still cut","truncated_fields":["content"]
+        });
+        std::fs::write(&full, format!("{user}\n{still_cut}\n")).unwrap();
+        assert!(visible_turn(&compact, "dispatch-full").unwrap().truncated);
+
+        // Exact matching completed full record resolves full content without leaking thinking.
+        let complete = json!({
+            "type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-20T04:56:42Z",
+            "status":"DONE","thinking":"private chain","content":"full visible result"
+        });
+        std::fs::write(&full, format!("{user}\n{complete}\n")).unwrap();
+        let resolved = visible_turn(&compact, "dispatch-full").unwrap();
+        assert!(resolved.matched);
+        assert!(!resolved.truncated);
+        assert_eq!(resolved.body.as_deref(), Some("full visible result"));
+
+        // source_trajectory_step_info mismatch stays fail-closed.
+        let compact_with_src = json!({
+            "type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-20T04:56:42Z",
+            "status":"DONE","content":"cut","truncated_fields":["content"],
+            "source_trajectory_step_info":{"cascade_id":"c","trajectory_id":"t1","step_index":2}
+        });
+        std::fs::write(&compact, format!("{user}\n{compact_with_src}\n")).unwrap();
+        let full_wrong_src = json!({
+            "type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-20T04:56:42Z",
+            "status":"DONE","content":"wrong src",
+            "source_trajectory_step_info":{"cascade_id":"c","trajectory_id":"t2","step_index":2}
+        });
+        std::fs::write(&full, format!("{user}\n{full_wrong_src}\n")).unwrap();
+        assert!(visible_turn(&compact, "dispatch-full").unwrap().truncated);
+
+        let full_right_src = json!({
+            "type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-20T04:56:42Z",
+            "status":"DONE","content":"right src",
+            "source_trajectory_step_info":{"cascade_id":"c","trajectory_id":"t1","step_index":2}
+        });
+        std::fs::write(&full, format!("{user}\n{full_right_src}\n")).unwrap();
+        let resolved_src = visible_turn(&compact, "dispatch-full").unwrap();
+        assert!(!resolved_src.truncated);
+        assert_eq!(resolved_src.body.as_deref(), Some("right src"));
+
+        // Asymmetric source_trajectory_step_info (omitted in compact, present in full) stays fail-closed.
+        let compact_no_src = json!({
+            "type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-20T04:56:42Z",
+            "status":"DONE","content":"","truncated_fields":["content"]
+        });
+        std::fs::write(&compact, format!("{user}\n{compact_no_src}\n")).unwrap();
+        std::fs::write(&full, format!("{user}\n{full_right_src}\n")).unwrap();
+        assert!(visible_turn(&compact, "dispatch-full").unwrap().truncated);
+
+        // Empty compact content + truncated_fields resolves matching full record even with incomplete trailing line.
+        std::fs::write(&full, format!("{user}\n{complete}\n{{\"type\":\"GENERIC\",\"partial")).unwrap();
+        let resolved_empty = visible_turn(&compact, "dispatch-full").unwrap();
+        assert!(resolved_empty.matched);
+        assert!(!resolved_empty.truncated);
+        assert_eq!(resolved_empty.body.as_deref(), Some("full visible result"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

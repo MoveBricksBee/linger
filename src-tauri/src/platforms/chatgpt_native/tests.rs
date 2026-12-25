@@ -267,14 +267,18 @@ fn workflow_review_silent_requires_confirmed_readonly_and_disabled_external_tool
         changed[key] = invalid;
         assert!(confirmed_workflow_review_permissions(&changed).is_err());
     }
-    let mut params = json!({"config":workflow_review_config(&json!({"config":{"mcp_servers":{"linger":{"enabled":true},"another":{}}}})).unwrap()});
+    let mut params = json!({"config":workflow_review_config(&json!({"config":{"mcp_servers":{
+        "linger":{"command":"node","enabled":true},"another":{"url":"https://example.invalid"}
+    }}})).unwrap()});
     let options = json!({"preferredModel":"gpt-6.2-astra","preferredEffort":"max","preferredServiceTier":"priority"});
     resume_model_params(&mut params, options.as_object().unwrap(), false);
     assert_eq!(params["model"], "gpt-6.2-astra");
     assert_eq!(params["serviceTier"], "priority");
     let config = &params["config"];
     assert_eq!(config["model_reasoning_effort"], "max");
-    assert_eq!(config["mcp_servers"], json!({"linger":{"enabled":false},"another":{"enabled":false}}));
+    assert_eq!(config["mcp_servers"], json!({
+        "linger":{"command":"node","enabled":false},"another":{"url":"https://example.invalid","enabled":false}
+    }));
     assert_eq!(config["features"]["shell_tool"], false);
     assert_eq!(config["features"]["unified_exec"], false);
     assert_eq!(config["tool_output_token_limit"], 2 * crate::workflows::context::REVIEW_EVIDENCE_PAGE_BYTES);
@@ -282,6 +286,82 @@ fn workflow_review_silent_requires_confirmed_readonly_and_disabled_external_tool
     for inventory in [json!({}), json!({"data":[{"runtimeStatus":"starting"}]}), json!({"data":[{"runtimeStatus":"ready"}]})] {
         assert!(confirm_workflow_review_inventory(&inventory).is_err());
     }
+}
+
+#[test]
+fn workflow_review_config_rejects_incomplete_transports_before_sending() {
+    for invalid in [
+        json!({}), json!({"enabled":false}), json!({"command":"  "}), json!({"url":42}),
+        json!({"command":"node","url":"https://example.invalid"}),
+    ] {
+        let error = workflow_review_config(&json!({"config":{"mcp_servers":{"linger":invalid}}})).unwrap_err();
+        let receipt = review_config_rejection("dispatch-a", &format!("[review_config] {error}")).unwrap();
+        assert_eq!(receipt["deliveryRejected"], true);
+        assert_eq!(receipt["dispatchId"], "dispatch-a");
+        assert!(receipt["error"].as_str().unwrap().starts_with("review_config_not_sent:"));
+    }
+    assert!(review_config_rejection("a", "failed to load configuration: invalid transport").is_some());
+    assert!(review_config_rejection("a", "socket closed").is_none());
+    assert!(review_config_rejection("a", "[review_config] [delivery_unknown] timeout").is_none());
+}
+
+#[test]
+fn workflow_review_config_preserves_mcp_transport_and_omits_cli_linger_overrides() {
+    let config = workflow_review_config(&json!({
+        "config": {
+            "mcp_servers": {
+                "linger": {
+                    "command": "/usr/local/bin/node",
+                    "args": ["/tmp/linger.js"],
+                    "env": {"LINGER_BIND_ID": "s1"},
+                    "environment_id": "local",
+                    "tool_timeout_sec": null,
+                    "enabled": false
+                },
+                "dotted.http": {
+                    "url": "https://example.invalid/mcp",
+                    "bearer_token_env_var": "API_TOKEN",
+                    "http_headers": {"Authorization": "Bearer secret"},
+                    "tool_timeout_sec": null,
+                    "required": true,
+                    "enabled": true
+                }
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        config["mcp_servers"],
+        json!({
+            "linger": {"command": "/usr/local/bin/node", "enabled": false},
+            "dotted.http": {"url": "https://example.invalid/mcp", "required": false, "enabled": false}
+        })
+    );
+    assert_eq!(
+        workflow_review_config(&json!({"config": {"mcp_servers": null}})).unwrap()["mcp_servers"],
+        json!({})
+    );
+    assert_eq!(
+        workflow_review_config(&json!({"config": {}})).unwrap()["mcp_servers"],
+        json!({})
+    );
+    assert!(workflow_review_config(&json!({"config": {"mcp_servers": []}})).is_err());
+    assert!(workflow_review_config(&json!({"config": {"mcp_servers": {"broken": "not-an-object"}}})).is_err());
+
+    let node = Path::new("/opt/node");
+    let script = Path::new("/tmp/linger.js");
+    let portfile = Path::new("/tmp/mcp.port");
+    let cwd = Path::new("/tmp/work");
+    assert!(native_mcp_overrides(true, false, node, script, "s1", portfile, cwd).is_empty());
+    assert!(native_mcp_overrides(true, true, node, script, "s1", portfile, cwd).is_empty());
+
+    let normal = native_mcp_overrides(false, false, node, script, "s1", portfile, cwd);
+    assert_eq!(normal[0], "mcp_servers.linger.enabled=true");
+    assert!(normal.iter().any(|item| item.starts_with("mcp_servers.linger.command=")));
+    assert!(!normal.iter().any(|item| item.contains("LINGER_RECONNECT_GIVE_UP_MS")));
+
+    let durable = native_mcp_overrides(false, true, node, script, "s1", portfile, cwd);
+    assert!(durable.iter().any(|item| item == r#"mcp_servers.linger.env.LINGER_RECONNECT_GIVE_UP_MS="0""#));
 }
 
 #[test]
@@ -400,12 +480,42 @@ fn settings_catalog()->Value{
         "efforts":[{"id":"low","label":"低"},{"id":"xhigh","label":"超高"}]}]})
 }
 
+// Opt in with an already loaded desktop thread and its project. This checks
+// the real read-only fallback without sending a turn or changing the live store.
+#[test]
+#[ignore = "requires a loaded ChatGPT desktop thread and unavailable shared IPC"]
+fn autonomy_desktop_permission_inspection_live() {
+    let thread = std::env::var("LINGER_TEST_DESKTOP_THREAD").unwrap();
+    let project = std::env::var("LINGER_TEST_DESKTOP_PROJECT").unwrap();
+    assert!(inspect_desktop_thread(&thread).unwrap_err().starts_with(writer_handoff::ENDPOINT_MISSING));
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::load(root.path().to_owned());
+    let session = format!("chatgpt-{thread}");
+    store.op_upsert_empty_session(&session).unwrap();
+    store.mutate_sessions(|data| {
+        let row = data.sessions.iter_mut().find(|s| s.id == session).unwrap();
+        row.workspace = Some(project.clone());
+        row.workspace_source = Some(crate::store::WORKSPACE_SOURCE_AUTHORITATIVE.into());
+        row.extra.insert("platform".into(), json!("chatgpt"));
+        row.extra.insert("chatgptThreadId".into(), json!(thread));
+    }).unwrap();
+    let proof = inspect_session_permissions(&store, &session, None).unwrap();
+    assert_eq!(proof["threadId"], thread);
+    assert!(same_file::is_same_file(proof["cwd"].as_str().unwrap(), project).unwrap());
+    assert!(proof["modelOptions"]["model"].is_string());
+    assert!(proof["permissions"]["sandbox"].is_object());
+    assert!(!proof["permissions"]["approvalPolicy"].is_null());
+    assert!(!is_silent(&store, &session));
+}
+
 #[test]
 fn autonomy_reconnect_restores_bound_options_and_checks_the_owner_response() {
-    let fields = json!({"preferredModel":"gpt-6.2-sol","preferredEffort":"low","preferredServiceTier":"priority",
+    let fields = json!({"chatgptPendingModelOptions":true,"preferredModel":"gpt-6.2-sol","preferredEffort":"low","preferredServiceTier":"priority",
         "chatgptAutonomyPermissions":{"approvalPolicy":"never"},
         "chatgptAutonomyModelOptions":{"model":"gpt-6.2-astra","effort":"max","serviceTier":"standard"}});
     let fields = fields.as_object().unwrap();
+    assert_eq!(pending_model_options(fields, true), None);
+    assert_eq!(pending_model_options(fields, false), Some(("gpt-6.2-sol".into(), "low".into(), "priority".into())));
     let mut params = json!({"permissions":"original"});
     resume_model_params(&mut params, fields, true);
     assert_eq!(params, json!({"permissions":"original","model":"gpt-6.2-astra","config":{"model_reasoning_effort":"max"},"serviceTier":"default"}));

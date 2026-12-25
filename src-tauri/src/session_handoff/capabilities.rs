@@ -1180,6 +1180,10 @@ pub fn validate_create_spec(
         unavailable_reason = env.grok_login_blocker.clone();
     }
 
+    if unavailable_reason.is_none() && spec.engine == "grok" && spec.model.is_none() && spec.effort.is_some() {
+        unavailable_reason = Some("请先选择 Grok 模型，再设置思考强度".into());
+    }
+
     if unavailable_reason.is_none() && spec.engine == "chatgpt" && ctx.chatgpt_signed_out {
         unavailable_reason = Some("ChatGPT 账号未登录".into());
     }

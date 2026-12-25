@@ -182,8 +182,14 @@
     }
     return '';
   };
+  // The native model button's aria-label is localized. Prefer the stable
+  // test ID used by current Antigravity; retain legacy English and Chinese.
+  const modelTrigger = () => document.querySelector('button[data-testid="model-selector-trigger"]')
+    || document.querySelector('button[aria-label^="Select model"]')
+    || document.querySelector('button[aria-label^="选择模型"]')
+    || document.querySelector('button[aria-label^="選擇模型"]');
   const picker = (withUserStatus = false) => {
-    const button = document.querySelector('button[aria-label^="Select model"]');
+    const button = modelTrigger();
     let fiber = button?.[Object.keys(button).find(key => key.startsWith('__reactFiber'))];
     for (let depth = 0; fiber && depth < 40; depth++, fiber = fiber.return) {
       const props = fiber.memoizedProps;
@@ -213,6 +219,7 @@
       const seconds = row.quotaInfo?.resetTime?.seconds;
       const resetsAt = seconds == null ? null : Number(seconds);
       return { id: String(row.value), name: row.label, label: row.label, disabled: !!row.disabled,
+        modelId: typeof row.modelId === "string" ? row.modelId : null,
         usedPercent: typeof remaining === 'number' && remaining >= 0 && remaining <= 1 ? (1 - remaining) * 100 : null,
         resetsAt: Number.isFinite(resetsAt) && resetsAt > 0 ? resetsAt : null };
     });
@@ -222,11 +229,24 @@
       plan: props.userStatus?.userTier?.name || props.userStatus?.planStatus?.planInfo?.planName || '', updatedAt: Date.now() };
   };
   const quota = async request => {
+    const currentIdentity = request?.displayOnly ? accountIdentity()?.key : request?.identity;
+    if (request?.displayOnly && !currentIdentity) throw Error('Antigravity 当前登录身份无法核验');
     if (request?.identity && accountIdentity()?.key !== request.identity) throw Error('Antigravity 登录身份已变化');
     const snapshot = models();
+    // Some supported native layouts expose only model-level quota in the
+    // model picker. Preserve that real read as a display fallback, never use
+    // it as a substitute for shared windows in model-routing decisions.
+    const modelOnly = reason => {
+      if (request?.identity && !request.displayOnly) throw Error(reason);
+      if (currentIdentity && accountIdentity()?.key !== currentIdentity) throw Error('Antigravity 登录身份已变化');
+      if (!snapshot.models.some(row => Number.isFinite(row.usedPercent))) throw Error(reason);
+      const selected = snapshot.models.find(row => row.id === snapshot.model);
+      return { ...snapshot, email: accountIdentity()?.label || '', usedPercent: Number.isFinite(selected?.usedPercent) ? selected.usedPercent : null,
+        quotaNote: '共享额度未返回，仅显示原生模型余量', updatedAt: Date.now() };
+    };
     const props = picker();
     const modelId = props.selectedModel?.modelId || '';
-    const trigger = document.querySelector('button[aria-label^="Select model"]');
+    const trigger = modelTrigger();
     let fiber = trigger?.[Object.keys(trigger).find(key => key.startsWith('__reactFiber'))];
     let service;
     for (let depth = 0; fiber && !service && depth < 90; depth++, fiber = fiber.return) {
@@ -235,23 +255,63 @@
         if (typeof cloud?.retrieveUserQuotaSummary === 'function') { service = cloud; break; }
       }
     }
-    if (!service) throw Error('原生 Usage 服务尚未就绪');
-    const { response } = await service.retrieveUserQuotaSummary();
-    if (!Array.isArray(response?.groups)) throw Error('原生 Usage 暂未返回共享额度');
+    if (!service) return modelOnly('原生 Usage 服务尚未就绪');
+    let response;
+    try { ({ response } = await service.retrieveUserQuotaSummary()); }
+    catch (_) { return modelOnly('原生 Usage 服务暂不可用'); }
+    if (!Array.isArray(response?.groups)) return modelOnly('原生 Usage 暂未返回共享额度');
+    const parseExactWindowMins = value => {
+      const text = String(value || '').trim().toLowerCase();
+      if (!text) return null;
+      if (text === 'daily') return 1440;
+      if (text === 'weekly') return 10080;
+      if (text === 'monthly') return 43200;
+      const match = /^(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks)$/.exec(text);
+      if (!match) return null;
+      const count = Number(match[1]);
+      if (!Number.isFinite(count) || count <= 0) return null;
+      const unit = match[2][0];
+      return unit === 'm' ? count : unit === 'h' ? count * 60 : unit === 'd' ? count * 1440 : count * 10080;
+    };
+    const parseWindowMins = (window, id) => {
+      const direct = parseExactWindowMins(window);
+      if (direct != null) return direct;
+      const suffix = String(id || '').trim().split(/[-_]/).pop();
+      return parseExactWindowMins(suffix);
+    };
+    const pickNearestWindow = windows => {
+      let best = null;
+      windows.forEach((entry, index) => {
+        if (!entry || !Number.isFinite(entry.usedPercent)) return;
+        const mins = Number.isFinite(entry.windowDurationMins) && entry.windowDurationMins > 0 ? entry.windowDurationMins : Infinity;
+        const reset = Number.isFinite(entry.resetsAt) && entry.resetsAt > 0 ? entry.resetsAt : Infinity;
+        if (!best
+          || mins < best.mins
+          || (mins === best.mins && reset < best.reset)
+          || (mins === best.mins && reset === best.reset && index < best.index)) {
+          best = { entry, mins, reset, index };
+        }
+      });
+      return best ? best.entry : null;
+    };
     const usageGroups = response.groups.flatMap(group => {
       if (typeof group?.displayName !== 'string' || !Array.isArray(group.buckets)) return [];
       const buckets = group.buckets.filter(bucket => !bucket?.disabled && typeof bucket?.bucketId === 'string').map(bucket => {
         const fraction = bucket.remaining?.case === 'remainingFraction' ? bucket.remaining.value : null;
         const seconds = Number(bucket.resetTime?.seconds);
+        const windowDurationMins = parseWindowMins(bucket.window, bucket.bucketId);
         return { id: bucket.bucketId, label: bucket.window === 'weekly' ? '周额度' : bucket.window === '5h' ? '5 小时额度' : bucket.displayName || bucket.window,
           usedPercent: Number.isFinite(fraction) && fraction >= 0 && fraction <= 1 ? (1 - fraction) * 100 : null,
-          resetsAt: Number.isSafeInteger(seconds) && seconds > 0 ? seconds : null };
+          resetsAt: Number.isSafeInteger(seconds) && seconds > 0 ? seconds : null,
+          ...(windowDurationMins == null ? {} : { windowDurationMins }) };
       });
       return buckets.length ? [{ label: group.displayName, buckets }] : [];
     });
+    if (!usageGroups.length) return modelOnly('原生 Usage 暂未返回共享额度');
     const bucketIds = id => /^gemini-/i.test(id) ? ['gemini-weekly'] : /^(claude|gpt)-/i.test(id) ? ['3p-weekly', '3p-5h'] : [];
-    if (request?.identity) {
-      if (accountIdentity()?.key !== request.identity) throw Error('Antigravity 登录身份已变化');
+    if ((currentIdentity && accountIdentity()?.key !== currentIdentity) ||
+        (request?.identity && accountIdentity()?.key !== request.identity)) throw Error('Antigravity 登录身份已变化');
+    if (request?.identity && !request.displayOnly) {
       const selected = snapshot.models.filter(row => request.model ? row.id === request.model || row.label === request.model : row.id === snapshot.model);
       if (selected.length !== 1 || (request.workspace && !projectIdsForWorkspace(request.workspace)?.length)) return null;
       const row = selected[0];
@@ -262,10 +322,23 @@
       if (windows.length !== ids.length || ids.some(id => !windows.some(bucket => bucket.id === id))) return null;
       return { model: row, windows: [row, ...windows] };
     }
+    const geminiBuckets = usageGroups.flatMap(group => {
+      const inGemini = /\bgemini\b/i.test(group.label);
+      return group.buckets.filter(bucket =>
+        Number.isFinite(bucket.usedPercent) && (inGemini || /^gemini(?:[-_]|$)/i.test(bucket.id))
+      );
+    });
     const ids = bucketIds(modelId);
-    const percents = usageGroups.flatMap(group => group.buckets)
-      .filter(bucket => ids.includes(bucket.id) && Number.isFinite(bucket.usedPercent)).map(bucket => bucket.usedPercent);
-    return { ...snapshot, usageGroups, usedPercent: percents.length ? Math.max(...percents) : null, updatedAt: Date.now() };
+    const poolPrefix = /^gemini-/i.test(modelId) ? 'gemini-' : /^(claude|gpt)-/i.test(modelId) ? '3p-' : '';
+    const matchingBuckets = usageGroups.flatMap(group => group.buckets).filter(bucket =>
+      Number.isFinite(bucket.usedPercent) && (
+        ids.includes(bucket.id) || (poolPrefix && bucket.id.toLowerCase().startsWith(poolPrefix)
+          && parseExactWindowMins(bucket.id.slice(poolPrefix.length)) != null)
+      )
+    );
+    const allBuckets = usageGroups.flatMap(group => group.buckets).filter(bucket => Number.isFinite(bucket.usedPercent));
+    const nearest = pickNearestWindow(geminiBuckets) || pickNearestWindow(matchingBuckets) || pickNearestWindow(allBuckets);
+    return { ...snapshot, email: accountIdentity()?.label || '', usageGroups, usedPercent: nearest ? nearest.usedPercent : null, updatedAt: Date.now() };
   };
   const selectModel = wanted => {
     if (busy()) throw Error('Antigravity 正在回复，稍后再切换模型');
@@ -288,7 +361,7 @@
   // Read only the known Redux slice; names and visible sidebar rows are not
   // sufficient evidence of a workspace's identity.
   const projects = () => {
-    for (const node of [document.querySelector('[data-testid="conversation-list-sidebar"]'), document.querySelector('button[aria-label^="Select model"]')]) {
+    for (const node of [document.querySelector('[data-testid="conversation-list-sidebar"]'), modelTrigger()]) {
       let fiber = node?.[Object.keys(node).find(key => key.startsWith('__reactFiber'))];
       for (let depth = 0; fiber && depth < 120; depth++, fiber = fiber.return) {
         const values = [fiber.memoizedProps?.value];

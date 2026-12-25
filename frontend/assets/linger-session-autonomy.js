@@ -6,13 +6,33 @@
   const stageNames = ['准备', '执行', '检查', '完成'];
   const stageIndex = { attaching: 0, ready: 0, running: 1, repair: 1, verifying: 2, awaiting_acceptance: 2, completed: 3 };
   const limit = 20_000;
+  const imageLimit = 8;
+  const imageTotalLimit = 32;
+  const imageBase64Cap = 12 * 1024 * 1024;
+  const imageAccept = 'image/png,image/jpeg,image/gif,image/webp,image/bmp,image/tiff,.png,.jpg,.jpeg,.gif,.webp,.bmp,.tif,.tiff';
+  const imageTypes = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/gif': 'gif',
+    'image/webp': 'webp',
+    'image/bmp': 'bmp',
+    'image/tiff': 'tiff',
+    'image/x-tiff': 'tiff',
+  };
   const utf8 = new TextEncoder();
   let owner, ctx = {}, current, schedules = [], scope = '', identity = '', loginRequired = false;
-  let panel, form, field, hint, formError, submit, madeFor, row, label, icon, brief, reader, body, steps, details, goalText, fullGoal, summary, planStep, controls, actionError, legacy;
+  let panel, form, field, formAttach, hint, formError, concurrencySelect, submit, madeFor, row, label, icon, brief, reader, body, steps, details, goalText, fullGoal, goalImagesRow, summary, planStep, controls, actionError, legacy;
+  let concurrencyLimit = 4;
   let opened = false, openTicket = 0, expanded = false, busy = false, pendingCheck = false, connected = navigator.onLine;
   let freshness = 'syncing', capability, capabilityTicket = 0, sessionTicket = 0, accountTicket = 0, readTicket = 0;
-  let inFlight, lastSignal = '', stageBefore, editor = '', editorTarget, controlKey, onRegistered, intakeError = false;
+  let inFlight, lastSignal = '', stageBefore, editor = '', editorTarget, controlKey, goalImageKey = '', onRegistered, intakeError = false;
   let legacyScope, checkedLegacy, retryFocus, uncertainAction, historyJump;
+  let lightbox, lightboxImg, lightboxCaption, lightboxPrev, lightboxNext, lightboxItems = [], lightboxIndex = 0, lightboxOpener = null;
+  const draftImages = new Map();
+  const pendingImages = new Map();
+  const decisionImageOps = new Map();
+  const goalImageCache = new Map();
 
   const node = (tag, className, text) => {
     const el = document.createElement(tag);
@@ -73,19 +93,304 @@
       autonomy_operation_conflict: '请求已处理，请核对最新任务。',
       autonomy_decision_required: '请先完成准备检查或验收决定。',
       autonomy_manual_turn_active: '人工回合尚未结束，结束后可继续。',
+      autonomy_too_many_images: '图片数量超过限制（单次最多 8 张，单个目标最多 32 张）。',
+      autonomy_unsupported_image_type: '只支持 png、jpeg、gif、webp、bmp、tiff 图片。',
+      autonomy_image_too_large: '单张图片不能超过 12MB，请压缩或换图后再试。',
+      autonomy_invalid_image: '图片数据无效，请重新选择或粘贴。',
+      autonomy_images_not_supported_for_action: '当前操作不支持添加图片。',
+      autonomy_image_not_found: '找不到对应图片，请刷新后重试。',
     };
     const limitError = raw.match(/autonomy_requirement_too_long:(\d+)/);
     if (limitError) return '超出 ' + limitError[1] + ' 字节，请删减后提交。';
     return copy[raw] || raw;
   }
   const definite = error => {
+    if (error?.deliveryRejected) return true;
     const text = message(error);
-    return /^(autonomy_(invalid_|requirement_too_long|session_has_goal|previous_goal_changed|revision_conflict|schedule_revision_conflict|evidence_stale|goal_account_changed|terminal|stopping|budget_exhausted|operation_conflict|decision_required|manual_turn_active|preparation_|repair_reason_required|delivery_not_unresolved|recheck_not_quiescent)|请重新登录原账号|会话不存在|项目目录不存在|会话缺少权威项目归属|暂无法确认账号|当前会话未绑定项目|会话未绑定项目|首版托管仅支持)/.test(text);
+    return /^(autonomy_(invalid_|requirement_too_long|session_has_goal|previous_goal_changed|revision_conflict|schedule_revision_conflict|evidence_stale|goal_account_changed|terminal|stopping|budget_exhausted|operation_conflict|decision_required|manual_turn_active|preparation_|repair_reason_required|delivery_not_unresolved|recheck_not_quiescent|too_many_images|unsupported_image_type|image_too_large|images_not_supported_for_action|image_not_found|duplicate_image)|请重新登录原账号|会话不存在|项目目录不存在|会话缺少权威项目归属|暂无法确认账号|当前会话未绑定项目|会话未绑定项目|首版托管仅支持)/.test(text);
   };
   const byteError = text => {
     const excess = utf8.encode(text).length - limit;
     return excess > 0 ? '超出 ' + excess + ' 字节，请删减后提交。' : '';
   };
+
+  function readDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(Error('读取图片失败'));
+      reader.readAsDataURL(file);
+    });
+  }
+  function splitDataUrl(url) {
+    const raw = String(url || '');
+    const mark = ';base64,';
+    const at = raw.indexOf(mark);
+    if (!raw.startsWith('data:') || at < 0) return null;
+    return { mimeType: raw.slice(5, at).toLowerCase(), data: raw.slice(at + mark.length) };
+  }
+  function transcodeImage(file) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth || img.width;
+        canvas.height = img.naturalHeight || img.height;
+        const context = canvas.getContext('2d');
+        if (!context || !canvas.width || !canvas.height) {
+          URL.revokeObjectURL(url);
+          reject(Error('无法读取这张图片，请换 png 或 jpeg'));
+          return;
+        }
+        context.drawImage(img, 0, 0);
+        URL.revokeObjectURL(url);
+        canvas.toBlob(blob => {
+          if (!blob) { reject(Error('无法读取这张图片，请换 png 或 jpeg')); return; }
+          const base = String(file.name || 'image').replace(/\.[^.]+$/, '') || 'image';
+          readDataUrl(blob).then(dataUrl => {
+            const parts = splitDataUrl(dataUrl);
+            if (!parts) { reject(Error('无法读取图片数据')); return; }
+            resolve({ name: base + '.jpg', mimeType: 'image/jpeg', data: parts.data, preview: dataUrl });
+          }, reject);
+        }, 'image/jpeg', 0.92);
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(Error('无法读取这张图片，请换 png 或 jpeg')); };
+      img.src = url;
+    });
+  }
+  async function normalizeImage(file) {
+    const type = String(file?.type || '').split(';')[0].trim().toLowerCase();
+    const ext = String(file?.name || '').split('.').pop()?.toLowerCase() || '';
+    const inferred = type || ({ png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', tif: 'image/tiff', tiff: 'image/tiff' }[ext] || '');
+    if (file?.size && file.size > Math.floor(imageBase64Cap * 3 / 4)) {
+      throw Error('单张图片不能超过 12MB，请压缩或换图后再试。');
+    }
+    if (imageTypes[inferred]) {
+      const dataUrl = await readDataUrl(file);
+      const parts = splitDataUrl(dataUrl);
+      if (!parts || !parts.data) throw Error('图片数据无效，请重新选择或粘贴。');
+      const mime = inferred === 'image/jpg' ? 'image/jpeg' : inferred === 'image/x-tiff' ? 'image/tiff' : inferred;
+      return { name: file.name || ('image.' + imageTypes[inferred]), mimeType: mime, data: parts.data, preview: dataUrl };
+    }
+    if (inferred.startsWith('image/')) return transcodeImage(file);
+    throw Error('只支持 png、jpeg、gif、webp、bmp、tiff 图片。');
+  }
+  const payloadImages = list => (list || []).map(({ name, mimeType, data }) => ({ name, mimeType, data }));
+  const imageDigest = list => (list || []).map(img => [img.name, img.mimeType, img.data.length, img.data.slice(0, 32), img.data.slice(-32)]);
+  function clipboardImageFiles(event) {
+    const data = event.clipboardData;
+    if (!data) return [];
+    const files = [];
+    for (const item of data.items || []) {
+      if (item.kind === 'file' && String(item.type || '').startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) files.push(file);
+      }
+    }
+    if (files.length) return files;
+    return [...(data.files || [])].filter(file => String(file.type || '').startsWith('image/'));
+  }
+  function ensureLightbox() {
+    if (lightbox?.isConnected) return lightbox;
+    lightbox = node('dialog', 'lsa-lightbox');
+    lightbox.setAttribute('aria-label', '图片预览');
+    const stage = node('div', 'lsa-lightbox-stage');
+    lightboxImg = node('img', 'lsa-lightbox-img');
+    const bar = node('div', 'lsa-lightbox-bar');
+    lightboxCaption = node('span', 'lsa-lightbox-caption');
+    const actions = node('div', 'lsa-lightbox-actions');
+    lightboxPrev = labelButton('上一张', () => shiftLightbox(-1));
+    lightboxNext = labelButton('下一张', () => shiftLightbox(1));
+    const closeBtn = labelButton('关闭', () => closeLightbox());
+    closeBtn.setAttribute('aria-label', '关闭图片预览');
+    actions.append(lightboxPrev, lightboxNext, closeBtn);
+    bar.append(lightboxCaption, actions);
+    stage.append(lightboxImg);
+    lightbox.append(stage, bar);
+    lightbox.addEventListener('cancel', event => { event.preventDefault(); event.stopPropagation(); closeLightbox(); });
+    lightbox.addEventListener('click', event => { if (event.target === lightbox || event.target === stage) closeLightbox(); });
+    lightbox.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeLightbox(); }
+      else if (event.key === 'ArrowLeft') { event.preventDefault(); shiftLightbox(-1); }
+      else if (event.key === 'ArrowRight') { event.preventDefault(); shiftLightbox(1); }
+    });
+    document.body.append(lightbox);
+    return lightbox;
+  }
+  function renderLightbox() {
+    const item = lightboxItems[lightboxIndex];
+    if (!item) return;
+    lightboxImg.src = item.src;
+    lightboxImg.alt = item.alt || '图片';
+    setText(lightboxCaption, (item.alt || '图片') + (lightboxItems.length > 1 ? ' · ' + (lightboxIndex + 1) + ' / ' + lightboxItems.length : ''));
+    const multi = lightboxItems.length > 1;
+    lightboxPrev.hidden = !multi;
+    lightboxNext.hidden = !multi;
+    lightboxPrev.disabled = lightboxIndex <= 0;
+    lightboxNext.disabled = lightboxIndex >= lightboxItems.length - 1;
+  }
+  function shiftLightbox(delta) {
+    const next = lightboxIndex + delta;
+    if (next < 0 || next >= lightboxItems.length) return;
+    lightboxIndex = next;
+    renderLightbox();
+  }
+  function openLightbox(items, index, opener) {
+    const list = (items || []).filter(item => item?.src);
+    if (!list.length) return;
+    ensureLightbox();
+    lightboxItems = list;
+    lightboxIndex = Math.max(0, Math.min(index || 0, list.length - 1));
+    lightboxOpener = opener || document.activeElement;
+    renderLightbox();
+    if (!lightbox.open) lightbox.showModal();
+  }
+  function closeLightbox() {
+    if (lightbox?.open) lightbox.close();
+    const opener = lightboxOpener;
+    lightboxOpener = null;
+    if (opener?.isConnected) opener.focus({ preventScroll: true });
+  }
+  function createAttachControl({ getListKey, getMax = () => imageLimit, isDisabled = () => false, onError, onChange, textarea, dropTarget }) {
+    const wrap = node('div', 'lsa-attach');
+    const bar = node('div', 'lsa-attach-bar');
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = imageAccept;
+    input.multiple = true;
+    input.hidden = true;
+    const addBtn = node('button', 'lsa-button lsa-attach-btn');
+    addBtn.type = 'button';
+    addBtn.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-4.5-4.5L7 20"/></svg><span>添加图片</span>';
+    const meta = node('span', 'lsa-attach-hint');
+    const strip = node('div', 'lsa-attach-strip');
+    strip.hidden = true;
+    bar.append(addBtn, meta, input);
+    wrap.append(bar, strip);
+    let adding = false;
+    const getList = () => {
+      const k = getListKey();
+      return k ? draftImages.get(k) || [] : [];
+    };
+    const render = () => {
+      const list = getList(), max = Math.max(0, getMax()), disabled = isDisabled() || adding;
+      addBtn.disabled = disabled || max === 0 || list.length >= max;
+      input.disabled = addBtn.disabled;
+      setText(meta, max === 0 ? '已达图片上限' : list.length ? '已选 ' + list.length + ' / ' + max + ' 张' : '最多 ' + max + ' 张 · 支持粘贴或拖入');
+      strip.hidden = !list.length;
+      strip.replaceChildren(...list.map((img, index) => {
+        const chip = node('div', 'lsa-attach-chip');
+        const preview = node('button', 'lsa-attach-preview');
+        preview.type = 'button';
+        preview.setAttribute('aria-label', '查看图片：' + (img.name || '图片'));
+        const pic = document.createElement('img');
+        pic.src = img.preview;
+        pic.alt = img.name || '图片';
+        preview.append(pic);
+        preview.addEventListener('click', () => openLightbox(list.map(item => ({ src: item.preview, alt: item.name })), index, preview));
+        const remove = node('button', 'lsa-attach-remove', '×');
+        remove.type = 'button';
+        remove.disabled = isDisabled();
+        remove.setAttribute('aria-label', '移除图片：' + (img.name || '图片'));
+        remove.addEventListener('click', () => {
+          const k = getListKey();
+          if (!k || isDisabled()) return;
+          const next = (draftImages.get(k) || []).slice();
+          next.splice(index, 1);
+          if (next.length) draftImages.set(k, next); else draftImages.delete(k);
+          render();
+          onChange?.();
+        });
+        chip.append(preview, remove);
+        return chip;
+      }));
+    };
+    const addFiles = async files => {
+      const k = getListKey();
+      const items = [...(files || [])].filter(Boolean);
+      if (!k || !items.length || isDisabled() || adding) return;
+      const max = Math.max(0, getMax());
+      const currentList = (draftImages.get(k) || []).slice();
+      const room = max - currentList.length;
+      if (room <= 0) {
+        onError?.(max === 0 ? '这个目标的图片数量已达上限（32 张）。' : '单次最多添加 ' + max + ' 张图片。');
+        return;
+      }
+      const batch = items.slice(0, room);
+      const errors = items.length > room ? ['单次最多添加 ' + max + ' 张图片。'] : [];
+      adding = true;
+      render();
+      try {
+        let added = 0;
+        for (const file of batch) {
+          if (k !== getListKey()) break;
+          try {
+            const img = await normalizeImage(file);
+            if (!img.data || img.data.length > imageBase64Cap) {
+              errors.push('单张图片不能超过 12MB，请压缩或换图后再试。');
+              continue;
+            }
+            currentList.push(img);
+            added++;
+          } catch (error) {
+            errors.push(message(error) || '无法读取图片。');
+          }
+        }
+        if (k === getListKey() && added > 0) {
+          draftImages.set(k, currentList);
+          onChange?.();
+        }
+        onError?.(errors[0] || '');
+      } finally {
+        adding = false;
+        render();
+      }
+    };
+    addBtn.addEventListener('click', () => { if (!addBtn.disabled) input.click(); });
+    input.addEventListener('change', () => {
+      const files = [...(input.files || [])];
+      input.value = '';
+      addFiles(files);
+    });
+    if (textarea) {
+      textarea.addEventListener('paste', event => {
+        const files = clipboardImageFiles(event);
+        if (!files.length || isDisabled()) return;
+        event.preventDefault();
+        addFiles(files);
+      });
+    }
+    if (dropTarget) {
+      let depth = 0;
+      const hasFiles = event => [...(event.dataTransfer?.types || [])].includes('Files');
+      dropTarget.addEventListener('dragenter', event => {
+        if (!hasFiles(event) || isDisabled()) return;
+        event.preventDefault();
+        depth++;
+        dropTarget.classList.add('is-dragover');
+      });
+      dropTarget.addEventListener('dragover', event => {
+        if (!hasFiles(event) || isDisabled()) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+      });
+      dropTarget.addEventListener('dragleave', () => {
+        if (depth > 0) depth--;
+        if (!depth) dropTarget.classList.remove('is-dragover');
+      });
+      dropTarget.addEventListener('drop', event => {
+        depth = 0;
+        dropTarget.classList.remove('is-dragover');
+        if (isDisabled()) return;
+        const files = [...(event.dataTransfer?.files || [])].filter(file => String(file.type || '').startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|tiff?)$/i.test(file.name || ''));
+        if (!files.length) return;
+        event.preventDefault();
+        addFiles(files);
+      });
+    }
+    return { element: wrap, strip, render };
+  }
 
   function budgetIncrease(goal) {
     const maxRounds = Math.min(goal.max_rounds + 100, 10_000);
@@ -105,17 +410,25 @@
     const g = view.goal, run = view.runtime || {};
     const report = view.report?.requirementRevision === g.requirement_revision ? view.report : null;
     const prepared = view.preparingAcceptance;
+    // The accepted plan remains the latest report until the next work turn
+    // reports progress. Its preparation summary no longer describes that turn.
+    const planReport = !prepared && report?.reportId && report.reportId === view.acceptanceReportId;
     let stage = stageIndex[g.phase];
     if (g.phase === 'ready' && (run.bootstrapSent || g.rounds_used > 0)) stage = 1;
     if (stage == null && !terminal(g)) stage = stageIndex[view.lastProgressPhase];
     if (g.phase !== 'ready' && view.lastProgressPhase === 'ready' && stage === 0 && g.rounds_used > 0) stage = 1;
     if (prepared && stage != null && !['awaiting_acceptance','completed','cancelled'].includes(g.phase)) stage = 0;
-    if (g.phase === 'quiescing' && run.finalizeSent && !run.stopRequested) stage = 2;
+    if (!prepared && g.phase === 'quiescing' && run.finalizeSent && !run.stopRequested) stage = 2;
     const repairing = g.phase === 'repair' && (run.repairReason || run.verificationResult?.status === 'failed');
     const stopping = run.stopRequested && !run.pauseAfterQuiesce && g.mode === 'off';
     const budget = !stopping && g.phase === 'budget_exhausted' ? budgetIncrease(g) : null;
-    const waiting = g.phase === 'waiting_quota' || g.phase === 'waiting_resource';
+    const desktopDisconnected = view.desktopConnectionPending === true && g.phase === 'reconciling'
+      && g.mode === 'unattended' && !stopping && !view.unresolvedDeliveries?.length;
+    const waiting = desktopDisconnected || g.phase === 'waiting_quota' || g.phase === 'waiting_resource';
     const manualPrep = !!run.manualPreparation && run.manualPreparationRevision !== g.requirement_revision;
+    const automatic = g.mode === 'unattended' && !run.stopRequested && !run.manualTakeover &&
+      !run.waitForManualTurn && !manualPrep && !view.unresolvedDeliveries?.length &&
+      (['running', 'verifying', 'repair'].includes(g.phase) || g.phase === 'quiescing' && run.finalizeSent);
     if (manualPrep) stage = 0;
     let status, note, tone = 'active', glyph = '●';
     if (g.phase === 'completed') {
@@ -132,6 +445,15 @@
       status = run.hostFailure ? '执行失败' : '需要你处理'; note = run.message || '请查看原会话'; tone = run.hostFailure ? 'error' : 'wait'; glyph = '!';
     } else if (g.phase === 'paused' || (g.mode !== 'unattended' && ['ready', 'attaching'].includes(g.phase))) {
       status = '已暂停'; note = run.manualTakeover ? '人工回合结束后可手动继续' : '可手动继续'; tone = 'rest'; glyph = 'Ⅱ';
+    } else if (desktopDisconnected) {
+      const next = run.nextWakeAtMs > Date.now()
+        ? new Date(run.nextWakeAtMs).toLocaleTimeString('zh-CN', { hour12: false }) + ' 自动重试'
+        : '后台会自动重试';
+      status = '等待 ChatGPT 连接';
+      note = next + (owner?.repairChatgptConnection
+        ? '。电脑上的 ChatGPT 未连接，可在这里修复。'
+        : '。请在电脑端 Linger 检查「ChatGPT 连接」，按提示修复后打开原会话。');
+      tone = 'wait'; glyph = '◷';
     } else if (g.phase === 'waiting_quota') {
       if (g.account_id === 'cursor-local') { status = '等待客户端'; note = '当前目标已保留'; }
       else if (['signed_out', 'account_changed'].includes(run.quotaStatus)) status = '请重新登录原账号';
@@ -139,9 +461,25 @@
       else { status = '等待额度'; note = g.rounds_used ? '等待额度恢复，恢复后自动继续' : '目标已保存，等待额度'; }
       tone = 'wait'; glyph = '◷';
     } else if (g.phase === 'waiting_resource') {
-      status = '等待项目空闲'; note = run.message; tone = 'wait'; glyph = '◷';
+      const msg = run.message || '';
+      status = msg.includes('槽位') ? '等待执行槽位'
+        : msg.includes('Git') ? '等待 Git 操作'
+        : msg.includes('工作流') ? '等待工作流释放'
+        : msg.includes('团队') ? '等待团队释放'
+        : '等待资源释放';
+      note = msg; tone = 'wait'; glyph = '◷';
     } else if (g.phase === 'awaiting_acceptance') {
       status = '待确认'; note = '请查看检查结果'; glyph = '✓';
+    } else if (automatic && prepared && g.phase === 'quiescing') {
+      status = '准备核对基线'; note = '本轮结束后自动检查';
+    } else if (automatic && prepared && g.phase === 'verifying') {
+      status = '正在核对基线'; note = '通过后自动继续';
+    } else if (automatic && prepared && g.phase === 'repair') {
+      status = '重新准备验收'; note = '正在自动修复检查器';
+    } else if (automatic && planReport && g.phase === 'repair' && !repairing) {
+      status = '基线已核对'; note = '正在自动启动下一轮';
+    } else if (automatic && planReport && g.phase === 'running' && run.bootstrapSent && !run.finalizeSent) {
+      status = '执行中'; note = '已自动进入下一轮';
     } else if (stage === 2 || g.phase === 'quiescing') {
       status = '正在检查结果'; note = run.message;
     } else if (stage === 0) {
@@ -150,7 +488,7 @@
       status = repairing ? '检查发现问题，正在修复' : '执行中';
       note = repairing ? (run.repairReason || run.message) : report?.summary || '正在执行目标';
     }
-    return { stage, status, note: note || '', tone, glyph, waiting, stopping, manualPrep, budget };
+    return { stage, status, note: note || '', tone, glyph, waiting, stopping, manualPrep, budget, automatic, desktopDisconnected };
   }
 
   function mount() {
@@ -198,6 +536,8 @@
     fullGoal.setAttribute('aria-controls', 'linger-goal-text');
     fullGoal.setAttribute('aria-expanded', 'false');
     goalText.id = 'linger-goal-text';
+    goalImagesRow = node('div', 'lsa-goal-images');
+    goalImagesRow.hidden = true;
     steps = node('ol', 'lsa-stages'); steps.setAttribute('aria-label', '自动执行阶段');
     for (const name of stageNames) {
       const step = node('li', '', name), marker = node('span', 'lsa-stage-marker');
@@ -210,7 +550,7 @@
     actionError = node('p', 'lsa-error lsa-action-status');
     actionError.setAttribute('role', 'status'); actionError.setAttribute('aria-atomic', 'true');
     legacy = node('div', 'lsa-legacy');
-    details.append(goalText, fullGoal, steps, planStep, summary, controls, legacy);
+    details.append(goalText, fullGoal, goalImagesRow, steps, planStep, summary, controls, legacy);
     // Keep operation feedback visible when the evidence pane is scrolled.
     clip.append(actionError, details); body.append(clip); row.append(disclosure, reader, body); header.after(row);
 
@@ -228,11 +568,46 @@
     target.append(field);
     hint = node('p', 'lsa-capability-note'); hint.id = 'linger-goal-capability';
     formError = node('p', 'lsa-error'); formError.id = 'linger-goal-error'; formError.setAttribute('role', 'status');
+    formAttach = createAttachControl({
+      getListKey: () => ctx.sessionId && scope ? key('draft') : '',
+      getMax: () => imageLimit,
+      isDisabled: () => busy || !!read(key('registration')) || !ctx.sessionId || !scope,
+      onError: text => setText(formError, text || byteError(field.value.trim())),
+      onChange: () => paintForm(),
+      textarea: field,
+      dropTarget: form,
+    });
+    const concurrencyLabel = node('label', 'lsa-concurrency', '并行上限');
+    concurrencySelect = node('select', 'lsa-concurrency-select');
+    concurrencySelect.setAttribute('aria-label', '自动执行并行上限');
+    for (let n = 1; n <= 8; n++) {
+      const opt = node('option', '', n + ' 个任务');
+      opt.value = String(n);
+      concurrencySelect.append(opt);
+    }
+    concurrencySelect.value = String(concurrencyLimit);
+    concurrencySelect.addEventListener('change', async () => {
+      const next = Number(concurrencySelect.value);
+      if (!(next >= 1 && next <= 8)) return;
+      concurrencySelect.disabled = true;
+      try {
+        const data = await timedRequest({ action: 'concurrency', value: next });
+        if (data?.concurrency >= 1 && data.concurrency <= 8) concurrencyLimit = data.concurrency;
+        else concurrencyLimit = next;
+        setText(formError, '');
+      } catch (error) {
+        concurrencySelect.value = String(concurrencyLimit);
+        setText(formError, '并行上限更新失败：' + errorText(error));
+      } finally {
+        concurrencySelect.disabled = false;
+      }
+    });
+    concurrencyLabel.append(concurrencySelect);
     submit = node('button', 'lsa-button lsa-primary', '开始自动执行');
     submit.type = 'submit';
     form.addEventListener('submit', event => { event.preventDefault(); register(); });
-    form.append(target, hint, formError, submit); panel.append(form); row.after(panel);
-    restoreDraft(); controlKey = ''; measureViewport();
+    form.append(target, formAttach.element, concurrencyLabel, hint, formError, submit); panel.append(form); row.after(panel);
+    restoreDraft(); controlKey = ''; goalImageKey = ''; measureViewport();
     paint();
   }
   function measureViewport() {
@@ -246,6 +621,82 @@
     goalText.dataset.preview = String(long && !full);
     setText(goalText, long && !full ? text.slice(0, 240) + '…' : text);
     fullGoal.hidden = !long;
+    paintGoalImages();
+  }
+  function cacheGoalImage(cacheKey, value) {
+    if (goalImageCache.has(cacheKey)) goalImageCache.delete(cacheKey);
+    goalImageCache.set(cacheKey, value);
+    while (goalImageCache.size > 64) {
+      const oldest = goalImageCache.keys().next().value;
+      goalImageCache.delete(oldest);
+    }
+  }
+  function paintGoalImages() {
+    if (!goalImagesRow) return;
+    const goalId = current?.goal.id || '';
+    const images = current?.images || [];
+    goalImagesRow.hidden = !images.length;
+    if (!images.length) {
+      goalImageKey = '';
+      goalImagesRow.replaceChildren();
+      return;
+    }
+    const nextKey = JSON.stringify([goalId, identity, expanded, images.map(img => [img.id, img.source])]);
+    if (nextKey === goalImageKey) return;
+    goalImageKey = nextKey;
+    const sourceLabels = { amend: '补充', repair: '退回' };
+    const ticket = sessionTicket, account = identity;
+    goalImagesRow.replaceChildren(...images.map((img, index) => {
+      const chip = node('div', 'lsa-attach-chip lsa-goal-image-chip');
+      const btn = node('button', 'lsa-attach-preview');
+      btn.type = 'button';
+      btn.setAttribute('aria-label', '查看目标图片：' + (img.name || '图片'));
+      const cacheKey = goalId + ':' + img.id;
+      const cached = goalImageCache.get(cacheKey);
+      const showLoaded = entry => {
+        const pic = document.createElement('img');
+        pic.src = entry.dataUrl;
+        pic.alt = entry.name || img.name || '目标图片';
+        btn.replaceChildren(pic);
+      };
+      const load = async () => {
+        if (!expanded || !goalId || !connected) return;
+        const currentEntry = goalImageCache.get(cacheKey);
+        if (currentEntry?.dataUrl) { showLoaded(currentEntry); return; }
+        if (currentEntry === 'loading') return;
+        cacheGoalImage(cacheKey, 'loading');
+        setText(btn, '…');
+        try {
+          const result = await timedRequest({ action: 'goal_image', goalId, id: img.id });
+          if (ticket !== sessionTicket || account !== identity || !result?.dataUrl) return;
+          const entry = { dataUrl: result.dataUrl, name: result.name || img.name };
+          cacheGoalImage(cacheKey, entry);
+          if (btn.isConnected) showLoaded(entry);
+        } catch {
+          if (ticket !== sessionTicket || account !== identity) return;
+          cacheGoalImage(cacheKey, 'error');
+          if (btn.isConnected) setText(btn, '重试');
+        }
+      };
+      if (cached?.dataUrl) showLoaded(cached);
+      else {
+        setText(btn, cached === 'error' ? '重试' : '图');
+        if (expanded && cached !== 'error') load();
+      }
+      btn.addEventListener('click', () => {
+        const loaded = goalImageCache.get(cacheKey);
+        if (!loaded?.dataUrl) { goalImageCache.delete(cacheKey); load(); return; }
+        const items = images.map(item => {
+          const entry = goalImageCache.get(goalId + ':' + item.id);
+          return entry?.dataUrl ? { src: entry.dataUrl, alt: entry.name || item.name } : null;
+        }).filter(Boolean);
+        const targetIndex = items.findIndex(item => item.src === loaded.dataUrl);
+        openLightbox(items, Math.max(0, targetIndex), btn);
+      });
+      chip.append(btn);
+      if (sourceLabels[img.source]) chip.append(node('span', 'lsa-image-tag', sourceLabels[img.source]));
+      return chip;
+    }));
   }
 
   function showExpanded(next, focus = false) {
@@ -256,20 +707,23 @@
     button.setAttribute('aria-expanded', String(next));
     body.inert = !next;
     row.dataset.expanded = String(next);
+    if (next) paintGoalImages();
     if (focus) button.focus({ preventScroll: true });
     return true;
   }
   function paint() {
     if (!row) return;
     row.hidden = !current && !loginRequired && !schedules.length;
-    let m = current ? model(current) : { status: loginRequired ? '请重新登录原账号' : '已启用定时任务', note: '', tone: 'wait', glyph: '◷' };
+    const m = current ? model(current) : { status: loginRequired ? '请重新登录原账号' : '已启用定时任务', note: '', tone: 'wait', glyph: '◷' };
+    if (m.automatic && freshness !== 'current') m.note = '等待同步最新进度';
     const caption = freshness === 'offline' ? ['连接中断', '上次状态为' + m.status] : freshness === 'syncing' ? ['正在同步', m.note] : [m.status, m.note];
     row.dataset.tone = freshness === 'current' ? m.tone : 'wait';
     setText(icon, m.glyph);
     setText(label, caption[0]);
     setText(brief, caption[1] ? ' · ' + caption[1] : '');
+    owner?.onExecutionChange?.(ctx.sessionId, freshness === 'current' && !!m.automatic);
     const say = [caption[0], m.stage == null ? '' : stageNames[m.stage]];
-    if (m.manualPrep || m.status === '需要你核对') say.push(m.note);
+    if (m.manualPrep || m.desktopDisconnected || m.status === '需要你核对') say.push(m.note);
     if (!row.hidden) setText(reader, say.filter(Boolean).join('，'));
     paintGoal();
     steps.hidden = m.stage == null;
@@ -314,19 +768,23 @@
     submit.setAttribute('aria-busy', String(staged));
     field.readOnly = !!pending;
     field.disabled = !ctx.sessionId || !scope;
+    formAttach?.render();
     submit.disabled = busy || freshness !== 'current' || loginRequired || !scope || (!pending && (!canCreate || !capability || capability.mode === 'unavailable'));
   }
   function restoreDraft() {
     if (!field) return;
     const pending = read(key('registration'));
     field.value = pending?.requirement || read(key('draft')) || '';
-    setText(formError, pending ? '登记尚未确认，目标草稿已保留。' : byteError(field.value.trim()));
+    const missingPendingImages = pending?.imageCount > 0 && !pendingImages.has(pending.operationId);
+    setText(formError, missingPendingImages ? '登记尚未确认；页面刷新后请先核对原登记，如需重发请重新添加图片。'
+      : pending ? '登记尚未确认，目标草稿已保留。' : byteError(field.value.trim()));
+    formAttach?.render();
   }
 
   function paintControls(m) {
     const view = current, g = view?.goal, run = view?.runtime || {};
     const signature = JSON.stringify([g?.id, g?.control_revision, g?.phase, g?.mode, m.status, m.stopping,
-      m.manualPrep, m.budget, editor, view?.unresolvedDeliveries, view?.result, run.acceptedArtifactHash, busy, freshness, schedules]);
+      m.manualPrep, m.budget, editor, view?.unresolvedDeliveries, view?.result, run.acceptedArtifactHash, (view?.images || []).length, busy, freshness, schedules]);
     if (signature === controlKey) return;
     controlKey = signature;
     const focused = controls.contains(document.activeElement) || legacy.contains(document.activeElement)
@@ -385,6 +843,9 @@
       const target = controls.querySelector(focusSelector || '[data-field="' + CSS.escape(name) + '"]');
       (target || row.querySelector('.lsa-disclosure')).focus();
     };
+    if (m.desktopDisconnected && owner?.repairChatgptConnection) {
+      action('修复连接', () => repairDesktop(view), 'repair_connection', true);
+    }
     const unresolved = view.unresolvedDeliveries || [];
     if (unresolved.length) {
       const delivery = unresolved[0];
@@ -460,11 +921,26 @@
         }
         if (editor !== 'repair') action('退回修复', () => editing('repair'), 'return_for_repair', true);
         else {
+          const editorBox = node('div', 'lsa-editor-box');
           const field = editingField(view, 'repair', '未通过的检查项和现象', '例如：手机键盘仍遮住搜索按钮');
-          controls.append(field.label);
+          const imageKey = decisionDraft(view, 'repair') + '.images';
+          const remaining = Math.max(0, Math.min(imageLimit, imageTotalLimit - (view.images?.length || 0)));
+          const attach = createAttachControl({
+            getListKey: () => imageKey,
+            getMax: () => remaining,
+            isDisabled: () => busy || freshness !== 'current',
+            onError: text => setText(actionError, text),
+            textarea: field.field,
+            dropTarget: editorBox,
+          });
+          attach.render();
+          editorBox.append(field.label, attach.element);
+          controls.append(editorBox);
           action('提交退回', () => {
-            if (!field.field.value.trim()) { setText(actionError, '填写未通过的检查项和现象。'); field.field.focus(); return; }
-            sendControl(view, { action: 'return_for_repair', artifact_hash: hash, reason: field.field.value.trim() }, 'repair');
+            const text = field.field.value.trim();
+            const imgs = draftImages.get(imageKey) || [];
+            if (!text && !imgs.length) { setText(actionError, '填写未通过的检查项、现象或添加图片。'); field.field.focus(); return; }
+            sendControl(view, { action: 'return_for_repair', artifact_hash: hash, reason: text || '请参考所附图片修复' }, 'repair', imgs);
           }, 'submit_repair', true);
           action('返回', () => editing('', '[data-control=return_for_repair]:not(:disabled)'), 'cancel_repair');
         }
@@ -474,17 +950,33 @@
       action('创建下一个目标', openNewGoal, 'new_goal', true);
     } else if (!m.stopping) {
       if (editor === 'amend') {
+        const editorBox = node('div', 'lsa-editor-box');
         const field = editingField(view, 'amend', '补充要求', '写下要补充的内容');
-        const full = () => g.requirement + '\n\n补充要求：' + field.field.value.trim();
+        const imageKey = decisionDraft(view, 'amend') + '.images';
+        const remaining = Math.max(0, Math.min(imageLimit, imageTotalLimit - (view.images?.length || 0)));
+        const full = () => g.requirement + '\n\n补充要求：' + (field.field.value.trim() || ((draftImages.get(imageKey) || []).length ? '参考所附图片' : ''));
         const validation = node('span', 'lsa-error', byteError(full()));
+        const attach = createAttachControl({
+          getListKey: () => imageKey,
+          getMax: () => remaining,
+          isDisabled: () => busy || freshness !== 'current',
+          onError: text => setText(validation, text || byteError(full())),
+          onChange: () => setText(validation, byteError(full())),
+          textarea: field.field,
+          dropTarget: editorBox,
+        });
+        attach.render();
         field.label.append(validation);
         field.field.addEventListener('input', () => setText(validation, byteError(full())));
-        controls.append(field.label);
+        editorBox.append(field.label, attach.element);
+        controls.append(editorBox);
         action('保存补充要求', () => {
-          if (!field.field.value.trim()) { setText(validation, '先写下要补充的内容。'); field.field.focus(); return; }
+          const text = field.field.value.trim();
+          const imgs = draftImages.get(imageKey) || [];
+          if (!text && !imgs.length) { setText(validation, '先写下要补充的内容或添加图片。'); field.field.focus(); return; }
           const error = byteError(full());
           if (error) { setText(validation, error); field.field.focus(); return; }
-          sendControl(view, { action: 'amend', requirement: full() }, 'amend');
+          sendControl(view, { action: 'amend', requirement: full() }, 'amend', imgs);
         }, 'submit_amend', true);
         action('返回', () => editing('', '[data-control=amend]:not(:disabled)'), 'cancel_amend');
       } else {
@@ -611,8 +1103,11 @@
     const cursor = data.executionClient === 'cursor' || next?.goal.account_id === 'cursor-local';
     const nextIdentity = data.available && (cursor || data.accountStatus !== 'signed_out') ? (cursor ? 'cursor-local' : data.accountScope || '') : '';
     const changedIdentity = identity !== nextIdentity;
+    if (current?.desktopConnectionPending && !next?.desktopConnectionPending && !busy && actionError) {
+      setText(actionError, '');
+    }
     if (changedIdentity || next?.goal.id !== current?.goal.id) {
-      expanded = false; retryFocus = null; uncertainAction = null; clearHistoryJump(); editor = ''; editorTarget = null; controlKey = ''; stageBefore = null;
+      expanded = false; retryFocus = null; uncertainAction = null; clearHistoryJump(); editor = ''; editorTarget = null; controlKey = ''; goalImageKey = ''; stageBefore = null;
       row?.querySelector('.lsa-disclosure')?.setAttribute('aria-expanded', 'false');
       if (row) row.dataset.expanded = 'false';
       if (body) body.inert = true;
@@ -622,6 +1117,7 @@
     }
     if (changedIdentity) {
       busy = false; pendingCheck = false; intakeError = false;
+      goalImageCache.clear();
       // An account may switch away and then back before an old reply arrives.
       // Matching the account string again does not revive that request.
       accountTicket++; checkedLegacy = null;
@@ -653,6 +1149,12 @@
     }
     current = next;
     schedules = scopedSchedules;
+    if (data.concurrency >= 1 && data.concurrency <= 8) {
+      concurrencyLimit = data.concurrency;
+      if (concurrencySelect && document.activeElement !== concurrencySelect) {
+        concurrencySelect.value = String(concurrencyLimit);
+      }
+    }
     if (changedIdentity) {
       restoreDraft();
       preflight();
@@ -820,18 +1322,35 @@
       account === identity && oldOwner === owner;
     const record = key('registration'), draft = key('draft');
     let payload = read(record);
-    const text = payload?.requirement || field.value.trim();
-    const validation = byteError(text) || (!text && '请写下最终目标。');
+    const chosenImages = payload ? pendingImages.get(payload.operationId) || [] : draftImages.get(draft) || [];
+    const rawText = payload?.requirement || field.value.trim();
+    if (!rawText && !chosenImages.length) { setText(formError, '请写下最终目标或添加图片。'); field.focus(); return; }
+    const text = rawText || '参考所附图片完成任务';
+    const validation = byteError(text);
     if (validation) { setText(formError, validation); field.focus(); return; }
     if (!payload && current && !terminal(current.goal)) return;
+    const submittedImages = chosenImages.slice();
     if (!payload) {
-      payload = { action: 'enroll', operationId: operationId(), sessionId: ctx.sessionId,
+      const id = operationId();
+      payload = { action: 'enroll', operationId: id, sessionId: ctx.sessionId,
         accountScope: account, requirement: text, previousGoalId: current?.goal.id || null };
-      if (!remember(record, payload)) { setText(formError, '当前浏览器无法保存登记草稿。'); return; }
+      if (submittedImages.length) {
+        payload.imageCount = submittedImages.length;
+        payload.imageSignature = imageDigest(submittedImages);
+        pendingImages.set(id, submittedImages);
+      }
+      if (!remember(record, payload)) {
+        pendingImages.delete(id);
+        setText(formError, '当前浏览器无法保存登记草稿。');
+        return;
+      }
     } else { pendingCheck = true; }
     const submittedDraft = read(draft);
     const ownsRecord = () => read(record)?.operationId === payload.operationId;
-    const forgetRecord = () => ownsRecord() && remember(record, null);
+    const forgetRecord = () => {
+      pendingImages.delete(payload.operationId);
+      return ownsRecord() && remember(record, null);
+    };
     busy = true; setText(formError, ''); paintForm();
     const finish = data => {
       if (!alive()) return;
@@ -841,8 +1360,13 @@
       // An earlier receipt cannot clear a newer registration or goal
       // draft written by another view while the request was in flight.
       if (forgetRecord() && typeof submittedDraft === 'string' &&
-          submittedDraft.trim() === text && read(draft) === submittedDraft) {
+          (submittedDraft.trim() === text || (!submittedDraft.trim() && submittedImages.length > 0)) &&
+          read(draft) === submittedDraft) {
         remember(draft, null);
+      }
+      if (submittedImages.length && draftImages.get(draft)?.length === submittedImages.length &&
+          JSON.stringify(imageDigest(draftImages.get(draft))) === JSON.stringify(imageDigest(submittedImages))) {
+        draftImages.delete(draft);
       }
       restoreDraft(); paint();
       if (opened) onRegistered?.();
@@ -857,14 +1381,26 @@
         if (checked.registrationGoalId) { finish(checked); return; }
         if (!ownsRecord()) { restoreDraft(); paintForm(); return; }
         if (payload.accountScope !== account || payload.sessionId !== ctx.sessionId) throw Error('autonomy_registration_scope_changed');
+        if (payload.imageCount > 0 && !pendingImages.has(payload.operationId)) {
+          forgetRecord();
+          if (read(draft) == null && text) remember(draft, text);
+          restoreDraft();
+          setText(formError, '上次登记未确认且页面已刷新，请重新添加图片后再提交。');
+          return;
+        }
       }
-      const result = await timedRequest(payload);
+      const imagesToSend = pendingImages.get(payload.operationId) || [];
+      const { imageCount: _imageCount, imageSignature: _imageSignature, ...basePayload } = payload;
+      const wirePayload = imagesToSend.length
+        ? { ...basePayload, images: payloadImages(imagesToSend) }
+        : basePayload;
+      const result = await timedRequest(wirePayload);
       if (result.registrationGoalId) finish(result);
       else throw Error('registration_not_confirmed');
     } catch (error) {
       if (!alive()) return;
-      if (error?.code === 'autonomy_registration_rejected') {
-        if (forgetRecord() && read(draft) == null) remember(draft, text);
+      if (error?.code === 'autonomy_registration_rejected' || error?.deliveryRejected) {
+        if (forgetRecord() && read(draft) == null) remember(draft, rawText);
         intakeError = true;
         restoreDraft();
         setText(formError, message(error) === 'autonomy_goal_account_changed' ? '此会话的执行账号与当前账号不同，草稿已保留。' : errorText(error));
@@ -875,22 +1411,64 @@
       if (alive()) { busy = false; pendingCheck = false; paint(); refresh(); }
     }
   }
-  function sendControl(view, control, kind = control.action) {
-    return sendDecision(view, kind, { action: 'control', control });
+  async function repairDesktop(view) {
+    const session = sessionTicket, account = accountTicket, revision = view.goal.control_revision;
+    const same = () => session === sessionTicket && account === accountTicket;
+    const active = () => same() && connected && freshness === 'current' && current?.goal.id === view.goal.id
+      && current.goal.control_revision === revision && model(current).desktopDisconnected;
+    if (busy || !active()) return;
+    const progress = text => {
+      if (!same()) return;
+      actionError.dataset.pending = 'true';
+      setText(actionError, text);
+    };
+    busy = true;
+    progress('正在检查 ChatGPT 连接…');
+    paint();
+    let result = '';
+    try {
+      if (!await owner.repairChatgptConnection(view.sessionId, active, progress) || !active()) return;
+      progress('连接已恢复，正在重新核对原任务…');
+      const retry = await timedRequest({ action: 'retry_desktop_connection', sessionId: view.sessionId,
+        goalId: view.goal.id, expectedRevision: revision });
+      if (active()) window.lingerInteractions?.notify(
+        retry.queued ? '连接已恢复，正在核对原任务。' : '连接已恢复，正在刷新任务状态。',
+        'success', { confirmed: true, surface: row });
+    } catch (error) {
+      if (active()) result = message(error) === 'response_timeout'
+        ? '连接已恢复，任务状态尚未同步。后台会自动重试。'
+        : message(error) || '暂时无法确认修复结果，请重新检查连接。';
+    } finally {
+      if (same()) {
+        busy = false;
+        delete actionError.dataset.pending;
+        setText(actionError, active() ? result : '');
+        paint();
+        await refresh();
+      }
+    }
   }
-  function sendDecision(view, kind, body) {
+  function sendControl(view, control, kind = control.action, images = []) {
+    return sendDecision(view, kind, { action: 'control', control }, images);
+  }
+  function sendDecision(view, kind, body, images = []) {
     const target = decisionTarget(view, kind);
     if (target !== decisionTarget(current, kind) || (editor === kind && editorTarget !== target)) return;
     const request = { ...body, goalId: view.goal.id, expectedRevision: view.goal.control_revision };
+    const imageSig = images.length ? imageDigest(images) : null;
+    const signature = JSON.stringify(imageSig ? { ...request, imageSignature: imageSig } : request);
     const opKey = key('decision.' + kind + '.' + target);
     const stored = read(opKey);
-    const payload = stored && stored.signature === JSON.stringify(request) ? stored.payload : { ...request, operationId: operationId() };
-    if (!remember(opKey, { signature: JSON.stringify(request), payload })) {
+    const payload = stored && stored.signature === signature ? stored.payload : { ...request, operationId: operationId() };
+    if (!remember(opKey, { signature, payload })) {
       setText(actionError, '当前浏览器无法保存任务操作，未发送请求。');
       return;
     }
+    const wirePayload = images.length ? { ...payload, images: payloadImages(images) } : payload;
+    if (images.length) decisionImageOps.set(payload.operationId, images.slice());
     const draft = decisionDraft(view, kind);
-    mutate(payload, { opKey, draft, draftValue: read(draft), latest: latestDraft(view, kind) });
+    const imageKey = images.length ? draft + '.images' : null;
+    mutate(wirePayload, { opKey, draft, draftValue: read(draft), imageKey, imageSignature: imageSig, latest: latestDraft(view, kind) });
   }
   function disableSchedule(schedule) {
     if (busy || !connected || freshness !== 'current' || !identity) return;
@@ -946,11 +1524,16 @@
         }
       }
       forgetOperation();
+      decisionImageOps.delete(payload.operationId);
       // The receipt covers only the evidence captured before sending. Do
       // not delete a newer draft that another view saved during the wait.
       if (saved?.draft && read(saved.draft) === saved.draftValue) {
         remember(saved.draft, null);
         if (saved.latest && read(saved.latest) === saved.draft) remember(saved.latest, null);
+      }
+      if (saved?.imageKey && saved.imageSignature &&
+          JSON.stringify(imageDigest(draftImages.get(saved.imageKey) || [])) === JSON.stringify(saved.imageSignature)) {
+        draftImages.delete(saved.imageKey);
       }
       if (!saved?.schedule) { editor = ''; editorTarget = null; }
       setText(actionError, '');
@@ -960,7 +1543,7 @@
     } catch (error) {
       if (!alive()) return;
       const rejected = definite(error);
-      if (rejected) forgetOperation();
+      if (rejected) { forgetOperation(); decisionImageOps.delete(payload.operationId); }
       const sameTarget = sameActionTarget(payload, current, schedules);
       // Disabled controls moved focus to the disclosure. Give it back only
       // if the user stayed there and the refreshed operation still matches.

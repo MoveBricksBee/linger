@@ -324,10 +324,6 @@ pub fn external_claim_fresh(owner: &str) -> Result<bool> {
     })
 }
 
-pub(crate) fn claim_workflow_writer(app: &AppHandle) -> Result<bool> {
-    runtime(app).with_repo(Repository::acquire_workflow_writer)
-}
-
 pub fn external_claim_present(owner: &str) -> Result<bool> {
     if let Some(app) = APP.get() {
         return runtime(app).with_repo(|r| Ok(r.claim_token(owner)?.is_some()));

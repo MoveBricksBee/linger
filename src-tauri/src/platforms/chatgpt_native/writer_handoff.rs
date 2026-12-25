@@ -51,6 +51,21 @@ impl Account {
         Some(Self { user_digest: digest(user_id)?, workspace_digest: digest(workspace_id) })
     }
 
+    pub(super) fn from_identity(identity: &Value) -> Option<Self> {
+        let account = Self::from_ids(&identity["userId"], &identity["accountId"])?;
+        account.workspace_digest.as_ref()?;
+        Some(account)
+    }
+
+    /// Recovery requires both the exact original user and workspace. A
+    /// missing workspace is unknown, not a match.
+    pub(super) fn matches_identity(&self, identity: &Value) -> bool {
+        let Some(current) = Self::from_identity(identity) else { return false; };
+        self.user_digest == current.user_digest
+            && self.workspace_digest.is_some()
+            && self.workspace_digest == current.workspace_digest
+    }
+
     pub(super) fn from_login(login: &Value) -> Option<Self> {
         if login["account"]["type"] != "chatgpt" { return None; }
         Self::from_ids(&login["userId"], &login["workspaceRouting"]["chatgptAccountId"])

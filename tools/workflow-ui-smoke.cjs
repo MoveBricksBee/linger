@@ -55,8 +55,8 @@ const server=http.createServer((req,res)=>{const url=new URL(req.url,'http://loc
    if(failProjectRead){failProjectRead=false;res.writeHead(503);res.end(JSON.stringify({error:'offline'}));return;}
    const groups=phoneProjectPaths.map(path=>({path,name:path.split('/').at(-1),key:path.toLowerCase()}));
    res.end(JSON.stringify({groups,selectedKey:(url.searchParams.get('workspace')||'').toLowerCase()}));return;
-}if(req.method==='GET'){phoneReads++;res.end(JSON.stringify({templates:phoneTemplates,runs:[phoneRun],catalog:{templates:[template],...hostCatalog}}));return;}let body='';req.on('data',c=>body+=c);req.on('end',()=>{const b=JSON.parse(body);phoneCalls.push(b);if(b.action==='branches'){res.end(JSON.stringify({current:'main',branches:['main','feature/review']}));return;}if(b.action==='save'){const old=phoneTemplates.find(d=>d.id===b.definition.id);if((old?.revision||0)!==b.definition.revision){res.writeHead(409);res.end(JSON.stringify({error:'workflow_revision_conflict'}));return;}const d={...b.definition,revision:b.definition.revision+1};phoneTemplates=[...phoneTemplates.filter(t=>t.id!==d.id),d];res.end(JSON.stringify(d));return;}if(b.action==='delete'){phoneTemplates=phoneTemplates.filter(d=>d.id!==b.id);res.end('null');return;}if(b.action==='sessions'){res.end(JSON.stringify([{id:'grok-existing',title:'已有执行会话'}]));return;}if(b.action==='models'){res.end(JSON.stringify(phoneModelCatalog));return;}if(b.action==='preview'){res.end(JSON.stringify({prompt:'phone handoff preview'}));return;}if(b.action==='start'){if(phoneStartConflict){res.writeHead(409);res.end(JSON.stringify({error:phoneStartConflict}));return;}phoneRun=run(b.definition);phoneRun.requirement=b.requirement;res.end(JSON.stringify(phoneRun));return;}if(b.action==='export'){res.end(JSON.stringify({run:phoneRun,events:[{seq:1,kind:'fixture-event'}]}));return;}if(b.revision!==phoneRun.revision){res.writeHead(409);res.end(JSON.stringify({error:'workflow_revision_conflict'}));return;}if(b.action==='confirm_writers_stopped'){phoneRun.writerCheck='confirmed';}else if(b.action==='assign_repair_target'){phoneRun.currentStep=phoneRun.definition.steps.findIndex(step=>step.id===b.text);phoneRun.status='running';phoneRun.reason=null;}else phoneRun.status=b.action==='pause'?'paused':b.action==='resume'?'running':b.action==='answer'?'running':b.action==='takeover'&&phoneRun.reason==='rework_limit_reached'?'stopped':'stopping';phoneRun.revision++;res.end(JSON.stringify(phoneRun));});return;}
- const desktop=url.pathname==='/desktop';res.setHeader('content-type','text/html');res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/assets/linger-workflows.css"></head><body>${desktop?'<header class="linger-ui-titlebar"><button id="workflow-launch" class="linger-titlebar-settings wf-launch" type="button" aria-haspopup="dialog" aria-controls="linger-workflows" onclick="window.lingerWorkflows.open()">工作流</button></header>':'<section id="list-screen"><div class="search-row"></div></section>'}${desktop?`<script>window.__templates=[${JSON.stringify(template)}];window.__runs=[];window.__calls=[];window.__TAURI_INTERNALS__={transformCallback:fn=>{window.__workflowEvent=fn;return 1;},invoke:async(cmd,args={})=>{__calls.push([cmd,args]);if(cmd==='plugin:event|listen')return 1;if(cmd==='workflow_catalog')return {templates:[${JSON.stringify(template)}],...${JSON.stringify(hostCatalog)}};if(cmd==='workflow_branches')return {current:'main',branches:['main','feature/review']};if(cmd==='workflow_sessions')return [{id:'chatgpt-existing',title:'已有计划会话'},{id:'grok-existing',title:'已有执行会话'}];if(cmd==='get_state')throw Error('full application state must not load with the workflow editor');if(cmd==='workflow_list')return __templates;if(cmd==='workflow_runs')return __runs;if(cmd==='workflow_models')return args.engine==='cursor'?${JSON.stringify(cursorModelCatalog)}:{models:[{id:'real-model',label:'客户端模型'}]};if(cmd==='workflow_save'){let d=JSON.parse(JSON.stringify(args.definition));d.revision++;__templates=[d];return d;}if(cmd==='workflow_start'){let d=JSON.parse(JSON.stringify(args.definition));let r=${JSON.stringify(run(template)).replace(/</g,'\\u003c')};r.definition=d;__runs=[r];return r;}if(cmd==='workflow_control'){let r=__runs[0];if(args.revision!==r.revision)throw Error('workflow_revision_conflict');r.status=args.action==='pause'?'paused':args.action==='resume'?'running':'stopping';r.revision++;return r;}throw Error('unexpected '+cmd);}};</script>`:''}${desktop?'<script defer src="/assets/linger-dev-teams.js"></script>':''}<script defer src="/assets/linger-workflows.js"></script></body></html>`);
+}if(req.method==='GET'){phoneReads++;res.end(JSON.stringify({templates:phoneTemplates,runs:[phoneRun],catalog:{templates:[template],...hostCatalog}}));return;}let body='';req.on('data',c=>body+=c);req.on('end',()=>{const b=JSON.parse(body);phoneCalls.push(b);if(b.action==='branches'){res.end(JSON.stringify({current:'main',branches:['main','feature/review']}));return;}if(b.action==='save'){const old=phoneTemplates.find(d=>d.id===b.definition.id);if((old?.revision||0)!==b.definition.revision){res.writeHead(409);res.end(JSON.stringify({error:'workflow_revision_conflict'}));return;}const d={...b.definition,revision:b.definition.revision+1};phoneTemplates=[...phoneTemplates.filter(t=>t.id!==d.id),d];res.end(JSON.stringify(d));return;}if(b.action==='delete'){phoneTemplates=phoneTemplates.filter(d=>d.id!==b.id);res.end('null');return;}if(b.action==='sessions'){res.end(JSON.stringify([{id:'grok-existing',title:'已有执行会话'}]));return;}if(b.action==='models'){res.end(JSON.stringify(phoneModelCatalog));return;}if(b.action==='preview'){res.end(JSON.stringify({prompt:'phone handoff preview'}));return;}if(b.action==='start'){if(phoneStartConflict){res.writeHead(409);res.end(JSON.stringify({error:phoneStartConflict}));return;}phoneRun=run(b.definition);phoneRun.requirement=b.requirement;res.end(JSON.stringify(phoneRun));return;}if(b.action==='export'){res.end(JSON.stringify({run:phoneRun,events:[{seq:1,kind:'fixture-event'}]}));return;}if(b.revision!==phoneRun.revision){res.writeHead(409);res.end(JSON.stringify({error:'workflow_revision_conflict'}));return;}if(b.action==='confirm_writers_stopped'){phoneRun.writerCheck='confirmed';}else if(b.action==='assign_repair_target'){phoneRun.currentStep=phoneRun.definition.steps.findIndex(step=>step.id===b.text);phoneRun.status='running';phoneRun.reason=null;}else phoneRun.status=b.action==='pause'?'paused':b.action==='resume'||b.action==='retry_quota'?'running':b.action==='answer'?'running':b.action==='takeover'&&phoneRun.reason==='rework_limit_reached'?'stopped':'stopping';phoneRun.revision++;res.end(JSON.stringify(phoneRun));});return;}
+ const desktop=url.pathname==='/desktop';res.setHeader('content-type','text/html');res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/assets/linger-workflows.css"></head><body>${desktop?'<header class="linger-ui-titlebar"><button id="workflow-launch" class="linger-titlebar-settings wf-launch" type="button" aria-haspopup="dialog" aria-controls="linger-workflows" onclick="window.lingerWorkflows.open()">工作流</button></header>':'<section id="list-screen"><div class="search-row"></div></section>'}${desktop?`<script>window.__templates=[${JSON.stringify(template)}];window.__runs=[];window.__calls=[];window.__TAURI_INTERNALS__={transformCallback:fn=>{window.__workflowEvent=fn;return 1;},invoke:async(cmd,args={})=>{__calls.push([cmd,args]);if(cmd==='plugin:event|listen')return 1;if(cmd==='workflow_catalog')return {templates:[${JSON.stringify(template)}],...${JSON.stringify(hostCatalog)}};if(cmd==='workflow_branches')return {current:'main',branches:['main','feature/review']};if(cmd==='workflow_sessions')return [{id:'chatgpt-existing',title:'已有计划会话'},{id:'grok-existing',title:'已有执行会话'}];if(cmd==='get_state')throw Error('full application state must not load with the workflow editor');if(cmd==='workflow_list')return __templates;if(cmd==='workflow_runs')return __runs;if(cmd==='workflow_models')return args.engine==='cursor'?${JSON.stringify(cursorModelCatalog)}:{models:[{id:'real-model',label:'客户端模型'}]};if(cmd==='workflow_save'){let d=JSON.parse(JSON.stringify(args.definition));d.revision++;__templates=[d];return d;}if(cmd==='workflow_start'){let d=JSON.parse(JSON.stringify(args.definition));let r=${JSON.stringify(run(template)).replace(/</g,'\\u003c')};r.definition=d;__runs=[r];return r;}if(cmd==='workflow_control'){let r=__runs[0];if(args.revision!==r.revision)throw Error('workflow_revision_conflict');r.status=args.action==='pause'?'paused':args.action==='resume'||args.action==='retry_quota'?'running':'stopping';r.revision++;return r;}throw Error('unexpected '+cmd);}};</script>`:''}${desktop?'<script defer src="/assets/linger-dev-teams.js"></script>':''}<script defer src="/assets/linger-workflows.js"></script></body></html>`);
 });
 function repairFixture(multiple){
   const d=structuredClone(template);
@@ -444,7 +444,7 @@ async function checkRunHistory(browser,origin){
       await page.click(list+' [data-wf-focus="run-history:history-2"]');
       const notice='.wf-run-page > .wf-reason';
       await page.waitForSelector(notice);
-      assert.match(await page.$eval(notice,n=>n.innerText),/客户端已断开，请核对原会话/);
+      assert.match(await page.$eval(notice,n=>n.innerText),/客户端已断开。.*是否已收到当前任务.*核对原客户端/);
       assert.ok(!(await page.$eval(notice,n=>n.innerText)).includes(reason));
       await page.click(notice+' details > summary');
       assert.equal(await page.$eval(notice+' pre',n=>n.innerText),reason);
@@ -574,6 +574,8 @@ async function checkRunProgress(browser,origin){
     await page.waitForSelector('[data-wf-tab="runs"]');
     await page.click('[data-wf-tab="runs"]');
     const refreshButton='[data-wf-refresh]';
+    const visibleRefreshLabels=()=>page.$$eval('.wf-refresh-copy > span',labels=>
+      labels.filter(label=>getComputedStyle(label).opacity!=='0').map(label=>label.textContent));
     const inlineAppearance=()=>page.$eval(refreshButton,n=>{
       const {backgroundColor,borderTopWidth}=getComputedStyle(n);
       return backgroundColor==='rgba(0, 0, 0, 0)'&&borderTopWidth==='0px'&&n.offsetHeight>=44;
@@ -581,6 +583,7 @@ async function checkRunProgress(browser,origin){
     const toolbarGeometry=()=>page.$$eval('.wf-toolbar, .wf-toolbar h1, [data-wf-refresh], [data-wf-close], .wf-body',
       nodes=>nodes.map(n=>[n.offsetLeft,n.offsetTop,n.offsetWidth,n.offsetHeight]));
     const listGeometry=await toolbarGeometry();
+    assert.deepEqual(await visibleRefreshLabels(),['刷新']);
     assert.ok(await inlineAppearance(),'refresh uses an inline toolbar action with a touch-sized target');
     await page.evaluate(()=>{
       const {templates,runs,catalog}=lingerWorkflows.state;
@@ -595,9 +598,11 @@ async function checkRunProgress(browser,origin){
     assert.deepEqual(await toolbarGeometry(),listGeometry,'list refresh keeps the control and navigation in place');
     assert.equal(await page.$$('.wf-phone-list .wf-nav-item').then(rows=>rows.length),1,'cached runs stay visible during refresh');
     await page.waitForFunction(()=>getComputedStyle(document.querySelector('.wf-refresh-copy .wf-refresh-loading')).opacity==='1');
+    assert.deepEqual(await visibleRefreshLabels(),['刷新中'],'loading must not overlay the idle label');
     await page.screenshot({path:path.join(out,'workflow-refresh-loading.png')});
     await page.evaluate(()=>{__finishListRefresh();delete window.lingerMobileApi;});
     await page.waitForSelector(refreshButton+'[data-state="success"]');
+    assert.deepEqual(await visibleRefreshLabels(),['已刷新']);
     assert.deepEqual(await toolbarGeometry(),listGeometry,'success uses the same toolbar geometry');
     assert.equal(await page.$eval('.wf-refresh-announcement',n=>n.textContent),'工作流已刷新');
     await page.click('.wf-phone-list .wf-nav-item');await page.waitForSelector('.wf-run-stage-name');
@@ -1999,6 +2004,124 @@ async function checkRetargetRevisionFence(browser,origin,{deadline=false,catalog
   }finally{await page.close();}
 }
 
+async function checkAntigravityOutputRecovery(browser,origin){
+  const reason='client_turn_failed:antigravity_visible_output_truncated';
+  const recover='[data-wf-focus="run-recover-output"]',input='[data-wf-answer]';
+  const definition=structuredClone(template);
+  definition.steps[1].target.engine='antigravity';
+  definition.steps[1].name='代码编写';
+  const fixture={...run(definition),currentStep:1,reason,status:'needs_input',createdAt:Date.now(),
+    sessions:{execute:'antigravity-fixture'},attempts:[{stepIndex:1,sessionId:'antigravity-fixture',
+      dispatchId:'original',turnId:'original',status:'failed',outbox:'accepted',artifactId:null}]};
+  for(const desktop of [true,false]){
+    const page=await browser.newPage(),errors=[];
+    page.on('pageerror',error=>errors.push(error.message));
+    page.setDefaultTimeout(6500);
+    try{
+      await page.setViewport({width:desktop?1080:390,height:844,isMobile:!desktop});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(async ({desktop,catalog,fixture})=>{
+        let current=structuredClone(fixture);
+        window.__posts=[];
+        window.__prompts=[];
+        window.confirm=message=>{__prompts.push(message);return !!window.__confirmed;};
+        window.__reset=async ({run,attempt,engine,supported=true}={})=>{
+          const revision=current.revision+1;
+          current={...structuredClone(fixture),revision,...run};
+          Object.assign(current.attempts[0],{dispatchId:'attempt-'+revision,turnId:'attempt-'+revision},attempt);
+          if(engine)current.definition.steps[1].target.engine=engine;
+          catalog.recoverAntigravityOutput=supported;
+          await lingerWorkflows.refresh();
+        };
+        const invoke=async (name,args)=>{
+          if(name==='workflow_catalog')return structuredClone(catalog);
+          if(name==='workflow_list')return catalog.templates;
+          if(name==='workflow_runs'){
+            if(window.__offline)throw Error('fixture offline');
+            return [structuredClone(current)];
+          }
+          if(name==='workflow_events')return [{seq:current.revision,kind:'output_recovered',details:{dispatchId:'original'}}];
+          if(name!=='workflow_control')throw Error('unexpected '+name);
+          __posts.push(args);
+          if(args.revision!==current.revision)throw Error('workflow_revision_conflict');
+          if(window.__failure)throw Error(__failure);
+          current={...current,status:'running',reason:null,revision:current.revision+1};
+          current.attempts[0].status='running';
+          return structuredClone(current);
+        };
+        if(desktop)__TAURI_INTERNALS__.invoke=invoke;
+        else window.lingerMobileApi=async (_url,args)=>{
+          if(args)return invoke(args.action==='events'?'workflow_events':'workflow_control',args);
+          return {catalog:await invoke('workflow_catalog'),templates:catalog.templates,runs:await invoke('workflow_runs')};
+        };
+        await lingerWorkflows.openRun(fixture.id,{fromConversation:true});
+      },{desktop,fixture,catalog:{...hostCatalog,templates:[definition],recoverAntigravityOutput:true}});
+      const posts=()=>page.evaluate(()=>__posts.map(({action,revision,text})=>[action,revision,text]));
+      const fill=text=>page.$eval(input,(el,v)=>{el.value=v;el.dispatchEvent(new Event('input',{bubbles:true}));},text);
+      const retry=()=>page.$$eval('.wf-run-page button',buttons=>buttons.find(b=>b.textContent.endsWith('重试当前步骤')).click());
+      const idle=()=>page.waitForFunction(()=>!lingerWorkflows.state.busy);
+      await page.waitForSelector(recover,{visible:true});
+      assert.equal(await page.$eval(recover,n=>n.textContent),'恢复原结果');
+      assert.match(await page.$eval('.wf-reason',n=>n.innerText),/回复被截断[\s\S]*不会重发任务[\s\S]*当前工作区/);
+      assert.equal(await page.$eval('.wf-reason-details pre',n=>n.textContent),reason);
+      await page.screenshot({path:path.join(out,'recover-output-'+(desktop?'desktop':'phone')+'.png')});
+      if(!desktop)await page.setViewport({width:320,height:720,isMobile:true});
+      assert.ok(await page.$eval('.wf-body',n=>n.scrollWidth<=n.clientWidth+1));
+      await page.evaluate(async()=>{window.__offline=true;await lingerWorkflows.refresh(true,{background:true});});
+      assert.equal(await page.$eval('.wf-run-state',n=>n.textContent),'同步中断');
+      assert.equal(await page.$eval(recover,n=>n.textContent),'恢复原结果');
+      await page.evaluate(async()=>{window.__offline=false;await lingerWorkflows.refresh(true,{background:true});});
+      assert.equal(await page.$eval('.wf-run-state',n=>n.textContent),'等你处理');
+      await retry();
+      assert.match(await page.evaluate(()=>__prompts[0]),/重新执行/);
+      assert.deepEqual(await posts(),[],'declining a rerun never posts');
+      await fill('草稿');
+      for(const [error,copy] of [['workflow_output_unavailable',/稍后再恢复/],['workflow_output_changed',/无法安全恢复/],['workflow_output_expired',/单步时限/]]){
+        await page.evaluate(code=>window.__failure=code,error);
+        await page.$eval(recover,n=>{n.click();n.click();});
+        await idle();
+        assert.match(await page.$eval('.wf-notice',n=>n.innerText),copy);
+        assert.equal(await page.$eval(input,n=>n.value),'草稿');
+        assert.ok(await page.$eval(recover,n=>n===document.activeElement));
+      }
+      await page.evaluate(()=>{delete window.__failure;});
+      await page.click(recover);
+      await page.waitForSelector('.wf-run-page[data-status="running"]');
+      assert.deepEqual(await posts(),Array(4).fill(['recover_output',1,null]),'each recovery reads once without sending the draft or retrying');
+      assert.equal(await page.$(recover),null);
+      await page.click('.wf-execution-timeline > summary');
+      await page.waitForSelector('.wf-execution-event');
+      assert.match(await page.$eval('.wf-execution-event',n=>n.innerText),/已读取原会话结果/);
+      await page.click('.wf-execution-timeline > summary');
+      await page.evaluate(async selector=>{
+        await __reset();
+        const old=document.querySelector(selector);
+        await __reset();
+        old.click();
+      },recover);
+      assert.equal((await posts()).length,4,'a detached button cannot recover another dispatch');
+      await page.evaluate(()=>{window.__confirmed=true;});
+      await retry();await idle();
+      assert.deepEqual((await posts()).at(-1),['retry',4,null]);
+      await page.evaluate(()=>__reset({supported:false}));
+      assert.equal(await page.$(recover),null,'older hosts do not offer recovery');
+      await fill('先核对已完成的工作');await retry();await idle();
+      assert.deepEqual((await posts()).at(-1),['answer',6,'先核对已完成的工作']);
+      for(const change of [{engine:'cursor'},{attempt:{artifactId:'ordinary-result'}},{attempt:{outbox:'unknown'}},
+        {attempt:{sessionId:'other-session'}},{attempt:{turnId:'other-turn'}},
+        {attempt:{status:'needs_input'}},{run:{reason:'client_turn_failed:antigravity_native_turn_failed'}}]){
+        await page.evaluate(change=>__reset(change),change);
+        assert.equal(await page.$(recover),null);
+        assert.ok(await page.$$eval('.wf-run-page button',buttons=>buttons.some(b=>b.textContent==='提交并重试当前步骤'&&b.disabled)));
+      }
+      await page.evaluate(()=>__reset({run:{createdAt:1}}));
+      assert.equal(await page.$(recover),null);
+      assert.equal(await page.$(input),null);
+      assert.deepEqual(errors,[]);
+    }finally{await page.close();}
+  }
+}
+
 async function checkAnswerReceiptAfterLostResponse(browser,origin){
   for(const desktop of [true,false]){
     const page=await browser.newPage();
@@ -2261,6 +2384,89 @@ async function checkWorkflowDelayedEditorNavigation(browser,origin){
     await phone.$eval('[data-wf-back]',button=>button.click());
     await phone.waitForSelector('.wf-phone-list .wf-nav-item');
   }finally{await desktop.close();await phone.close();}
+}
+
+async function checkReviewDelivery(browser,origin){
+  const definition=structuredClone(template);
+  Object.assign(definition.steps[2],{name:'Review',target:{engine:'chatgpt',transport:'silent'}});
+  const reason='failed to load configuration: invalid transport\nin `mcp_servers.linger`\n';
+  for(const desktop of [true,false]){
+    const page=await browser.newPage();
+    page.setDefaultTimeout(10000);
+    try{
+      await page.setViewport(desktop?{width:1150,height:850}:{width:320,height:720,isMobile:true});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(async ({desktop,fixture,catalog,reason})=>{
+        const a={stepIndex:2,dispatchId:'d3',sessionId:'chatgpt-review',status:'dispatching',outbox:'unknown'};
+        const current={...fixture,createdAt:Date.now(),status:'needs_reconcile',currentStep:2,reason,
+          attempts:[{stepIndex:0,status:'succeeded'},{stepIndex:1,status:'succeeded'},a]};
+        window.__reviewControls=[];
+        window.__fixtureReviewQuota=()=>{
+          Object.assign(current,{status:'waiting_quota',reason:'waiting_quota:quota_unknown',
+            quotaWait:{nextCheckAtMs:Date.now()+60000,autoResumes:0}});
+          Object.assign(a,{status:'failed',outbox:'accepted'});
+          current.revision++;
+          document.querySelector('.wf-refresh').click();
+        };
+        const invoke=async (command,args)=>{
+          if(command==='workflow_catalog')return {...catalog,templates:[fixture.definition]};
+          if(command==='workflow_list')return [fixture.definition];
+          if(command==='workflow_runs')return [structuredClone(current)];
+          if(command==='workflow_get_run')return structuredClone(current);
+          if(command==='workflow_control'){
+            __reviewControls.push([args.action,args.revision,args.text]);
+            if(args.action==='reconcile'){
+              Object.assign(current,{status:'paused',reason:'delivery_confirmed_not_sent'});
+              Object.assign(a,{status:'queued',outbox:'pending'});
+            }else if(args.action==='resume'){
+              Object.assign(current,{status:'needs_input',reason:'review_config_not_sent:'+reason});
+              Object.assign(a,{status:'failed',outbox:'rejected'});
+            }else if(args.action==='retry'){
+              Object.assign(current,{status:'running',reason:null});
+              Object.assign(a,{status:'running',outbox:'accepted',turnId:'d4',dispatchId:'d4'});
+            }else throw Error('unexpected control');
+            current.revision++;
+            return structuredClone(current);
+          }
+          return [];
+        };
+        if(desktop)__TAURI_INTERNALS__.invoke=invoke;
+        else window.lingerMobileApi=async (_url,args)=>{
+          if(args?.action==='get')return {run:await invoke('workflow_get_run',args)};
+          if(args)return invoke('workflow_control',args);
+          return {catalog:await invoke('workflow_catalog'),templates:[fixture.definition],runs:await invoke('workflow_runs')};
+        };
+        await lingerWorkflows.openRun(current.id);
+      },{desktop,fixture:run(definition),catalog:hostCatalog,reason});
+      const action=async (label,status)=>{
+        await page.$$eval('.wf-run-page button',(buttons,text)=>buttons.find(n=>n.textContent===text).click(),label);
+        await page.waitForFunction(expected=>!lingerWorkflows.state.busy&&document.querySelector('.wf-run-page')?.dataset.status===expected,{},status);
+      };
+      const visible=()=>page.$eval('.wf-run-page > .wf-reason',n=>n.innerText);
+      assert.match(await visible(),/检查评审任务是否已发出/);
+      assert.doesNotMatch(await visible(),/invalid transport/);
+      assert.equal(await page.$eval('.wf-reason-details pre',n=>n.textContent),reason);
+      assert.equal(await page.$eval('.wf-run-state',n=>n.textContent),'待核对投递');
+      assert.deepEqual(await page.evaluate(()=>__reviewControls),[]);
+      await action('核对原客户端','paused');
+      assert.match(await visible(),/沿用原代码快照/);
+      assert.deepEqual(await page.evaluate(()=>__reviewControls),[['reconcile',1,null]]);
+      await action('继续评审','needs_input');
+      assert.match(await visible(),/评审任务未发送/);
+      assert.equal(await page.$('[data-wf-answer]'),null);
+      assert.ok(await page.$eval('.wf-body',n=>n.scrollWidth<=n.clientWidth));
+      assert.doesNotMatch(await page.$eval('.wf-run-page',n=>n.innerText),/核对原客户端|确已停止/);
+      await action('重试评审','running');
+      assert.deepEqual(await page.evaluate(()=>__reviewControls),[['reconcile',1,null],['resume',2,null],['retry',3,null]]);
+      assert.equal(await page.$('.wf-run-page > .wf-reason'),null);
+      await page.evaluate(()=>__fixtureReviewQuota());
+      await page.waitForFunction(()=>document.querySelector('.wf-run-page')?.dataset.status==='waiting_quota');
+      assert.match(await visible(),/额度不足.*自动检测.*无需人工核对/);
+      assert.match(await page.$eval('.wf-run-page',n=>n.innerText),/下次检测/);
+      assert.doesNotMatch(await page.$eval('.wf-run-page',n=>n.innerText),/核对原客户端|确已停止/);
+      assert.deepEqual(await page.evaluate(()=>__reviewControls),[['reconcile',1,null],['resume',2,null],['retry',3,null]]);
+    }finally{await page.close();}
+  }
 }
 
 async function checkWorkflowStopReconciliation(browser,origin){
@@ -2592,6 +2798,109 @@ async function checkWorkflowSaveReceipt(browser,origin,{deadline=false}={}){
   }
 }
 
+async function checkWorkflowChatgptStartup(browser,origin){
+  for(const desktop of [true,false])for(const scenario of ['new','desktop','bound','legacy']){
+    const page=await browser.newPage();
+    page.setDefaultTimeout(7000);
+    try{
+      await page.setViewport({width:desktop?1060:320,height:720,isMobile:!desktop});
+      await page.goto(origin+(desktop?'/desktop':'/phone?k=fixture-token'));
+      await page.evaluate(async ({desktop,scenario,catalog,template,fixture})=>{
+        const edited=structuredClone(template);
+        edited.steps[1].target.engine='antigravity';
+        if(scenario==='legacy')delete catalog.chatgptTransports;
+        if(scenario==='desktop'||scenario==='bound'){
+          edited.steps[0].target.sessionId='chatgpt-silent';
+          edited.steps[2].target=scenario==='bound'?{engine:'chatgpt',sessionId:'chatgpt-fixed'}
+            :{engine:'chatgpt',transport:'desktop',model:'fixture-model',effort:'high'};
+        }
+        window.__workflowStarts=[];
+        let run=null;
+        const invoke=async (command,args)=>{
+          if(command==='workflow_catalog')return {...catalog,templates:[structuredClone(edited)]};
+          if(command==='workflow_list')return [structuredClone(edited)];
+          if(command==='workflow_runs')return run?[run]:[];
+          if(command==='workflow_sessions')return [
+            {id:'chatgpt-silent',engine:'chatgpt',chatgptTransport:'silent'},
+            {id:'chatgpt-fixed',engine:'chatgpt',chatgptTransport:'desktop'}
+          ];
+          if(command==='workflow_start'){
+            __workflowStarts.push(structuredClone(args));
+            if(args.definition.steps.some(s=>s.target.engine==='chatgpt'&&s.target.transport!=='silent')){
+              const code='workflow_chatgpt_debug_port_unavailable:9334;请先在客户端连接设置中启用调试连接';
+              if(desktop)throw 'runtime_error: '+code;
+              throw Object.assign(Error(code),{status:409});
+            }
+            run={...fixture,definition:args.definition,requirement:args.requirement};
+            return run;
+          }
+          return [];
+        };
+        if(desktop)__TAURI_INTERNALS__.invoke=invoke;
+        else window.lingerMobileApi=async (_url,args)=>{
+          if(args)return invoke('workflow_'+args.action,args);
+          return {catalog:await invoke('workflow_catalog'),templates:await invoke('workflow_list'),runs:await invoke('workflow_runs')};
+        };
+        await lingerWorkflows.open({skipTemplatePicker:true});
+      },{desktop,scenario,catalog:hostCatalog,template,fixture:run(template)});
+      const click=selector=>page.$eval(selector,n=>n.click());
+      if(scenario==='new'||scenario==='legacy'){
+        await click('.wf-new-template');
+        await click('.wf-template-use');
+        const expected=scenario==='new'?'silent':'desktop';
+        assert.equal(await page.evaluate(()=>lingerWorkflows.state.definition.steps[0].target.transport),expected);
+        await page.$$eval('.wf-body button',nodes=>nodes.find(n=>n.textContent==='＋ 添加步骤').click());
+        assert.equal(await page.evaluate(()=>lingerWorkflows.state.definition.steps.at(-1).target.transport),expected);
+        if(scenario==='legacy')continue;
+        await click('[data-step-id="review"] .wf-client-field button');
+        await click('.wf-client-option[data-engine="chatgpt"]');
+        await page.waitForFunction(()=>!document.querySelector('.wf-client-picker'));
+        assert.equal(await page.evaluate(()=>lingerWorkflows.state.definition.steps[2].target.transport),'silent');
+      }else if(!desktop)await click('.wf-phone-list .wf-nav-item');
+      await page.evaluate(()=>{
+        for(const [selector,value] of [['.wf-brief textarea','保留这次任务'],['[name=taskTitle]','启动检查']]){
+          const input=document.querySelector(selector);input.value=value;input.dispatchEvent(new Event('input',{bubbles:true}));
+        }
+      });
+      const start=async count=>{
+        await click('.wf-start');
+        await page.waitForFunction(n=>!lingerWorkflows.state.busy&&__workflowStarts.length===n,{},count);
+      };
+      await start(1);
+      if(scenario!=='new'){
+        const message=await page.$eval('.wf-notice',n=>n.textContent);
+        assert.match(message,/第 3 步.*9334.*静默/);
+        assert.doesNotMatch(message,/workflow_chatgpt_debug_port_unavailable/);
+        assert.equal(await page.evaluate(()=>document.activeElement.closest('.wf-step')?.dataset.stepId),'review');
+        assert.equal(await page.evaluate(()=>document.activeElement.offsetHeight>0),true);
+        assert.equal(await page.$eval('.wf-brief textarea',n=>n.value),'保留这次任务');
+        assert.equal(await page.$eval('[name=taskTitle]',n=>n.value),'启动检查');
+        if(scenario==='bound'){
+          assert.equal(await page.evaluate(()=>lingerWorkflows.state.definition.steps[2].target.sessionId),'chatgpt-fixed');
+          assert.equal(await page.$('[data-step-id="review"] .wf-transport'),null);
+          await click('[data-step-id="review"] [aria-label^="会话："]');
+          await page.waitForSelector('.wf-menu .wf-option');
+          await click('.wf-menu .wf-option');
+        }else{
+          assert.equal(await page.evaluate(()=>lingerWorkflows.state.definition.steps[2].target.model),'fixture-model');
+          await click('[data-step-id="review"] [data-transport="silent"]');
+        }
+        assert.equal(await page.evaluate(()=>__workflowStarts.length),1,'changing the draft must not run it');
+        assert.equal(await page.$eval('.wf-notice',n=>n.hidden),true);
+        await start(2);
+      }
+      assert.equal(await page.evaluate(()=>lingerWorkflows.state.mode),'run');
+      const launched=await page.evaluate(()=>__workflowStarts.at(-1));
+      assert.equal(launched.definition.steps[1].target.engine,'antigravity');
+      assert.equal(launched.definition.steps[2].target.transport,'silent');
+      assert.ok(!launched.definition.steps[2].target.sessionId);
+      if(scenario!=='new')assert.equal(launched.definition.steps[0].target.sessionId,'chatgpt-silent');
+      assert.equal(launched.requirement,'保留这次任务');
+      assert.equal(launched.taskTitle,'启动检查');
+    }finally{await page.close();}
+  }
+}
+
 async function checkWorkflowStaleSessionTransport(browser,origin){
   for(const desktop of [true,false]){
     const page=await browser.newPage();
@@ -2898,6 +3207,7 @@ async function checkWorkflowOverviewDeadline(browser,origin){
         };
         if(desktop)__TAURI_INTERNALS__.invoke=invoke;
         else window.lingerMobileApi=async (_url,args,options)=>{
+          if(args?.action==='get'&&args.runId===authoritative?.id)return {run:structuredClone(authoritative)};
           if(args)return invoke('workflow_'+args.action,args,options);
           return {catalog:await invoke('workflow_catalog'),templates:await invoke('workflow_list'),runs:await invoke('workflow_runs',undefined,options)};
         };
@@ -2922,7 +3232,10 @@ async function checkWorkflowOverviewDeadline(browser,origin){
         if(!desktop)__workflowPhonePoll();
       },desktop);
       await page.waitForSelector('.wf-run-page[data-status="paused"][data-revision="2"]');
-      if(!desktop)assert.equal(await page.evaluate(()=>__overviewWasAborted),true,'mobile transport receives abort');
+      if(!desktop){
+        assert.equal(await page.evaluate(()=>__overviewWasAborted),true,'mobile transport receives abort');
+        assert.equal(await page.evaluate(()=>__overviewReadsAfterStart),1,'recovery uses the selected run without retrying the entire history');
+      }
       await page.evaluate(async()=>{
         __finishTimedOutOverview();
         await new Promise(resolve=>setTimeout(resolve,0));
@@ -2931,6 +3244,207 @@ async function checkWorkflowOverviewDeadline(browser,origin){
       assert.equal(await page.evaluate(()=>lingerWorkflows.state.error),'','post-write background sync never changes confirmed write feedback');
     }finally{await page.close();}
   }
+}
+
+async function checkPhoneOpenRunWithFailedOverviewAndSummary(browser,origin){
+  const page=await browser.newPage();
+  page.setDefaultTimeout(6500);
+  const unhandled=[];
+  page.on('pageerror',err=>unhandled.push(String(err)));
+  try{
+    await page.setViewport({width:390,height:844,isMobile:true});
+    await page.goto(origin+'/phone?k=fixture-token');
+    await page.evaluate(({catalog,template,fixture})=>{
+      const summaryOf=r=>({
+        id:r.id,revision:r.revision,summary:true,
+        definition:{name:r.definition.name,steps:r.definition.steps.map(s=>({id:s.id,name:s.name,role:s.role,target:{engine:s.target.engine}}))},
+        status:r.status,currentStep:r.currentStep,requirement:r.requirement,taskTitle:r.taskTitle||'任务标题',
+        sessions:r.sessions||{},attempts:(r.attempts||[]).slice(-1).map(a=>({
+          dispatchId:a.dispatchId||'d-1',stepIndex:a.stepIndex,turnId:a.turnId||null,
+          sessionId:a.sessionId||'s-1',status:a.status,outbox:a.outbox||'accepted',artifactId:a.artifactId||null,
+        })),
+        reviewFollowupClosed:false,reason:r.reason||null,createdAt:r.createdAt||1,updatedAt:r.updatedAt||1,
+      });
+      window.__fullFixture={...fixture,revision:2,status:'paused',taskTitle:'详情任务',
+        attempts:[{dispatchId:'d-1',stepIndex:0,status:'running',outbox:'accepted',prompt:'full prompt'}],
+        artifacts:[{id:'art-1',stepId:'plan',dispatchId:'d-1',body:'完整计划正文'}]};
+      window.__failOverview=true;
+      window.__apiCalls=[];
+      window.__getRunCalls=0;
+      window.lingerMobileApi=async (url,body)=>{
+        window.__apiCalls.push({url,action:body?.action||null,view:body?.view});
+        if(body?.action==='get'){
+          window.__getRunCalls++;
+          return {run:structuredClone(window.__fullFixture)};
+        }
+        if(url==='/api/workflows?view=runs-summary'){
+          if(window.__failOverview)throw Error('overview timeout');
+          return {runs:[summaryOf(window.__fullFixture)]};
+        }
+        if(url==='/api/workflows?view=summary'){
+          if(window.__failOverview)throw Error('overview timeout');
+          return {catalog:{...catalog,templates:[]},templates:[structuredClone(template)],runs:[summaryOf(window.__fullFixture)]};
+        }
+        throw Error('unexpected mobile call: '+url+' '+JSON.stringify(body));
+      };
+    },{catalog:hostCatalog,template,fixture:run(template)});
+    await page.evaluate(id=>lingerWorkflows.openRun(id,{fromConversation:true}),'run-ui');
+    await page.waitForSelector('.wf-run-page[data-revision="2"]');
+    assert.equal(await page.$eval('.wf-toolbar h1',n=>n.textContent),'运行详情');
+    assert.equal(await page.$eval('.wf-notice',n=>n.hidden),false,'failed overview notice stays visible when detail loads');
+    assert.match(await page.$eval('.wf-notice',n=>n.textContent),/overview timeout/);
+    assert.equal(await page.evaluate(()=>lingerWorkflows.state.run.artifacts.length),1,'full run detail renders without catalog');
+    assert.equal(await page.evaluate(()=>__apiCalls[0].url),'/api/workflows?view=summary','cold phone open uses summary overview');
+    assert.equal(await page.evaluate(()=>__apiCalls.find(call=>call.action==='get').view),'detail','phone asks for details without events or diff');
+    // Retry while overview still fails: error remains visible with no unhandled rejection.
+    await page.click('[data-wf-refresh]');
+    await page.waitForFunction(()=>!lingerWorkflows.state.loading);
+    assert.equal(await page.$eval('.wf-notice',n=>n.hidden),false);
+    assert.ok(await page.$('.wf-run-page[data-revision="2"]'),'detail stays visible across failed retry');
+    // Succeed with summary overview: catalog loads, notice clears, full run is preserved.
+    await page.evaluate(()=>{window.__failOverview=false;});
+    await page.click('[data-wf-refresh]');
+    await page.waitForFunction(()=>!lingerWorkflows.state.loading&&!!lingerWorkflows.state.catalog);
+    assert.equal(await page.$eval('.wf-notice',n=>n.hidden),true,'successful retry clears notice');
+    assert.equal(await page.evaluate(()=>!lingerWorkflows.state.run.summary&&lingerWorkflows.state.run.artifacts.length===1),true);
+    // Background poll with unchanged summary skips get_run.
+    const callsBeforePoll=await page.evaluate(()=>__getRunCalls);
+    await page.evaluate(()=>lingerWorkflows.refresh(true,{background:true}));
+    assert.equal(await page.evaluate(()=>__apiCalls.at(-1).url),'/api/workflows?view=runs-summary');
+    assert.equal(await page.evaluate(()=>__getRunCalls),callsBeforePoll,'unchanged summary poll skips full detail fetch');
+    await page.click('[data-wf-refresh]');
+    await page.waitForFunction(()=>!lingerWorkflows.state.loading);
+    assert.equal(await page.evaluate(()=>__getRunCalls),callsBeforePoll,'manual refresh also trusts an unchanged summary');
+    // Background poll with newer revision fetches full detail.
+    await page.evaluate(()=>{window.__fullFixture={...window.__fullFixture,revision:3,status:'running'};});
+    await page.evaluate(()=>lingerWorkflows.refresh(true,{background:true}));
+    await page.waitForSelector('.wf-run-page[data-revision="3"][data-status="running"]');
+    assert.equal(await page.evaluate(()=>__getRunCalls),callsBeforePoll+1,'advanced summary revision fetches full detail');
+    // Opening a summary row from the phone list fetches full detail before rendering.
+    await page.evaluate(()=>{lingerWorkflows.state.run=null;lingerWorkflows.state.mode='edit';lingerWorkflows.state.phoneScreen='list';lingerWorkflows.state.phoneTab='runs';lingerWorkflows.close();return lingerWorkflows.open({skipTemplatePicker:true});});
+    await page.waitForSelector('.wf-phone-list .wf-nav-item');
+    const callsBeforeClick=await page.evaluate(()=>__getRunCalls);
+    await page.click('.wf-phone-list .wf-nav-item');
+    await page.waitForSelector('.wf-run-page[data-revision="3"]');
+    assert.equal(await page.evaluate(()=>__getRunCalls),callsBeforeClick+1);
+    assert.equal(await page.evaluate(()=>!lingerWorkflows.state.run.summary&&lingerWorkflows.state.run.artifacts.length===1),true);
+    assert.deepEqual(unhandled,[],'no unhandled page errors');
+  }finally{await page.close();}
+}
+
+async function checkPhoneRunSyncRecovery(browser,origin){
+  const page=await browser.newPage();
+  page.setDefaultTimeout(6500);
+  const unhandled=[];
+  page.on('pageerror',error=>unhandled.push(String(error)));
+  try{
+    await page.setViewport({width:390,height:844,isMobile:true});
+    await page.goto(origin+'/phone?k=fixture-token');
+    await page.evaluate(({catalog,fixture})=>{
+      window.__run=fixture;
+      window.__calls=[];
+      window.__slow=true;
+      const timeout=window.setTimeout,interval=window.setInterval;
+      window.setInterval=(fn,ms,...args)=>{
+        if(ms===2000){window.__poll=fn;return 0;}
+        return interval(fn,ms,...args);
+      };
+      window.setTimeout=(fn,ms,...args)=>{
+        if(ms===15000&&!window.__expireOverview){
+          window.__expireOverview=fn;
+          return timeout(fn,60000,...args);
+        }
+        return timeout(fn,ms,...args);
+      };
+      window.lingerMobileApi=async(url,body,options)=>{
+        __calls.push(body?.action||url);
+        if(body?.action==='get')return {run:structuredClone(__run)};
+        if(body?.action==='pause')throw Error('fixture pause failed');
+        if(body)throw Error('unexpected write');
+        if(__slow){
+          options.signal.addEventListener('abort',()=>{window.__aborted=true;},{once:true});
+          return new Promise(resolve=>{window.__late=()=>resolve({catalog,templates:[],runs:[fixture]});});
+        }
+        return {catalog,templates:[],runs:[{...__run,summary:true}]};
+      };
+    },{catalog:{...hostCatalog,templates:[]},fixture:run(template)});
+    await page.evaluate(()=>lingerWorkflows.openRun('run-ui',{fromConversation:true}));
+    await page.waitForSelector('.wf-run-page[data-revision="1"]');
+    await page.evaluate(()=>__expireOverview());
+    await page.waitForFunction(()=>window.__aborted&&typeof __poll==='function');
+    assert.match(await page.$eval('.wf-notice',n=>n.textContent),/读取工作流状态超时/);
+    assert.equal(await page.$eval('.wf-run-state',n=>n.textContent),'同步中断');
+    await page.evaluate(async()=>{
+      __run={...__run,revision:2,currentStep:1};
+      await __poll();
+      __late();
+    });
+    assert.deepEqual(await page.evaluate(()=>__calls),['/api/workflows?view=summary','get','get'],
+      'after an overview deadline, poll only the selected run, even on a cold open');
+    assert.equal(await page.evaluate(()=>lingerWorkflows.state.run.revision),2,'late overview cannot undo direct recovery');
+    assert.equal(await page.$eval('.wf-notice',n=>n.hidden),true,'recovery clears the refresh alert');
+    assert.equal(await page.$eval('[data-wf-refresh]',n=>n.dataset.state),'idle');
+    assert.equal(await page.$eval('.wf-run-page',n=>n.hasAttribute('data-sync-lost')),false);
+    await page.evaluate(()=>__poll());
+    assert.equal(await page.evaluate(()=>__calls.length),3,'direct reads back off between polls');
+    await page.evaluate(()=>{window.__slow=false;});
+    await page.click('[data-wf-refresh]');
+    await page.waitForFunction(()=>!!lingerWorkflows.state.catalog&&!lingerWorkflows.state.loading);
+    await page.click('[data-wf-focus="run-toggle"]');
+    await page.waitForFunction(()=>lingerWorkflows.state.error==='fixture pause failed');
+    await page.evaluate(()=>__poll());
+    assert.equal(await page.evaluate(()=>__calls.at(-1)),'/api/workflows?view=runs-summary');
+    assert.equal(await page.$eval('.wf-notice',n=>n.innerText),'fixture pause failed','polls preserve unrelated control errors');
+    assert.equal(await page.evaluate(()=>__calls.filter(c=>c==='pause').length),1,'a failed control is never replayed');
+    assert.deepEqual(unhandled,[]);
+  }finally{await page.close();}
+}
+
+async function checkPhoneDeferredCodeDiff(browser,origin){
+  const page=await browser.newPage();
+  page.setDefaultTimeout(6500);
+  try{
+    await page.setViewport({width:390,height:844,isMobile:true});
+    await page.goto(origin+'/phone?k=fixture-token');
+    await page.evaluate(async({catalog,fixture})=>{
+      const run={...fixture,codeSnapshotId:'accepted',codeDiffDeferred:true,
+        verification:{status:'passed',snapshotId:'accepted'}};
+      window.__diffRequests=[];
+      window.lingerMobileApi=async(url,body)=>{
+        if(!body)return {catalog,templates:[],runs:[{...run,summary:true}]};
+        if(body.action==='get'&&body.view==='detail')return {run};
+        if(body.action==='get'&&body.view==='code-diff'){
+          __diffRequests.push(body);
+          if(__diffRequests.length===1)throw Error('offline');
+          if(__diffRequests.length===2)return {runId:run.id,snapshotId:'other',codeDiff:'wrong diff'};
+          return {runId:run.id,snapshotId:'accepted',codeDiff:'+<img src=x>'};
+        }
+        throw Error('unexpected '+JSON.stringify(body));
+      };
+      await lingerWorkflows.openRun(run.id,{fromConversation:true});
+    },{catalog:{...hostCatalog,templates:[]},fixture:run(template)});
+    const diff='.wf-verification-report > section:first-of-type';
+    const open=async()=>{
+      await page.$$eval('.wf-run-page button',buttons=>buttons.find(n=>n.textContent==='查看代码差异与验证').click());
+      await page.waitForSelector(diff+' summary',{visible:true});
+    };
+    await open();
+    assert.equal(await page.evaluate(()=>__diffRequests.length),0,'opening verification alone never loads the diff');
+    await page.click(diff+' summary');
+    await page.waitForSelector(diff+' button',{visible:true});
+    assert.deepEqual(await page.evaluate(()=>__diffRequests[0]),{action:'get',view:'code-diff',runId:'run-ui',snapshotId:'accepted'});
+    await page.click(diff+' button');
+    await page.waitForFunction(selector=>document.querySelector(selector)?.innerText.includes('评审快照已更新'),{},diff);
+    assert.equal(await page.$(diff+' code'),null,'an unrelated snapshot must not render');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector(diff,{hidden:true});
+    await open();
+    await page.click(diff+' summary');
+    await page.waitForSelector(diff+' code.language-diff');
+    assert.equal(await page.$eval(diff+' code',n=>n.textContent),'+<img src=x>');
+    assert.equal(await page.$(diff+' img'),null);
+    assert.equal(await page.evaluate(()=>lingerWorkflows.state.error),'','diff failures stay local to the reader');
+  }finally{await page.close();}
 }
 
 async function checkWorkflowScopedExport(browser,origin,{deadline=false}={}){
@@ -3164,8 +3678,345 @@ async function checkWorkflowChatReceiptDeadline(browser,origin){
   }
 }
 
+async function checkWorkflowDraftPersistence(browser,origin){
+  const appJsSource=fs.readFileSync(path.join(root,'src-tauri/src/mobile/web/app.js'),'utf8');
+  assert.match(appJsSource,/api\.workflowDraftScope\s*=\s*\(\)\s*=>\s*!context\.stopped\s*&&\s*!context\.frozen\s*&&\s*context\.scope\s*\?\s*context\.scope\s*:\s*null;/,'mobile API exposes stable workflowDraftScope without ephemeral epoch/generation');
+  const context=await browser.createBrowserContext();
+  try{
+    phoneTemplates=[structuredClone(template)];
+    phoneProjectPaths=['/workspaces/fixture-project'];
+    const phone=await context.newPage();
+    await phone.setViewport({width:390,height:844,isMobile:true});
+    await phone.goto(origin+'/phone?k=fixture-token');
+    await phone.click('#workflow-launch');
+    await phone.waitForSelector('.wf-phone-list');
+    await phone.click('.wf-new-template');
+    await phone.waitForSelector('.wf-template-picker');
+    await phone.click('.wf-template-use');
+    await phone.waitForSelector('.wf-step');
+    const fill=async(label,value)=>{
+      await phone.evaluate(({label,value})=>{
+        const field=[...document.querySelectorAll('.wf-field')].find(n=>n.querySelector('.wf-label')?.textContent.startsWith(label));
+        for(let parent=field?.parentElement;parent&&parent!==document.body;parent=parent.parentElement){
+          if(parent.tagName==='DETAILS')parent.open=true;
+        }
+        const input=field.querySelector('input,textarea');
+        input.value=value;
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+      },{label,value});
+    };
+    await fill('工作流名称','ChatGPT–Gemini');
+    await fill('这次要完成的任务','排查手机端焦点和键盘位置问题');
+    await fill('任务名称','工作流业务修复');
+    const projectTrigger='.wf-project-field > button';
+    await phone.click(projectTrigger);
+    await phone.waitForSelector('.wf-menu [role="option"]');
+    await phone.$$eval('.wf-menu button',buttons=>buttons.find(n=>n.textContent.includes('linger')).click());
+    await phone.waitForSelector('.wf-branch-field > button');
+    await phone.click('.wf-branch-field > button');
+    await phone.waitForSelector('.wf-menu [role="option"]');
+    await phone.$$eval('.wf-menu button',buttons=>buttons.find(n=>n.textContent==='feature/review').click());
+    await phone.$$eval('.wf-step-fold',folds=>folds[0].open=true);
+    await phone.click('[data-step-id="plan"] [data-wf-focus="model"]');
+    await phone.waitForSelector('.wf-model-choice[data-model="phone-model"]');
+    await phone.click('.wf-model-choice[data-model="phone-model"]');
+    for(const choice of ['高','快速']){
+      await phone.$$eval('.wf-model-chip',(buttons,choice)=>buttons.find(n=>n.textContent===choice).click(),choice);
+    }
+    await phone.click('.wf-model-footer .wf-primary');
+    await phone.$$eval('[data-step-id="plan"] .wf-step-instructions textarea',inputs=>{
+      inputs[0].closest('details').open=true;
+      inputs[0].value='先定位焦点和键盘错位根因';
+      inputs[0].dispatchEvent(new Event('input',{bubbles:true}));
+    });
+    await phone.$$eval('.wf-advanced',n=>n[0].open=true);
+    await fill('验证命令','[bad json');
+    await phone.evaluate(()=>window.dispatchEvent(new Event('pagehide')));
+    const beforeFail=await phone.evaluate(()=>({
+      name:lingerWorkflows.state.definition.name,
+      workspace:lingerWorkflows.state.definition.workspace,
+      branch:lingerWorkflows.state.definition.branch,
+      requirement:lingerWorkflows.state.requirement,
+      taskTitle:lingerWorkflows.state.taskTitle,
+      invalidVerification:lingerWorkflows.state.invalidVerification,
+      instruction:lingerWorkflows.state.definition.steps[0].instruction,
+      target:lingerWorkflows.state.definition.steps[0].target,
+    }));
+    assert.equal(beforeFail.invalidVerification,'[bad json');
+    await phone.reload();
+    await phone.click('#workflow-launch');
+    await phone.waitForSelector('.wf-draft-notice');
+    assert.equal(await phone.evaluate(()=>lingerWorkflows.state.phoneScreen),'detail','reloading an unsaved draft reopens the editor');
+    assert.deepEqual(await phone.evaluate(()=>({
+      name:lingerWorkflows.state.definition.name,
+      workspace:lingerWorkflows.state.definition.workspace,
+      branch:lingerWorkflows.state.definition.branch,
+      requirement:lingerWorkflows.state.requirement,
+      taskTitle:lingerWorkflows.state.taskTitle,
+      invalidVerification:lingerWorkflows.state.invalidVerification,
+      instruction:lingerWorkflows.state.definition.steps[0].instruction,
+      target:lingerWorkflows.state.definition.steps[0].target,
+    })),beforeFail,'pagehide flush restores every unsaved draft field including invalid JSON');
+    await phone.screenshot({path:path.join(out,'phone-draft-restored.png')});
+    // Fix JSON and trigger a failed start with desktop port unavailable.
+    await fill('验证命令','');
+    phoneStartConflict='workflow_chatgpt_debug_port_unavailable:9334;请先在客户端连接设置中启用调试连接';
+    await phone.$$eval('.wf-editor-actions button',buttons=>buttons.find(n=>n.textContent==='开始运行').click());
+    await phone.waitForFunction(()=>!lingerWorkflows.state.busy&&!document.querySelector('.wf-notice').hidden);
+    // Reload immediately after failed start without waiting for debounce.
+    await phone.reload();
+    await phone.click('#workflow-launch');
+    await phone.waitForSelector('.wf-draft-notice');
+    assert.match(await phone.$eval('.wf-draft-notice',n=>n.textContent),/上次未成功启动.*尚未保存到模板/);
+    assert.equal(await phone.evaluate(()=>lingerWorkflows.state.definition.name),'ChatGPT–Gemini');
+    assert.equal(await phone.evaluate(()=>lingerWorkflows.state.requirement),'排查手机端焦点和键盘位置问题');
+    assert.equal(await phone.evaluate(()=>lingerWorkflows.state.taskTitle),'工作流业务修复');
+    assert.equal(await phone.evaluate(()=>lingerWorkflows.state.definition.workspace),'/workspaces/fixture-project');
+    assert.equal(await phone.evaluate(()=>lingerWorkflows.state.definition.branch),'feature/review');
+    assert.equal(await phone.evaluate(()=>lingerWorkflows.state.definition.steps[0].target.model),'phone-model');
+    assert.equal(await phone.evaluate(()=>lingerWorkflows.state.definition.steps[0].target.effort),'high');
+    assert.deepEqual(await phone.evaluate(()=>lingerWorkflows.state.definition.steps[0].target.modelParams),[{id:'serviceTier',value:'priority'}]);
+    assert.equal(await phone.evaluate(()=>lingerWorkflows.state.definition.steps[0].instruction),'先定位焦点和键盘错位根因');
+    // Saving the template clears the restored-draft banner while preserving unsaved task inputs across reload.
+    await phone.$$eval('.wf-editor-actions button',buttons=>buttons.find(n=>n.textContent==='保存模板').click());
+    await phone.waitForFunction(()=>!lingerWorkflows.state.busy&&lingerWorkflows.state.definition.revision===1);
+    assert.equal(await phone.$('.wf-draft-notice'),null,'saving clears the restored draft banner');
+    await phone.reload();
+    await phone.click('#workflow-launch');
+    await phone.waitForSelector('.wf-phone-list');
+    await phone.waitForSelector('.wf-draft-notice');
+    assert.match(await phone.$eval('.wf-draft-notice',n=>n.textContent),/已保留上次填写的任务内容/);
+    await phone.click('.wf-draft-notice .wf-btn');
+    await phone.waitForSelector('.wf-step');
+    assert.equal(await phone.evaluate(()=>lingerWorkflows.state.definition.revision),1);
+    assert.equal(await phone.evaluate(()=>lingerWorkflows.state.requirement),'排查手机端焦点和键盘位置问题','task description survives reload even after template save');
+    assert.equal(await phone.evaluate(()=>lingerWorkflows.state.taskTitle),'工作流业务修复','task title survives reload even after template save');
+    // Successful start clears the persisted draft.
+    phoneStartConflict=null;
+    await phone.$$eval('.wf-editor-actions button',buttons=>buttons.find(n=>n.textContent==='开始运行').click());
+    await phone.waitForSelector('.wf-timeline');
+    await phone.reload();
+    await phone.click('#workflow-launch');
+    await phone.waitForSelector('.wf-phone-list');
+    assert.equal(await phone.$('.wf-draft-notice'),null,'successful start clears the persisted draft');
+    // Abandoning a restored draft respects confirmation cancel/accept.
+    await phone.click('.wf-new-template');
+    await phone.waitForSelector('.wf-template-use');
+    await phone.click('.wf-template-use');
+    await phone.waitForSelector('.wf-step');
+    await fill('工作流名称','待放弃的草稿');
+    await phone.evaluate(()=>window.dispatchEvent(new Event('pagehide')));
+    await phone.reload();
+    await phone.click('#workflow-launch');
+    await phone.waitForSelector('.wf-draft-notice');
+    phone.once('dialog',dialog=>dialog.dismiss());
+    await phone.click('.wf-draft-notice .wf-btn');
+    assert.equal(await phone.evaluate(()=>lingerWorkflows.state.definition.name),'待放弃的草稿','cancelling abandon keeps the draft');
+    phone.once('dialog',dialog=>dialog.accept());
+    await phone.click('.wf-draft-notice .wf-btn');
+    await phone.waitForSelector('.wf-phone-list');
+    await phone.reload();
+    await phone.click('#workflow-launch');
+    await phone.waitForSelector('.wf-phone-list');
+    assert.equal(await phone.$('.wf-draft-notice'),null,'confirming abandon removes the persisted draft');
+    // Corrupt draft JSON is safely discarded without crashing open().
+    await phone.evaluate(()=>{
+      for(let i=localStorage.length-1;i>=0;i--){
+        const k=localStorage.key(i);if(k?.startsWith('linger.workflow.draft.v1'))localStorage.removeItem(k);
+      }
+      const hash=input=>{
+        let h1=0x811c9dc5,h2=0x9e3779b9;
+        for(let i=0;i<input.length;i++){const c=input.charCodeAt(i);h1^=c;h1=Math.imul(h1,0x01000193);h2^=c+i;h2=Math.imul(h2,0x85ebca6b);}
+        return (h1>>>0).toString(16).padStart(8,'0')+(h2>>>0).toString(16).padStart(8,'0');
+      };
+      localStorage.setItem('linger.workflow.draft.v1:legacy:'+hash(JSON.stringify([location.origin,'direct','fixture-token'])),'{broken json');
+    });
+    await phone.reload();
+    await phone.click('#workflow-launch');
+    await phone.waitForSelector('.wf-phone-list');
+    assert.equal(await phone.evaluate(()=>Object.keys(localStorage).filter(k=>k.startsWith('linger.workflow.draft.v1')).length),0,'corrupt draft is removed cleanly');
+    // Account/workspace isolation via workflowDraftScope(), matching accounts.js removal prefix.
+    const scopedResult=await phone.evaluate(async()=>{
+      const origFetch=window.fetch.bind(window);
+      const makeApi=(scope,epoch)=>{
+        const api=async(endpoint,payload)=>{
+          const url=endpoint+(endpoint.includes('?')?'&':'?')+'k=fixture-token';
+          const res=await origFetch(url,payload?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:undefined);
+          return res.json();
+        };
+        api.workflowDraftScope=()=>scope;
+        api.workflowReceiptScope=()=>JSON.stringify([scope,epoch,1]);
+        return api;
+      };
+      const scopeA=JSON.stringify([location.origin,'user-a','ws-1']);
+      const scopeB=JSON.stringify([location.origin,'user-b','ws-1']);
+      const keyA='linger.partition.'+scopeA+'.linger.workflow.draft.v1';
+      window.lingerMobileApi=makeApi(scopeA,1);
+      lingerWorkflows.close();
+      await lingerWorkflows.open();
+      document.querySelector('.wf-new-template').click();
+      await new Promise(r=>setTimeout(r,20));
+      document.querySelector('.wf-template-use').click();
+      await new Promise(r=>setTimeout(r,20));
+      const input=[...document.querySelectorAll('.wf-field')].find(n=>n.querySelector('.wf-label')?.textContent==='工作流名称').querySelector('input');
+      input.value='账号A草稿';input.dispatchEvent(new Event('input',{bubbles:true}));
+      window.dispatchEvent(new Event('pagehide'));
+      const savedInPartition=Boolean(localStorage.getItem(keyA));
+      // Pending timer scheduled under A must not write into B after resetAccount().
+      input.value='账号A延迟草稿';input.dispatchEvent(new Event('input',{bubbles:true}));
+      lingerWorkflows.resetAccount();
+      window.lingerMobileApi=makeApi(scopeB,2);
+      await new Promise(r=>setTimeout(r,200));
+      const keyB='linger.partition.'+scopeB+'.linger.workflow.draft.v1';
+      const leakedToB=Boolean(localStorage.getItem(keyB));
+      await lingerWorkflows.open();
+      const bSawDraft=Boolean(document.querySelector('.wf-draft-notice'));
+      lingerWorkflows.resetAccount();
+      // Reconnect Account A with a new receipt epoch: draft must still restore.
+      window.lingerMobileApi=makeApi(scopeA,99);
+      await lingerWorkflows.open();
+      const aName=lingerWorkflows.state.definition?.name;
+      const aBanner=Boolean(document.querySelector('.wf-draft-notice'));
+      delete window.lingerMobileApi;
+      localStorage.removeItem(keyA);
+      return {savedInPartition,leakedToB,bSawDraft,aName,aBanner};
+    });
+    assert.deepEqual(scopedResult,{savedInPartition:true,leakedToB:false,bSawDraft:false,aName:'账号A草稿',aBanner:true},'drafts are partitioned per account/workspace and survive reconnect epochs');
+    await phone.close();
+  }finally{phoneTemplates=[template];phoneProjectPaths=[];phoneStartConflict=null;await context.close();}
+  // Desktop draft survives reload and skips the template picker.
+  const desk=await browser.newPage();
+  await desk.setViewport({width:1280,height:900});
+  await desk.goto(origin+'/desktop');
+  await desk.click('#workflow-launch');
+  await desk.waitForSelector('.wf-step');
+  await desk.evaluate(()=>{
+    const field=[...document.querySelectorAll('.wf-field')].find(n=>n.querySelector('.wf-label')?.textContent==='工作流名称');
+    const input=field.querySelector('input');input.value='桌面未保存草稿';input.dispatchEvent(new Event('input',{bubbles:true}));
+    window.dispatchEvent(new Event('pagehide'));
+  });
+  await desk.reload();
+  await desk.click('#workflow-launch');
+  await desk.waitForSelector('.wf-draft-notice');
+  assert.equal(await desk.$('.wf-template-picker'),null,'restored desktop draft skips template picker');
+  assert.equal(await desk.evaluate(()=>lingerWorkflows.state.definition.name),'桌面未保存草稿');
+  desk.once('dialog',dialog=>dialog.accept());
+  await desk.click('.wf-draft-notice .wf-btn');
+  await desk.waitForFunction(()=>!document.querySelector('.wf-draft-notice'));
+  await desk.close();
+}
+
+async function checkWaitingQuota(browser,origin){
+  const previous=phoneRun;
+  const resetAt=Date.now()+3600*1000,nextCheck=Date.now()+300*1000;
+  const quotaFixture=()=>({
+    ...run(template),
+    id:'run-quota',
+    status:'waiting_quota',
+    currentStep:1,
+    reason:'waiting_quota:usage_limit_exceeded',
+    quotaWait:{engine:'chatgpt',sessionId:'chatgpt-existing',stepIndex:1,source:'turn_failed',reason:'usage_limit_exceeded',resetAtMs:resetAt,nextCheckAtMs:nextCheck,probeAttempts:0,autoResumes:2,enteredAtMs:Date.now()-30000},
+    attempts:[
+      {stepIndex:0,status:'succeeded',ordinal:1,dispatchId:'d0',prompt:'plan prompt'},
+      {stepIndex:1,status:'failed',ordinal:1,dispatchId:'d1',prompt:'execute prompt'}
+    ],
+    artifacts:[{stepId:'plan',body:'plan output'}]
+  });
+  try{
+    // Desktop: template quotaPolicy dropdown + waiting_quota status/metadata/actions.
+    const desk=await browser.newPage();
+    await desk.setViewport({width:1280,height:900});
+    const dErrors=[];desk.on('pageerror',e=>dErrors.push(e.message));
+    await desk.goto(origin+'/desktop');
+    await desk.click('#workflow-launch');
+    await desk.waitForSelector('.wf-time-limits');
+    await desk.click('.wf-time-limits > summary');
+    const policyState=await desk.evaluate(()=>{
+      const sel=document.querySelector('.wf-time-limits select');
+      const def=sel?.value;
+      sel.value='needs_input';sel.dispatchEvent(new Event('change',{bubbles:true}));
+      const changed=window.lingerWorkflows.state.definition.limits.quotaPolicy;
+      sel.value='wait_and_resume';sel.dispatchEvent(new Event('change',{bubbles:true}));
+      const reset=Object.hasOwn(window.lingerWorkflows.state.definition.limits,'quotaPolicy');
+      return {def,changed,reset};
+    });
+    assert.deepEqual(policyState,{def:'wait_and_resume',changed:'needs_input',reset:false});
+    await desk.evaluate(fixture=>{
+      window.__runs=[fixture];
+      const orig=window.__TAURI_INTERNALS__.invoke;
+      window.__TAURI_INTERNALS__.invoke=async(cmd,args={})=>{
+        if(cmd==='workflow_runs')return window.__runs;
+        if(cmd==='workflow_get')return window.__runs[0];
+        if(cmd==='workflow_events')return {events:[{seq:1,kind:'quota_account_switched',at:Date.now(),revision:1,details:{status:'running'}}]};
+        return orig(cmd,args);
+      };
+    },quotaFixture());
+    await desk.evaluate(()=>window.lingerWorkflows.refresh());
+    await desk.waitForSelector('.wf-nav section:last-child .wf-nav-item');
+    await desk.click('.wf-nav section:last-child .wf-nav-item');
+    await desk.waitForSelector('.wf-run-page[data-status="waiting_quota"]');
+    const deskText=await desk.$eval('.wf-run-page',n=>n.innerText);
+    assert.match(deskText,/等待额度/);
+    assert.match(deskText,/预计重置：/);
+    assert.match(deskText,/下次检测：/);
+    assert.match(deskText,/已自动续跑 2 次/);
+    assert.match(deskText,/立即重试/);
+    assert.match(deskText,/暂停自动等待/);
+    assert.match(deskText,/修改当前步骤/);
+    assert.match(deskText,/停止并接管/);
+    await desk.screenshot({path:path.join(out,'waiting-quota-desktop.png')});
+    await desk.$$eval('.wf-run-page button',btns=>btns.find(b=>b.textContent==='立即重试').click());
+    await desk.waitForFunction(()=>window.__calls.some(([c,a])=>c==='workflow_control'&&a.action==='retry_quota'));
+    assert.deepEqual(dErrors,[]);
+    await desk.close();
+
+    // Phone: waiting_quota status, no horizontal overflow, retry_quota & pause actions.
+    phoneRun=quotaFixture();phoneCalls.length=0;
+    const phone=await browser.newPage();
+    await phone.setViewport({width:320,height:720,isMobile:true,hasTouch:true});
+    const pErrors=[];phone.on('pageerror',e=>pErrors.push(e.message));
+    await phone.goto(origin+'/phone?k=fixture-token');
+    await phone.evaluate(()=>window.lingerWorkflows.open());
+    await phone.waitForSelector('[data-wf-tab="runs"]');
+    await phone.click('[data-wf-tab="runs"]');
+    await phone.waitForSelector('.wf-phone-list .wf-nav-item');
+    await phone.click('.wf-phone-list .wf-nav-item');
+    await phone.waitForSelector('.wf-run-page[data-status="waiting_quota"]');
+    assert.ok(await phone.$eval('.wf-body',n=>n.scrollWidth<=n.clientWidth+1),'waiting_quota fits 320px phone without overflow');
+    const phoneText=await phone.$eval('.wf-run-page',n=>n.innerText);
+    assert.match(phoneText,/等待额度/);
+    assert.match(phoneText,/已自动续跑 2 次/);
+    await phone.screenshot({path:path.join(out,'waiting-quota-phone.png')});
+    await phone.$$eval('.wf-run-page button',btns=>btns.find(b=>b.textContent==='立即重试').click());
+    await phone.waitForFunction(()=>document.querySelector('.wf-run-page')?.dataset.status==='running');
+    assert.ok(phoneCalls.some(c=>c.action==='retry_quota'));
+    phoneRun={...quotaFixture(),revision:phoneRun.revision};
+    await phone.evaluate(()=>window.lingerWorkflows.refresh());
+    await phone.waitForSelector('.wf-run-page[data-status="waiting_quota"]');
+    await phone.$$eval('.wf-run-page button',btns=>btns.find(b=>b.textContent==='暂停自动等待').click());
+    await phone.waitForFunction(()=>document.querySelector('.wf-run-page')?.dataset.status==='paused');
+    assert.ok(phoneCalls.some(c=>c.action==='pause'));
+    // Friendly label for quota_reset_time_unavailable.
+    phoneRun={...quotaFixture(),status:'needs_input',reason:'quota_reset_time_unavailable',quotaWait:null,revision:phoneRun.revision};
+    await phone.evaluate(()=>window.lingerWorkflows.refresh());
+    await phone.waitForFunction(()=>document.querySelector('.wf-run-page')?.innerText.includes('客户端未返回额度重置时间'));
+    assert.deepEqual(pErrors,[]);
+    await phone.close();
+  }finally{phoneRun=previous;}
+}
+
 (async()=>{await new Promise(r=>server.listen(0,'127.0.0.1',r));const origin='http://127.0.0.1:'+server.address().port;const browser=await puppeteer.launch({executablePath:process.env.CHROME_PATH||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',headless:'new',windowsHide:true,args:['--no-first-run','--disable-gpu']});
  try{
+  if(process.argv.includes('--waiting-quota')){
+    await checkWaitingQuota(browser,origin);
+    console.log('Waiting quota passed on desktop and phone: quotaPolicy default/toggle, reset/next-check/resumes, retry_quota, pause, retarget button, and quota_reset_time_unavailable copy. Screenshots: '+out);
+    return;
+  }
+  if(process.argv.includes('--draft-persistence')){
+    await checkWorkflowDraftPersistence(browser,origin);
+    console.log('Workflow draft persistence passed: failed start, reload recovery, save/start/abandon, corrupt JSON, account isolation, and desktop reload.');
+    return;
+  }
   if(process.argv.includes('--chat-receipt-deadline')){
     await checkWorkflowChatReceiptDeadline(browser,origin);
     console.log('Workflow chat evidence is bounded, verifies actual receipts, and keeps unsent drafts.');
@@ -3184,6 +4035,21 @@ async function checkWorkflowChatReceiptDeadline(browser,origin){
   if(process.argv.includes('--scoped-export')){
     await checkWorkflowScopedExport(browser,origin);
     console.log('Workflow exports stay scoped to the original drawer and reject duplicated clicks after rerender.');
+    return;
+  }
+  if(process.argv.includes('--phone-sync-recovery')){
+    await checkPhoneRunSyncRecovery(browser,origin);
+    console.log('Phone detail recovers independently after an overview deadline and preserves control errors.');
+    return;
+  }
+  if(process.argv.includes('--phone-deferred-diff')){
+    await checkPhoneDeferredCodeDiff(browser,origin);
+    console.log('Phone loads diffs on demand, retries failed reads and rejects mismatched snapshots.');
+    return;
+  }
+  if(process.argv.includes('--open-run-summary')){
+    await checkPhoneOpenRunWithFailedOverviewAndSummary(browser,origin);
+    console.log('Phone openRun renders full detail on failed overview and polls lightweight summaries.');
     return;
   }
   if(process.argv.includes('--overview-deadline')){
@@ -3214,6 +4080,11 @@ async function checkWorkflowChatReceiptDeadline(browser,origin){
   if(process.argv.includes('--confirmed-run-writes')){
     await checkWorkflowConfirmedRunWrites(browser,origin);
     console.log('Confirmed workflow start and control results survive a failed overview refresh on desktop and phone.');
+    return;
+  }
+  if(process.argv.includes('--chatgpt-start')){
+    await checkWorkflowChatgptStartup(browser,origin);
+    console.log('Workflow startup uses silent ChatGPT drafts and directs desktop connection failures to the affected step on desktop and phone.');
     return;
   }
   if(process.argv.includes('--stale-session-transport')){
@@ -3251,6 +4122,11 @@ async function checkWorkflowChatReceiptDeadline(browser,origin){
     console.log('Workflow rename rejects pre-write overview values and confirms a lost reply on desktop and phone.');
     return;
   }
+  if(process.argv.includes('--review-delivery')){
+    await checkReviewDelivery(browser,origin);
+    console.log('Desktop and phone distinguish unsent Review configuration errors from unknown delivery.');
+    return;
+  }
   if(process.argv.includes('--stop-reconciliation')){
     await checkWorkflowStopReconciliation(browser,origin);
     console.log('Workflow stopping exposes safe original-client reconciliation on desktop and phone.');
@@ -3274,6 +4150,11 @@ async function checkWorkflowChatReceiptDeadline(browser,origin){
   if(process.argv.includes('--closed-review-writer')){
     await checkClosedReviewWriterAttestation(browser,origin);
     console.log('Closed review still exposes required writer attestation on desktop and phone.');
+    return;
+  }
+  if(process.argv.includes('--recover-output')){
+    await checkAntigravityOutputRecovery(browser,origin);
+    console.log('Antigravity recovery passed on desktop and phone. Screenshots: '+out);
     return;
   }
   if(process.argv.includes('--answer-receipt')){
@@ -3365,11 +4246,13 @@ async function checkWorkflowChatReceiptDeadline(browser,origin){
   if(process.argv.includes('--review-repair')){console.log('review repair passed: desktop selection, phone direct submission, findings, limits and missing targets');return;}
   await checkRunHistory(browser,origin);
   await checkExecutionTimeline(browser,origin);
+  await checkAntigravityOutputRecovery(browser,origin);
   await checkRunArtifacts(browser,origin);
   await checkWriterConfirmation(browser,origin);
   await checkVerificationEvidence(browser,origin);
   await checkReworkExhausted(browser,origin);
   await checkManualReview(browser,origin);
+  await checkWaitingQuota(browser,origin);
   await checkReviewRoundSettings(browser,origin);
   await checkTimingSettings(browser,origin);
   const slow=await browser.newPage();await slow.setViewport({width:1280,height:900});await slow.goto(origin+'/desktop');
@@ -3873,6 +4756,8 @@ async function checkWorkflowChatReceiptDeadline(browser,origin){
   await page.evaluate(()=>{const dataTransfer=new DataTransfer();dataTransfer.setData('text/plain','external');document.querySelectorAll('.wf-step')[2].dispatchEvent(new DragEvent('drop',{dataTransfer,bubbles:true,cancelable:true}));});assert.equal(await page.evaluate(()=>lingerWorkflows.state.definition.steps[0].id),'plan');
   await page.evaluate(()=>{lingerWorkflows.state.run={...window.__runs[0],...{id:'stop-fixture',requirement:'验证投递期间的停止保护',definition:lingerWorkflows.state.definition,status:'stopping',attempts:[{stepIndex:0,status:'cancel_requested',outbox:'dispatching',prompt:'in progress'}]}};lingerWorkflows.state.mode='run';return lingerWorkflows.refresh();});assert.equal(await page.$$eval('button',buttons=>buttons.find(n=>n.textContent==='我已核对：确已停止').disabled),true,'in-progress sends cannot be manually released');
   await page.setViewport({width:720,height:640});assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'compact desktop has no horizontal overflow');await page.screenshot({path:path.join(out,'desktop-compact.png')});await page.close();
+  await checkWorkflowDraftPersistence(browser,origin);
+  console.log('Workflow draft persistence passed: failed start, reload recovery, save/start/abandon, corrupt JSON, account isolation, and desktop reload.');
   console.log('workflow UI passed: desktop editor/save/start, client capability, role changes, unsaved drafts, busy navigation, external drag, handoff escaping, preserved results, nested keyboard focus, pause/resume, safe stop confirmation, phone auth/revision/control, single overview, responsive layout, repeated action sheets, null delete responses, portrait/landscape, visual viewport, browser-back draft protection, slow catalog cancellation/retry, long lists, validation focus, dependency-safe reorder, stable focus, cancellable preview, step limit, stale read rejection, non-overlapping polling, queued native events, question-scoped answer drafts and input-first run details');console.log('screenshots: '+out);
  }finally{await browser.close();await new Promise(r=>server.close(r));}
 })().catch(error=>{console.error(error.stack);process.exitCode=1;server.close();});
